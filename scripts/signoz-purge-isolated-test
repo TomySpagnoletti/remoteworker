@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+set -uo pipefail
+dir=$(dirname "$(readlink -f "$0")")
+. "$dir/test-lib.sh"
+THROWAWAY=/usr/local/sbin/worker-throwaway
+STUB_ADDRESS=127.0.0.1
+STUB_PORT=8443
+STUB_NAME=incus-stub
+CERTS=/home/adminui/incus-client
+CONTAINER=$(sed -n 's/^exec docker exec -i \([^ ]*\) clickhouse-client .*/\1/p' "$dir/signoz-sql")
+EXISTING=$(sed -n 's/^ISOLATED_INCUS=//p' "$dir/signoz-purge-test")
+MARKER=$(sed -n 's/^ISOLATION_MARKER=//p' "$dir/signoz-purge-test")
+INCUS_CLIENT=$(sed -n 's/^INCUS_CLIENT=//p' "$dir/signoz-purge")
+HELPER_PREFIX=$(sed -n 's/^HELPER_PREFIX=//p' "$dir/signoz-purge")
+[ -n "$CONTAINER" ] && [ -n "$EXISTING" ] && [ -n "$MARKER" ] && [ -n "$INCUS_CLIENT" ] && [ -n "$HELPER_PREFIX" ] || { echo "FAIL ClickHouse container of signoz-sql, ISOLATED_INCUS or ISOLATION_MARKER of signoz-purge-test, or INCUS_CLIENT or HELPER_PREFIX of signoz-purge not found"; exit 1; }
+SIGNOZ_TABLES="startsWith(database, 'signoz_') AND database != '${MARKER%.*}' AND NOT (database = '${HELPER_PREFIX%%.*}' AND startsWith(name, '${HELPER_PREFIX#*.}'))"
+TABLES="SELECT arrayStringConcat(arraySort(groupArray(concat(database, '.', name))), ' ') FROM system.tables WHERE $SIGNOZ_TABLES"
+# ReplicatedMergeTree accepts the {uuid} macro in its path only in ON CLUSTER DDL
+SCHEMA="SELECT statement FROM (
+  SELECT 0 AS step, name AS object, concat('CREATE DATABASE ', name, ' ENGINE = ', engine, ';') AS statement FROM system.databases WHERE startsWith(name, 'signoz_')
+  UNION ALL SELECT if(engine IN ('MaterializedView', 'View'), 2, 1), concat(database, '.', name), concat(replaceAll(create_table_query, '{uuid}', '{database}/{table}'), ';') FROM system.tables WHERE $SIGNOZ_TABLES
+) ORDER BY step, object FORMAT TSVRaw"
+production_sql() { incus --project default exec admin -- /usr/local/sbin/signoz-sql "$@" </dev/null; }
+in_ct() { incus --project projects exec "$NAME" -- "$@" </dev/null; }
+
+NAME=
+test_pid=
+work=$(mktemp -d) || exit 1
+cleanup() {
+  local status=$?
+  trap '' TERM INT HUP PIPE
+  [ -z "$test_pid" ] || { kill -TERM -- "-$test_pid" 2>/dev/null; wait "$test_pid"; }
+  [ -z "$NAME" ] || "$THROWAWAY" drop "$NAME" || { echo "FAIL $NAME not deleted or its data not purged"; status=1; }
+  rm -rf -- "${work:?}"
+  exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 143' TERM INT HUP
+
+image=$(incus --project default exec admin -- sh -c 'docker image inspect -f "{{index .RepoDigests 0}}" "$(docker inspect -f "{{.Image}}" "$1")"' _ "$CONTAINER" </dev/null) && [[ $image =~ ^[a-z0-9./_-]+@sha256:[0-9a-f]{64}$ ]] || { echo "FAIL production ClickHouse image unreadable: $image"; exit 1; }
+production_tables=$(production_sql -q "$TABLES") && [ -n "$production_tables" ] || { echo "FAIL production SigNoz tables unreadable"; exit 1; }
+production_sql -q "$SCHEMA" >"$work/schema.sql" || { echo "FAIL production SigNoz schema unreadable"; exit 1; }
+macros=$(production_sql -q "SELECT arrayStringConcat(groupArray(format('<{0}>{1}</{0}>', macro, substitution))) FROM system.macros") && [ -n "$macros" ] || { echo "FAIL production ClickHouse macros unreadable"; exit 1; }
+clusters=$(production_sql -q "SELECT arrayStringConcat(groupArray(format('<{0}><shard><replica><host>localhost</host><port>9000</port></replica></shard></{0}>', cluster))) FROM (SELECT DISTINCT cluster FROM system.clusters)") && [ -n "$clusters" ] || { echo "FAIL production ClickHouse clusters unreadable"; exit 1; }
+cat >"$work/isolated.xml" <<EOF
+<clickhouse>
+  <keeper_server>
+    <tcp_port>9181</tcp_port>
+    <server_id>1</server_id>
+    <raft_configuration><server><id>1</id><hostname>localhost</hostname><port>9234</port></server></raft_configuration>
+  </keeper_server>
+  <zookeeper><node><host>localhost</host><port>9181</port></node></zookeeper>
+  <macros>$macros</macros>
+  <remote_servers>$clusters</remote_servers>
+</clickhouse>
+EOF
+cat >"$work/setup" <<'SETUP'
+set -euo pipefail
+image=$1 container=$2 marker=$3 existing=$4 address=$5 port=$6 server=$7 certs=$8 client=$9
+cd /root/isolated
+install -m 0755 signoz-purge signoz-sql /usr/local/sbin/
+install -m 0644 signoz-purge.socket signoz-purge@.service /etc/systemd/system/
+install -m 0755 "$(runuser -l dev -c 'node -p process.execPath')" /usr/local/bin/node
+useradd --create-home adminui
+install -d -m 0700 -o adminui -g adminui "$certs"
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 -subj "/CN=$server" -addext "subjectAltName=DNS:$server" -keyout server.key -out "$certs/server.crt" 2>/dev/null
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 -subj /CN=adminui -keyout "$certs/client.key" -out "$certs/client.crt" 2>/dev/null
+install -d -m 0700 "$client"
+printf '%s\n' "INCUS_URL=https://$address:$port" "INCUS_SERVER_NAME=$server" >"$client/incus.env"
+install -m 0600 "$certs/server.crt" "$certs/client.crt" "$certs/client.key" "$client/"
+chmod 600 "$certs"/* "$client/incus.env"
+chown adminui:adminui "$certs"/*
+install -d -m 0700 "${existing%/*}"
+: >"$existing"
+systemd-run --quiet --unit=incus-stub python3 /root/isolated/incus_stub.py "$address" "$port" "$certs/server.crt" /root/isolated/server.key "$certs/client.crt" "$existing"
+docker run -d --quiet --name "$container" --ulimit nofile=262144:262144 -v /root/isolated/isolated.xml:/etc/clickhouse-server/config.d/isolated.xml:ro -v /root/isolated/clickhouse-system-logs.xml:/etc/clickhouse-server/config.d/system-logs.xml:ro "$image" >/dev/null
+timeout 300 sh -c "until signoz-sql -q \"SELECT count() FROM system.zookeeper WHERE path = '/'\" >/dev/null 2>&1; do sleep 2; done"
+signoz-sql --multiquery <schema.sql
+signoz-sql -q "CREATE DATABASE ${marker%.*}"
+signoz-sql -q "CREATE TABLE $marker (created DateTime DEFAULT now()) ENGINE = Memory"
+systemctl daemon-reload
+systemctl enable --quiet --now signoz-purge.socket
+timeout 30 sh -c "until ss -ltn | grep -q '$address:$port '; do sleep 1; done"
+SETUP
+
+NAME=$("$THROWAWAY" launch t-purge $$) && [[ $NAME =~ ^t-purge-[0-9a-f]+$ ]] || exit 1
+echo "throwaway $NAME, ClickHouse $image"
+in_ct install -d -m 0700 /root/isolated || exit 1
+for file in "$dir/signoz-purge" "$dir/signoz-purge-test" "$dir/signoz-sql" "$dir/signoz-purge.socket" "$dir/signoz-purge@.service" "$dir/clickhouse-system-logs.xml" "$dir/signoz-purge-isolated-test.d/incus_stub.py" "$work/schema.sql" "$work/isolated.xml" "$work/setup"; do
+  incus --project projects file push --quiet --mode 0644 "$file" "$NAME/root/isolated/${file##*/}" </dev/null || exit 1
+done
+in_ct bash /root/isolated/setup "$image" "$CONTAINER" "$MARKER" "$EXISTING" "$STUB_ADDRESS" "$STUB_PORT" "$STUB_NAME" "$CERTS" "$INCUS_CLIENT" || { echo "FAIL isolated harness not prepared"; in_ct sh -c "docker logs --tail 20 $CONTAINER; journalctl -u incus-stub -n 20 --no-pager" ; exit 1; }
+
+stub_code() { in_ct curl -s -o /dev/null -w '%{http_code}' --max-time 10 --resolve "$STUB_NAME:$STUB_PORT:$STUB_ADDRESS" --cacert "$CERTS/server.crt" "$@" "https://$STUB_NAME:$STUB_PORT/1.0/instances/$NAME?project=projects"; }
+check "isolated ClickHouse holds every SigNoz table of production" equals "$(in_ct signoz-sql -q "$TABLES")" "$production_tables"
+check "Incus stub refuses a client without certificate" equals "$(stub_code)" 000
+check "Incus stub answers absent to the client certificate for a name not listed" equals "$(stub_code --cert "$CERTS/client.crt" --key "$CERTS/client.key")" 404
+
+setsid bash -c 'incus --project projects exec "$1" -- bash /root/isolated/signoz-purge-test </dev/null 2>&1 | tee "$2"; exit "${PIPESTATUS[0]}"' _ "$NAME" "$work/test.log" &
+test_pid=$!
+wait "$test_pid"
+test_status=$?
+test_pid=
+check "signoz-purge-test passes on the isolated ClickHouse, every case run (stale --purge and late re-purge included)" bash -c '[ "$1" = 0 ] && ! grep -q "^skip " "$2"' _ "$test_status" "$work/test.log"
+finish_checks

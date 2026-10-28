@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+set -uo pipefail
+RUN_BOUND=900
+DROP_BOUND=300
+DROP_GRACE=10
+[ "${HAPPIER_RELAY_TEST_BOUNDED-}" = 1 ] || exec env HAPPIER_RELAY_TEST_BOUNDED=1 timeout -k $((DROP_BOUND + DROP_GRACE + 30)) "$RUN_BOUND" bash "$(readlink -f "$0")" "$@"
+trap 'echo "FAIL run exceeded its $RUN_BOUND s bound"; exit 1' TERM
+dir=$(dirname "$(readlink -f "$0")")
+COMPOSE=${1:-$dir/happier-compose.yml}
+. "$dir/test-lib.sh"
+fatal() { echo "FAIL $*"; exit 1; }
+eval "$(grep -E '^HAPPIER_(E2EE|PROXY)=' "$dir/worker-refresh")"
+[ -n "${HAPPIER_E2EE-}" ] && [ -n "${HAPPIER_PROXY-}" ] || fatal "HAPPIER_E2EE or HAPPIER_PROXY not found in $dir/worker-refresh"
+in_ct() { incus --project projects exec "$NAME" -- "$@" </dev/null; }
+in_relay() { in_ct sh -c 'cd /opt/worker/happier && docker compose exec -T relay "$@"' _ "$@"; }
+inspect() { in_ct sh -c 'cd /opt/worker/happier && docker inspect -f "$1" "$(docker compose ps -aq relay)"' _ "$1"; }
+proxy_check() { in_ct bash -c "set -euo pipefail; $HAPPIER_PROXY" _ /opt/worker/happier; }
+NAME=
+LAUNCH_TRIED=0
+cleanup() {
+  trap '' INT TERM HUP
+  if [ -n "$NAME" ]; then
+    timeout -k "$DROP_GRACE" "$DROP_BOUND" /usr/local/sbin/worker-throwaway drop "$NAME" || { echo "FAIL $NAME not deleted or its data not purged within $DROP_BOUND s; recover on the host with: /usr/local/sbin/worker-throwaway sweep </dev/null"; exit 1; }
+  elif [ "$LAUNCH_TRIED" = 1 ]; then
+    echo "FAIL throwaway launch failed; recover on the host with: /usr/local/sbin/worker-throwaway sweep </dev/null"
+    exit 1
+  fi
+}
+trap cleanup EXIT
+LAUNCH_TRIED=1
+NAME=$(/usr/local/sbin/worker-throwaway launch t-relay $$ --memory 2GiB) || fatal "throwaway not launched"
+in_ct mkdir -p /opt/worker/happier/ui /etc/worker/site || fatal "directories not created in $NAME"
+incus --project projects file push -q --mode 0644 "$COMPOSE" "$NAME/opt/worker/happier/docker-compose.yml" || fatal "$COMPOSE not pushed to $NAME"
+incus --project projects file push -q --mode 0644 "$dir/happier-root.html" "$NAME/opt/worker/happier/ui/index.html" || fatal "happier-root.html not pushed to $NAME"
+incus --project projects exec "$NAME" -- sh -s <<'SETUP' || fatal "relay compose not started in $NAME"
+set -e
+cd /opt/worker/happier
+printf 'HAPPIER_PUBLIC_SERVER_URL=https://relay.example.test\nHAPPIER_WEBAPP_URL=https://relay.example.test\n' >/etc/worker/site/happier-urls.env
+(umask 077 && printf 'HANDY_MASTER_SECRET=%s\n' "$(openssl rand -hex 32)" >.env)
+timeout 600 docker compose up -d --quiet-pull
+SETUP
+RELAY=http://127.0.0.1:3005
+BAD_JSON=(curl -s -o /dev/null --max-time 10 -X POST -H "Content-Type: application/json" -d "{")
+logged() {
+  local value
+  for _ in $(seq 10); do
+    value=$(in_ct timeout 30 sh -c 'cd /opt/worker/happier && docker compose logs --no-log-prefix relay' | jq -Rr "fromjson? | $1")
+    [ -z "$value" ] || break
+    sleep 1
+  done
+  echo "$value"
+}
+
+check "relay answers on its published port" in_ct timeout 180 sh -c 'until curl -fs -o /dev/null --max-time 5 "$1/"; do sleep 2; done' _ "$RELAY"
+check "relay enforces required_e2ee as worker-refresh checks it" in_ct sh -c 'curl -fsS --max-time 20 "$1/v1/features" | jq -e "$2" >/dev/null' _ "$RELAY" "$HAPPIER_E2EE"
+check "WebSocket upgrade through the published port answers 101" in_ct sh -c 'curl --http1.1 -s -i -N --max-time 5 -H "Connection: Upgrade" -H "Upgrade: websocket" -H "Sec-WebSocket-Version: 13" -H "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==" "$1/v1/updates/?EIO=4&transport=websocket" | head -1 | grep -q " 101 "' _ "$RELAY"
+gateway=$(inspect '{{range .NetworkSettings.Networks}}{{.Gateway}}{{end}}')
+own=$(inspect '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}')
+trusted=$(inspect '{{range .Config.Env}}{{println .}}{{end}}' | sed -n 's/^HAPPIER_SERVER_TRUST_PROXY=//p')
+check "relay trusts exactly the gateway of its network" equals "$trusted" "$gateway"
+check "the worker-refresh gateway check passes on the pinned network" proxy_check
+check "the worker-refresh gateway check fails closed without docker" bash -c '! incus --project projects exec "$1" -- env PATH=/nonexistent /bin/bash -c "set -euo pipefail; $2" _ /opt/worker/happier </dev/null' _ "$NAME" "$HAPPIER_PROXY"
+in_ct curl -fs -o /dev/null --max-time 10 "$RELAY/health?peer-probe"
+check "the published port reaches the relay from the gateway" equals "$(logged 'select(.msg == "incoming request" and .req.url == "/health?peer-probe") | .req.remoteAddress')" "$gateway"
+in_ct "${BAD_JSON[@]}" -H "X-Forwarded-For: 198.51.100.7" "$RELAY/v1/auth?via-gateway"
+check "the relay takes the client IP forwarded through the gateway" equals "$(logged 'select(.module == "fastify-error" and .url == "/v1/auth?via-gateway") | .ip')" 198.51.100.7
+in_relay "${BAD_JSON[@]}" -H "X-Forwarded-For: 198.51.100.9" "http://$own:3005/v1/auth?via-peer"
+check "the relay ignores a client IP forwarded by another peer" equals "$(logged 'select(.module == "fastify-error" and .url == "/v1/auth?via-peer") | .ip')" "$own"
+in_ct timeout 600 sh -c 'cd /opt/worker/happier && docker compose down && docker network create happier_default >/dev/null && docker compose up -d' || fatal "relay not restarted on a network created outside the compose"
+reused=$(proxy_check)
+check "the worker-refresh gateway check fails on a network created outside the compose" bash -c '[ "$1" = "network happier_default gateway $2, trusted $3" ] && [ -n "$2" ] && [ "$2" != "$3" ]' _ "$reused" "$(in_ct docker network inspect -f '{{range .IPAM.Config}}{{.Gateway}}{{end}}' happier_default)" "$trusted"
+[ "$fails" -eq 0 ] || in_ct sh -c 'cd /opt/worker/happier && docker compose ps -a && docker compose logs --tail 20 relay'
+finish_checks

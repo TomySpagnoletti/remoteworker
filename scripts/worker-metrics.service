@@ -1,0 +1,9 @@
+[Unit]
+Description=Send host, disk, backup and instance metrics to SigNoz; mail on a locked pool or undelivered metrics
+After=incus.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/worker-metrics
+TimeoutStartSec=10min
+MemoryMax=1G

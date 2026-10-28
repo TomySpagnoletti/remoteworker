@@ -1,0 +1,1220 @@
+#!/usr/bin/env bash
+set -uo pipefail
+dir=$(dirname "$(readlink -f "$0")")
+. "$dir/test-lib.sh"
+RUN_LOGS=
+trap 'case $RUN_LOGS in /tmp/tmp.?*) rm -rf -- "$RUN_LOGS" ;; esac' EXIT
+trap 'exit 1' INT TERM HUP
+RUN_LOGS=$(mktemp -d /tmp/tmp.XXXXXXXXXX) || exit 1
+FIXTURE_TEMPLATE=$RUN_LOGS/fixture.XXXXXXXXXX
+export RUN_LOGS FIXTURE_TEMPLATE
+CLI=$dir/worker
+REFRESH=$dir/worker-refresh
+SECRET_TOOL=$dir/worker-secret
+eval "$(sed -n '/^site_constants() {$/,/^}$/p; /^SITE_CONSTANTS=/p; /^relay_file() /p' "$REFRESH")"
+site_constants >/dev/null || { echo "FAIL $(site_constants)"; exit 1; }
+check "worker-refresh takes the relay URL file from the URL_FILES entry of RELAY_KEY" equals "$(relay_file)" "$ADMIN_SITE/$(printf '%s\n' "${URL_FILES[@]}" | grep ":$RELAY_KEY:" | cut -d= -f1)"
+check "worker-refresh refuses a worker-secret missing one shared constant" bash -c 'eval "$(sed -n "/^site_constants() {\$/,/^}\$/p; /^SITE_CONSTANTS=/p" "$1")"; SECRET_TOOL=$(mktemp "$FIXTURE_TEMPLATE") || exit 1; grep -v "^RELAY_KEY=" "$2" >"$SECRET_TOOL"; out=$(site_constants); status=$?; rm -f "$SECRET_TOOL"; [ $status -ne 0 ] && case $out in *"RELAY_KEY and URL_FILES once each") ;; *) exit 1 ;; esac' _ "$REFRESH" "$SECRET_TOOL"
+THROWAWAY=/usr/local/sbin/worker-throwaway
+eval "$(sed -n '/^exit_code_vars() {$/,/^}$/p' "$REFRESH")"
+code_vars=$(exit_code_vars) || { echo "FAIL worker-refresh cannot read the exit codes of $CLI"; exit 1; }
+eval "$code_vars"
+read -r USAGE_EXIT FAILURE_EXIT < <(bash "$CLI" exit-codes | python3 -c 'import json, sys; c = json.load(sys.stdin); print(c["usage"], c["failure"])')
+GITHUB_ENV=/etc/worker/github.env
+github_token() { sed -n 's/^GITHUB_TOKEN=//p' "$GITHUB_ENV" 2>/dev/null; }
+RELEASES=$(GITHUB_TOKEN=$(github_token) bash "$CLI" releases 2>/dev/null) || { echo "FAIL worker releases failed"; exit 1; }
+RELEASE_INPUT=$RELEASES$'\n'$(github_token)
+NODE_MAJOR=$(sed -n 's/^NODE_MAJOR=\([0-9][0-9]*\)$/\1/p' "$CLI")
+eval "$(sed -n '/^DEV_HOME=/p; /^TWG_WRAPPER=/p; /^TWG_BINARY=/p; /^PG_CLIENT_MAJOR=/p' "$CLI")"
+OLD_PG_CLIENT=postgresql-client-$((PG_CLIENT_MAJOR - 1))
+for v in VNC_PORT VNC_DISPLAY_PORT VNC_WS_PATH VNC_SOCKET VNC_WS_SOCKET; do printf -v "$v" %s "$(sed -n "s/^$v=//p" "$CLI")"; [ -n "${!v}" ] || { echo "FAIL $v not declared in $CLI"; exit 1; }; done
+STUB_REPORT='{"busy": null, "error": "stub", "agents": {}}'
+library() { sed '/^case \${1-}:\${2-}:\$# in$/,$d' "$CLI"; }
+
+echo "== worker-refresh handling of worker exit codes"
+check "worker-refresh reads every exit code it uses from worker exit-codes" equals "$code_vars" "LOCK_BUSY_EXIT=75 AGENT_BUSY_EXIT=76 TRACKING_BROKEN_EXIT=74 STATUS_BUSY=10 STATUS_IDLE=0 STATUS_BROKEN=11"
+refresh_case() {
+  local fake_status=$1 fake_output=$2 fake_deletion=${3:-present} fake_relay=${4:-0}
+  (
+    eval "$(sed -n '/^read_relay_url() {$/,/^}$/p; /^update_project() {$/,/^}$/p' "$REFRESH")"
+    relay_url=
+    in_ct() { case $1:$2:$3:$7 in "default:admin:30:$(relay_file)") case $fake_relay in unreadable) return 1 ;; two) printf '%s\n' https://s-relay.tail.ts.net https://s-other.tail.ts.net ;; *) printf '%s\n' https://s-relay.tail.ts.net https://s-relay.tail.ts.net ;; esac ;; *) return 9 ;; esac; }
+    update() { printf '%s\n' "$fake_output"; return "$fake_status"; }
+    install_otelcol() { :; }
+    install_collector_config() { :; }
+    verify() { :; }
+    deletion_state() { echo "$fake_deletion"; }
+    note() { echo "note $1: $2"; }
+    fail() { echo "fail $1: $2"; }
+    defer() { echo "defer $1: $2"; }
+    undefer() { :; }
+    update_project p1 | grep -E '^(note|fail|defer) '
+  )
+}
+check "agent busy code noted as skipped" equals "$(refresh_case "$AGENT_BUSY_EXIT" "")" "defer p1: agent turn started during its update"
+check "lock busy code noted as skipped" equals "$(refresh_case "$LOCK_BUSY_EXIT" "")" "defer p1: another update holds the container lock"
+check "deferred daemon restart reported" equals "$(refresh_case 0 "worker-notice: Happier daemon restart deferred: agent turn in progress")" "note p1: ok (guest-reported), Happier daemon restart deferred: agent turn in progress"
+check "plain success" equals "$(refresh_case 0 "")" "note p1: ok (guest-reported)"
+check "both deferred restarts reported" equals "$(refresh_case 0 "$(printf 'worker-notice: Happier daemon restart deferred: agent turn in progress\nworker-notice: Remote Control restart deferred: agent turn in progress')")" "note p1: ok (guest-reported), Happier daemon restart deferred: agent turn in progress; Remote Control restart deferred: agent turn in progress"
+check "failed Remote Control reported" equals "$(refresh_case 0 "worker-notice: ACTION NEEDED: Remote Control failed, re-enable it from the admin UI")" "note p1: ok (guest-reported), ACTION NEEDED: Remote Control failed, re-enable it from the admin UI"
+check "tracking broken code is a failure" equals "$(refresh_case "$TRACKING_BROKEN_EXIT" "")" "fail p1: agent tracking broken, not updated"
+check "other failure" equals "$(refresh_case 1 "")" "fail p1: update failed"
+check "failure of an instance deleted meanwhile" equals "$(refresh_case 1 "" absent)" "note p1: deleted during its update"
+check "failure of an instance being deleted" equals "$(refresh_case 1 "" deleting)" "note p1: deleted during its update"
+check "failure with an unreadable deletion state stays a failure" equals "$(refresh_case 1 "" error)" "fail p1: update failed, and its deletion state (user.worker-state) is unreadable"
+check "relay URL unreadable from admin: project not updated" equals "$(refresh_case 0 "" present unreadable)" "fail p1: cannot read the Happier relay URL from admin ($(relay_file)), not updated"
+check "relay URL file holding two URLs: project not updated" equals "$(refresh_case 0 "" present two)" "fail p1: cannot read the Happier relay URL from admin ($(relay_file)), not updated"
+update_input() { ( eval "$(sed -n '/^update() {$/,/^}$/p' "$REFRESH")"; releases='{"m": 1}' github_token=github_pat_x relay_url=https://s-relay.tail.ts.net UPDATE_BUDGET=1; install_cli() { :; }; in_ct() { cat | paste -sd'|'; }; update projects p1 "$1" ); }
+check "worker-refresh feeds worker update project the manifest, the token and the relay URL" equals "$(update_input project)" '{"m": 1}|github_pat_x|https://s-relay.tail.ts.net'
+check "worker-refresh feeds worker update admin the manifest and the token only" equals "$(update_input admin)" '{"m": 1}|github_pat_x'
+state_case() { ( eval "$(sed -n '/^deletion_state() {$/,/^}$/p' "$REFRESH")"; timeout() { shift 3; "$@"; }; incus() { printf '%s' "$fake_out"; return "$fake_rc"; }; fake_rc=$1 fake_out=$2; deletion_state p1 ); }
+check "deletion state: instance present" equals "$(state_case 0 '{"config": {}}')" present
+check "deletion state: deleting marker" equals "$(state_case 0 '{"config": {"user.worker-state": "deleting"}}')" deleting
+check "deletion state: instance absent" equals "$(state_case 1 'Error: Failed to fetch instance "p1" in project "projects": Instance not found')" absent
+check "deletion state: any other error" equals "$(state_case 1 'Error: Get "http://unix.socket/1.0": dial unix: connection refused')" error
+check "deletion state: unreadable answer" equals "$(state_case 0 'not json')" error
+image_case() { ( eval "$(sed -n '/^test_template_image() {$/,/^}$/p' "$REFRESH")"; in_ct() { :; }; THROWAWAY=throwaway; drop_status=$1; throwaway() { case $1 in launch) echo t-img-x ;; drop) return "$drop_status" ;; esac; }; fail() { echo "fail $1: $2" >&2; }; test_template_image img 2>/dev/null; echo "exit $?" ); }
+check "image launch test passes with its throwaway cleaned" equals "$(image_case 0)" "exit 0"
+check "image launch test fails when its throwaway cleanup fails" equals "$(image_case 1)" "exit 1"
+report_case() {
+  (
+    eval "$(sed -n '/^STATUS_FIELD_MAX=/p; /^clean() {$/,/^}$/p; /^line() {/p; /^lines_of() {/p; /^mail_settled() {$/,/^}$/p; /^report_run() {$/,/^}$/p' "$REFRESH")"
+    d=$(mktemp -d "$FIXTURE_TEMPLATE") || exit 1
+    STATE=$d/state REPORT_LOCK=$d/lock NOTIFY=$d/notify ADMIN_STATUS_DIR=$d/admin
+    mkdir "$STATE" "$d/run"
+    echo status >"$d/run/report"
+    echo "$3" >"$d/run/report"
+    printf '#!/bin/sh\necho "$1" >>"%s/calls"\ncat >"%s/body"\necho m-1\nexit %s\n' "$d" "$d" "$1" >"$NOTIFY"
+    chmod 755 "$NOTIFY"
+    published=${4:-0}
+    publish() { return "$published"; }
+    line "$d/run" "${2%% *}" "${2#* }"
+    report_run "$d/run" >/dev/null
+    report_run "$d/run" >/dev/null
+    report_run "$d/run" >/dev/null
+    if [ "${5-}" = body ]; then
+      if cmp -s "$d/body" "$d/run/status"; then echo "status lines first"; elif [ "$(sed -n 1p "$d/body")" = "$PREFACE" ] && [ -z "$(sed -n 2p "$d/body")" ] && tail -n +3 "$d/body" | cmp -s - "$d/run/status"; then echo "preface, blank line, status lines"; else echo "body: $(head -3 "$d/body" | paste -sd'|')"; fi
+    else
+      echo "mails $(cat "$d/calls" 2>/dev/null | paste -sd,), notify lines $(grep -c ' notify ' "$d/run/status")"
+    fi
+    rm -rf "$d"
+  )
+}
+check "mail refused for good (worker-notify 4): sent once over three reports" equals "$(report_case 4 "template FAILED: update failed" status)" "mails worker-refresh FAILED, notify lines 1"
+check "mail accepted (worker-notify 0): sent once over three reports" equals "$(report_case 0 "template FAILED: update failed" status)" "mails worker-refresh FAILED, notify lines 0"
+check "admin unreachable: one publish failure line and one mail over three reports" equals "$(report_case 0 "template ok" status 1)" "mails worker-refresh FAILED, notify lines 0"
+check "admin unreachable: the publish failure is written once" bash -c 'eval "$(sed -n "/^STATUS_FIELD_MAX=/p; /^clean() {\$/,/^}\$/p; /^line() {/p; /^lines_of() {/p; /^mail_settled() {\$/,/^}\$/p; /^report_run() {\$/,/^}\$/p" "$1")"; d=$(mktemp -d "$FIXTURE_TEMPLATE") || exit 1; STATE=$d/state REPORT_LOCK=$d/lock NOTIFY=/bin/true ADMIN_STATUS_DIR=$d/admin; mkdir "$STATE" "$d/run"; echo status >"$d/run/report"; publish() { return 1; }; line "$d/run" template ok; for _ in 1 2 3; do report_run "$d/run" >/dev/null 2>&1; done; n=$(grep -c " publish  *FAILED" "$d/run/status"); rm -rf "$d"; [ "$n" = 1 ]' _ "$REFRESH"
+finish_case() {
+  (
+    eval "$(sed -n '/^STATUS_FIELD_MAX=/p; /^clean() {$/,/^}$/p; /^line() {/p; /^note() {/p; /^fail() {/p; /^finish() {$/,/^}$/p' "$REFRESH")"
+    d=$(mktemp -d "$FIXTURE_TEMPLATE") || exit 1
+    RUN=$d/run LAST_SUCCESS=$d/last-success RUN_DIR= rc=0 step=resolve log_started= LOG=
+    mkdir "$RUN"
+    echo status >"$RUN/report"
+    report_run() { :; }
+    ( trap finish EXIT; exit "$1" )
+    echo "exit $?, $(grep -c ' FAILED' "$RUN/status") failure lines, last success $([ -e "$LAST_SUCCESS" ] && echo written || echo absent)"
+    rm -rf "$d"
+  )
+}
+check "run stopped by a bare exit 1: explicit failure, no COMPLETE, no last success" equals "$(finish_case 1)" "exit 1, 2 failure lines, last success absent"
+check "run ending normally: COMPLETE and last success written" equals "$(finish_case 0)" "exit 0, 0 failure lines, last success written"
+check "complete full run: one heartbeat mail" equals "$(report_case 0 "run COMPLETE" status)" "mails worker-refresh COMPLETE, notify lines 0"
+check "complete retry or integrity run: no mail" equals "$(report_case 0 "run COMPLETE" retry-status)$(report_case 0 "run COMPLETE" integrity-status)" "mails , notify lines 0mails , notify lines 0"
+PREFACE=$(sed -n "s/.*subject=\"worker-refresh COMPLETE\"; preface='\([^']*\)'.*/\1/p" "$REFRESH")
+check "worker-refresh declares the preface of the COMPLETE mail, naming signoz-health channel-test" sh -c 'case $1 in *"(signoz-health channel-test)"*) ;; *) exit 1 ;; esac' _ "$PREFACE"
+check "COMPLETE mail: the SigNoz channel test sentence, a blank line, then the status lines" equals "$(report_case 0 "run COMPLETE" status 0 body)" "preface, blank line, status lines"
+check "FAILED mail: the status lines first" equals "$(report_case 0 "template FAILED: update failed" status 0 body)" "status lines first"
+check "reboot needed mail: the status lines first" equals "$(report_case 0 "host REBOOT NEEDED: kernel upgraded" status 0 body)" "status lines first"
+check "action needed mail: the status lines first" equals "$(report_case 0 "p1 ok (guest-reported), ACTION NEEDED: Remote Control failed, re-enable it from the admin UI" status 0 body)" "status lines first"
+SERVE_SITE=$(mktemp "$FIXTURE_TEMPLATE") || exit 1
+n=0; for entry in "${SERVICES[@]}"; do n=$((n + 1)); echo "${entry%%=*}=s-$n"; done >"$SERVE_SITE"
+refresh_services() { sed -n '/^services() {$/,/^}$/p; /^serve_mismatch() {$/,/^}$/p' "$REFRESH"; }
+serve_case() { ( eval "$(refresh_services)"; SITE_ENV=$SERVE_SITE; serve_mismatch "$1" "$(services)" <<<"$2" >/dev/null && echo match || echo mismatch ); }
+serve_json() { python3 -c 'import json, sys; domain, extra, site = sys.argv[1], sys.argv[2], sys.argv[3]; targets = dict(e.split("=", 1) for e in sys.argv[4:]); names = dict(l.split("=", 1) for l in open(site).read().split()); want = {names[k]: u for k, u in targets.items()}; got = {"Services": {f"svc:{n}": {"TCP": {"443": {"HTTPS": True}}, "Web": {f"{n}.{domain}:443": {"Handlers": {"/": {"Proxy": u}}}}} for n, u in want.items()}}; extra == "funnel" and got.update(AllowFunnel={f"s-1.{domain}:443": True}); extra == "node" and got.update(TCP={"443": {"HTTPS": True}}); print(json.dumps(got))' a.ts.net "$1" "$SERVE_SITE" "${SERVICES[@]}"; }
+check "tailscale serve: the services of worker-secret, named in site.env, match" equals "$(serve_case a.ts.net "$(serve_json none)")" match
+check "tailscale serve: funnel refused" equals "$(serve_case a.ts.net "$(serve_json funnel)")" mismatch
+check "tailscale serve: a leftover node publication is refused" equals "$(serve_case a.ts.net "$(serve_json node)")" mismatch
+check "tailscale serve: other tailnet domain refused" equals "$(serve_case b.ts.net "$(serve_json none)")" mismatch
+check "tailscale serve: a service renamed in site.env makes the old publication a mismatch" equals "$(json=$(serve_json none); sed -i '1s/=s-1$/=s-9/' "$SERVE_SITE"; serve_case a.ts.net "$json"; sed -i '1s/=s-9$/=s-1/' "$SERVE_SITE")" mismatch
+services_error() { ( eval "$(refresh_services)"; SITE_ENV=$(mktemp "$FIXTURE_TEMPLATE") || exit 1; sed "$1" "$SERVE_SITE" >"$SITE_ENV"; out=$(services 2>&1); status=$?; rm -f "$SITE_ENV"; [ $status -ne 0 ] && echo "$out" ); }
+last=${SERVICES[-1]%%=*}
+for site_case in "\$d:$last missing" "\$p:$last missing, set more than once" "\$s/=.*/=S_BAD/:not a service name" "\$s/=.*/=s-1/:not distinct"; do
+  check "worker-refresh refuses site.env service names: ${site_case#*:}" sh -c 'case $1 in *"$2"*) ;; *) echo "     got $1"; exit 1 ;; esac' _ "$(services_error "${site_case%%:*}")" "${site_case#*:}"
+done
+rm -f "$SERVE_SITE"
+check "tailscale serve: empty output is a named problem" sh -c 'eval "$(sed -n "/^serve_mismatch() {\$/,/^}\$/p" "$1")"; out=$(serve_mismatch a.ts.net "{\"s-a1\": \"http://127.0.0.1:3100\"}" </dev/null); [ $? -ne 0 ] && case $out in "tailscale serve status of admin unreadable: "*) ;; *) exit 1 ;; esac' _ "$REFRESH"
+defer_case() {
+  (
+    eval "$(sed -n '/^STATUS_FIELD_MAX=/p; /^clean() {$/,/^}$/p; /^defer() {$/,/^}$/p' "$REFRESH")"
+    DEFERRED=$(mktemp -d "$FIXTURE_TEMPLATE") || exit 1
+    DEFER_ALERT_SECONDS=604800
+    note() { echo "note $1: $2"; }
+    logger() { echo "logger $*"; }
+    iso='[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}[+-][0-9]{2}:[0-9]{2}'
+    defer p1 "agent working" | sed -E "s/$iso/T/g"
+    echo "$(($(date +%s) - 8 * 86400)) 0" >"$DEFERRED/p1"
+    defer p1 "agent working" | sed -E "s/$iso/T/g"
+    defer p1 "agent working" | sed -E "s/$iso/T/g"
+    rm -rf "$DEFERRED"
+  )
+}
+check "busy project deferred, then alerted once after 7 days, then reported as alerted" equals "$(defer_case)" "note p1: skipped: agent working; deferred since T, retried hourly
+note p1: ACTION NEEDED: not updated since T, an agent keeps it busy: agent working
+logger -t worker-refresh -p user.err -- p1 not updated since T: agent working
+note p1: skipped: agent working; deferred since T, retried hourly, alert sent T"
+mail_case() { ( eval "$(sed -n '/^mail_settled() {$/,/^}$/p' "$REFRESH")"; d=$(mktemp -d "$FIXTURE_TEMPLATE") || exit 1; printf '%s\n' "$1" >"$d/status"; mail_settled "$d" && echo settled || echo "mail needed"; rm -rf "$d" ); }
+check "ACTION NEEDED line triggers the run mail" equals "$(mail_case "2026-01-01T00:00:00+00:00 p1                   ok (guest-reported), ACTION NEEDED: Remote Control failed, re-enable it from the admin UI")" "mail needed"
+check "plain ok run needs no mail" equals "$(mail_case "2026-01-01T00:00:00+00:00 p1                   ok (guest-reported)")" settled
+
+echo "== worker-refresh reads of guest output and collector validation"
+GUEST_STUBS=$(mktemp -d "$FIXTURE_TEMPLATE") || exit 1
+printf '#!/bin/sh\nwhile [ "$1" != -- ]; do shift; done\nshift\nexec "$@"\n' >"$GUEST_STUBS/incus"
+printf '#!/bin/sh\nhead -c 2000 /dev/zero | tr "\\0" x >&2\nexit 0\n' >"$GUEST_STUBS/flood-err"
+chmod 755 "$GUEST_STUBS/incus" "$GUEST_STUBS/flood-err"
+guest() { PATH=$GUEST_STUBS:$PATH bash -c 'set -uo pipefail; eval "$(sed -n "/^capped() /p; /^capped_run() {\$/,/^}\$/p; /^in_ct() /p" "$1")"; GUEST_OUTPUT_MAX=$2; shift 2; in_ct projects p1 30 "$@"' _ "$REFRESH" "$@"; }
+check "in_ct passes standard input, output and the guest exit code through" equals "$(printf in | guest 1000 sh -c 'cat; echo " out"; exit 3' 2>/dev/null; echo " exit $?")" "in out
+ exit 3"
+flood_out=$(guest 1000 yes 2>"$GUEST_STUBS/err-out"); flood_status=$?
+check "in_ct cuts a flood on standard output at GUEST_OUTPUT_MAX, names it and fails" bash -c '[ "$1" != 0 ] && [ "$2" -le 1000 ] && grep -q "standard output of p1 over 1000 bytes, cut" "$3"' _ "$flood_status" "${#flood_out}" "$GUEST_STUBS/err-out"
+guest 1000 flood-err >/dev/null 2>"$GUEST_STUBS/err-err"; flood_status=$?
+for _ in 1 2 3 4 5; do grep -q "standard error of p1 over 1000 bytes, cut" "$GUEST_STUBS/err-err" && break; sleep 1; done
+check "in_ct cuts a flood on standard error at GUEST_OUTPUT_MAX and fails even when the command then exits 0" bash -c '[ "$1" != 0 ] && [ "$(wc -c <"$2")" -le 1100 ] && grep -q "standard error of p1 over 1000 bytes, cut" "$2"' _ "$flood_status" "$GUEST_STUBS/err-err"
+check "worker-refresh runs worker-secret, whose commands run in admin, only under the guest output cap" sh -c '[ "$(grep -c "\"\$SECRET_TOOL\" sync-" "$1")" = 2 ] && [ "$(grep -c "capped_run \"worker-secret sync-[a-z]*\" timeout -k 5 120 \"\$SECRET_TOOL\" sync-" "$1")" = 2 ]' _ "$REFRESH"
+check "worker-refresh caps guest output at a bound its updates fit in" equals "$(sed -n 's/^GUEST_OUTPUT_MAX=//p' "$REFRESH")" 4194304
+forged=$'ok (guest-reported), x\n2026-01-01T00:00:00+00:00 run                  COMPLETE\rACTION NEEDED: run x'
+check "a status note with embedded newlines and returns stays one line" bash -c 'eval "$(sed -n "/^STATUS_FIELD_MAX=/p; /^clean() {\$/,/^}\$/p; /^line() {/p" "$1")"; d=$(mktemp -d "$FIXTURE_TEMPLATE") || exit 1; line "$d" "p1" "$2"; n=$(wc -l <"$d/status"); bad=$(grep -c " run  *COMPLETE$" "$d/status"); cr=$(tr -cd "\r" <"$d/status" | wc -c); rm -rf "$d"; [ "$n" = 1 ] && [ "$bad" = 0 ] && [ "$cr" = 0 ]' _ "$REFRESH" "$forged"
+separators=$'\xc2\x85 \xc2\x9b \xe2\x80\xa8 \xe2\x80\xa9'
+check "a status note loses C1 controls and Unicode line separators and is cut at STATUS_FIELD_MAX characters" bash -c 'eval "$(sed -n "/^STATUS_FIELD_MAX=/p; /^clean() {\$/,/^}\$/p; /^line() {/p" "$1")"; d=$(mktemp -d "$FIXTURE_TEMPLATE") || exit 1; line "$d" p1 "x$2$(printf "y%.0s" $(seq 5000))"; field=$(LC_ALL=C.UTF-8 sed "s/^[^ ]* p1 *//" "$d/status"); n=$(wc -l <"$d/status"); found=$(LC_ALL=C grep -c -e $'"'"'\xc2\x85'"'"' -e $'"'"'\xc2\x9b'"'"' -e $'"'"'\xe2\x80\xa8'"'"' -e $'"'"'\xe2\x80\xa9'"'"' "$d/status"); rm -rf "$d"; [ "$n" = 1 ] && [ "$found" = 0 ] && [ "$(LC_ALL=C.UTF-8; echo "${#field}")" = "$STATUS_FIELD_MAX" ]' _ "$REFRESH" "$separators"
+check "a status note with malformed UTF-8 bytes stays valid UTF-8, its valid text kept" bash -c 'eval "$(sed -n "/^STATUS_FIELD_MAX=/p; /^clean() {\$/,/^}\$/p; /^line() {/p" "$1")"; d=$(mktemp -d "$FIXTURE_TEMPLATE") || exit 1; line "$d" p1 "$2"; python3 -c "import sys; t = open(sys.argv[1], \"rb\").read().decode(\"utf-8\"); assert t.endswith(\" p1                   ok bad  byte \u00e9t\u00e9\\n\"), t" "$d/status"; status=$?; rm -rf "$d"; exit "$status"' _ "$REFRESH" $'ok bad \xff byte \xc3\xa9t\xc3\xa9'
+check "clean bounds its work: 4,000,000 control characters then é cleaned within a second, to STATUS_FIELD_MAX spaces" timeout 10 bash -c 'eval "$(sed -n "/^STATUS_FIELD_MAX=/p; /^clean() {\$/,/^}\$/p" "$1")"; flood=$(head -c 4000000 /dev/zero | tr "\\0" "\\001")$'"'"'\xc3\xa9'"'"'; start=$(date +%s%N); out=$(clean "$flood"); ms=$((($(date +%s%N) - start) / 1000000)); [ "$ms" -le 1000 ] && [ "$out" = "$(printf "%${STATUS_FIELD_MAX}s" "")" ] || { echo "     ${ms} ms, ${#out} characters"; exit 1; }' _ "$REFRESH"
+validate_case() {
+  (
+    eval "$(sed -n '/^validate_otelcol() {$/,/^}$/p; /^admin_collector_drift() {$/,/^}$/p; /^ADMIN_COLLECTOR_FILES=/p' "$REFRESH")"
+    d=$(mktemp -d "$FIXTURE_TEMPLATE") || exit 1
+    RUN_DIR=$d otelcol_deb=$d/otelcol.deb otelcol_version=9.9.9 COLLECTOR_FILES=$d/lib COLLECTOR_CONFIG=$d/lib/otelcol-project.yaml ADMIN_COLLECTOR_CONFIG=$d/lib/otelcol-admin.yaml HOST_COLLECTOR_OPTIONS=$d/otelcol-contrib.conf TESTS=$d/tests COLLECTOR_FILE_MAX=1000
+    mkdir "$d/lib" "$d/admin" "$d/bin" "$TESTS"
+    printf 'OTELCOL_OPTIONS="--config=/etc/otelcol-contrib/config.yaml"\n' >"$HOST_COLLECTOR_OPTIONS"
+    for entry in "${ADMIN_COLLECTOR_FILES[@]}"; do echo "content of ${entry%%=*}" >"$d/lib/${entry%%=*}"; mkdir -p "$d/admin$(dirname "${entry#*=}")"; cp "$d/lib/${entry%%=*}" "$d/admin${entry#*=}"; done
+    case $1 in
+      edited) echo edited >>"$d/admin/etc/otelcol-ingress/redaction.yaml" ;;
+      oversized) head -c 5000 /dev/zero >>"$d/admin/etc/otelcol-ingress/config.yaml" ;;
+    esac
+    printf '#!/bin/sh\n[ "$1 $2 $3 $4" = "--project default file pull" ] && [ "$6" = - ] || exit 9\necho "pull ${5#admin}" >>%s/calls\nexec cat "%s/admin${5#admin}"\n' "$d" "$d" >"$d/bin/incus"
+    printf '#!/bin/sh\necho "redaction-test $1 $(command -v otelcol-contrib)" >>%s/calls\n' "$d" >"$TESTS/otel-redaction-test"
+    chmod 755 "$d/bin/incus"
+    dpkg-deb() { mkdir -p "$3/usr/bin" && printf '#!/bin/sh\necho "$*" >>%s/calls\n' "$d" >"$3/usr/bin/otelcol-contrib" && chmod 755 "$3/usr/bin/otelcol-contrib"; }
+    out=$(PATH=$d/bin:$PATH validate_otelcol 2>/dev/null)
+    { echo "exit $? $out"; cat "$d/calls"; } | sed "s|$d|<run>|g"
+    rm -rf "$d"
+  ) | paste -sd'|'
+}
+PULLS='pull /etc/otelcol-contrib/config.yaml|pull /etc/otelcol-ingress/config.yaml|pull /etc/otelcol-ingress/redaction.yaml|pull /etc/systemd/system/otelcol-ingress.service'
+VALIDATIONS='validate --config=/etc/otelcol-contrib/config.yaml|validate --config=<run>/lib/otelcol-project.yaml|validate --config=<run>/lib/otelcol-admin.yaml|redaction-test <run>/lib <run>/otelcol-new/usr/bin/otelcol-contrib'
+check "collector validation runs only host copies, then compares only hashes of what admin runs, writing nothing of it" equals "$(validate_case same)" "exit 0 |$VALIDATIONS|$PULLS"
+check "a collector file edited in admin stops the collector update, named" equals "$(validate_case edited)" "exit 1 admin does not run the validated host copies of <run>/lib: admin:/etc/otelcol-ingress/redaction.yaml differ (docs/admin.md section 1)|$VALIDATIONS|$PULLS"
+check "a collector file in admin larger than COLLECTOR_FILE_MAX is read only up to it and differs" equals "$(validate_case oversized)" "exit 1 admin does not run the validated host copies of <run>/lib: admin:/etc/otelcol-ingress/config.yaml differ (docs/admin.md section 1)|$VALIDATIONS|$PULLS"
+for constant in COLLECTOR_FILES=/usr/local/lib/worker 'ADMIN_COLLECTOR_CONFIG=$COLLECTOR_FILES/otelcol-admin.yaml' HOST_COLLECTOR_OPTIONS=/etc/otelcol-contrib/otelcol-contrib.conf; do
+  check "worker-refresh validates with the host file $constant" grep -qxF "$constant" "$REFRESH"
+done
+
+echo "== tailscale serve config moved to the current tailnet names"
+# always called in its own subshell, $(...) or &: REHOST_* are globals of that subshell, so its EXIT trap still sees them
+rehost_case() {
+  REHOST_WORK=$(mktemp -d) REHOST_STUB= REHOST_RUNNER=
+  [ -n "$REHOST_WORK" ] || exit 1
+  trap '[ -z "$REHOST_STUB$REHOST_RUNNER" ] || kill $REHOST_STUB $REHOST_RUNNER 2>/dev/null; [ -z "$REHOST_STUB$REHOST_RUNNER" ] || wait $REHOST_STUB $REHOST_RUNNER 2>/dev/null; case $REHOST_WORK in /tmp/*/*|/tmp/tmp.*) rm -rf -- "$REHOST_WORK" ;; esac' EXIT
+  trap 'exit 1' INT TERM HUP
+  printf '%s' "$1" >"$REHOST_WORK/config.json"
+  printf '#!/bin/sh\necho %s\n' "'{\"BackendState\": \"Running\", \"Self\": {\"DNSName\": \"n1.new.ts.net.\"}, \"MagicDNSSuffix\": \"new.ts.net\"}'" >"$REHOST_WORK/tailscale"
+  chmod 755 "$REHOST_WORK/tailscale"
+  { library; echo "set +e; trap - ERR; TAILSCALED_SOCKET=$REHOST_WORK/sock; serve_rehost"; } >"$REHOST_WORK/case.sh"
+  python3 "$dir/agent-hooks-test.d/localapi_stub.py" "$REHOST_WORK/sock" "$REHOST_WORK/config.json" "$REHOST_WORK/posted.json" "${REHOST_DELAY:-0}" &
+  REHOST_STUB=$!
+  for _ in $(seq 50); do [ -S "$REHOST_WORK/sock" ] && break; sleep 0.1; done
+  PATH="$REHOST_WORK:$PATH" bash "$REHOST_WORK/case.sh" >"$REHOST_WORK/out" 2>&1 &
+  REHOST_RUNNER=$!
+  [ -z "${REHOST_PIDS-}" ] || echo "$REHOST_STUB $REHOST_RUNNER" >"$REHOST_PIDS"
+  wait "$REHOST_RUNNER"
+  echo "exit $?" >>"$REHOST_WORK/out"
+  REHOST_RUNNER=
+  printf '%s | posted %s\n' "$(tail -1 "$REHOST_WORK/out")" "$(python3 -c 'import json, sys; print(json.dumps(json.load(open(sys.argv[1])), sort_keys=True))' "$REHOST_WORK/posted.json" 2>/dev/null || echo none)"
+  grep -q 'conflict' "$REHOST_WORK/out" && echo "conflict named"
+  true
+}
+h() { printf '{"Handlers": {"%s": {"Proxy": "%s"}}}' "$1" "$2"; }
+check "stale and current keys on one port: distinct paths merged, nothing lost" equals "$(rehost_case "{\"TCP\": {\"443\": {\"HTTPS\": true}}, \"Web\": {\"n1.old.ts.net:443\": $(h /existing http://127.0.0.1:1), \"n1.new.ts.net:443\": $(h /new http://127.0.0.1:2)}}")" 'exit 0 | posted {"TCP": {"443": {"HTTPS": true}}, "Web": {"n1.new.ts.net:443": {"Handlers": {"/existing": {"Proxy": "http://127.0.0.1:1"}, "/new": {"Proxy": "http://127.0.0.1:2"}}}}}'
+check "two stale keys on one port: merged, neither wins silently" equals "$(rehost_case "{\"Web\": {\"n1.a.ts.net:443\": $(h /a http://127.0.0.1:1), \"n1.b.ts.net:443\": $(h /b http://127.0.0.1:2)}}")" 'exit 0 | posted {"Web": {"n1.new.ts.net:443": {"Handlers": {"/a": {"Proxy": "http://127.0.0.1:1"}, "/b": {"Proxy": "http://127.0.0.1:2"}}}}}'
+check "same path with two different handlers: refused before any write" equals "$(rehost_case "{\"Web\": {\"n1.old.ts.net:443\": $(h / http://127.0.0.1:1), \"n1.new.ts.net:443\": $(h / http://127.0.0.1:2)}}")" "$(printf 'exit 1 | posted none\nconflict named')"
+check "funnel on under one name and off under the other: refused before any write" equals "$(rehost_case '{"AllowFunnel": {"n1.old.ts.net:443": true, "n1.new.ts.net:443": false}}')" "$(printf 'exit 1 | posted none\nconflict named')"
+check "TLS-terminated TCP and service entries follow the current names" equals "$(rehost_case "{\"TCP\": {\"8443\": {\"TCPForward\": \"127.0.0.1:9\", \"TerminateTLS\": \"n1.old.ts.net\"}}, \"Services\": {\"svc:s-1\": {\"TCP\": {\"443\": {\"HTTPS\": true}, \"5432\": {\"TCPForward\": \"127.0.0.1:5432\", \"TerminateTLS\": \"s-1.old.ts.net\"}}, \"Web\": {\"s-1.old.ts.net:443\": $(h / http://127.0.0.1:3)}}}}")" 'exit 0 | posted {"Services": {"svc:s-1": {"TCP": {"443": {"HTTPS": true}, "5432": {"TCPForward": "127.0.0.1:5432", "TerminateTLS": "s-1.new.ts.net"}}, "Web": {"s-1.new.ts.net:443": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:3"}}}}}}, "TCP": {"8443": {"TCPForward": "127.0.0.1:9", "TerminateTLS": "n1.new.ts.net"}}}'
+check "config already on the current names: no write" equals "$(rehost_case "{\"Web\": {\"n1.new.ts.net:443\": $(h / http://127.0.0.1:1)}}")" 'exit 0 | posted none'
+interrupt_dir=$(mktemp -d) || exit 1
+TMPDIR=$interrupt_dir REHOST_PIDS=$interrupt_dir.pids REHOST_DELAY=30 rehost_case '{"Web": {}}' >/dev/null &
+interrupted=$!
+for _ in $(seq 100); do [ -s "$interrupt_dir.pids" ] && break; sleep 0.1; done
+sleep 1
+kill -TERM "$interrupted"; wait "$interrupted" 2>/dev/null
+read -r rehost_stub rehost_runner <"$interrupt_dir.pids"
+check "rehost case interrupted by a signal: its stub server and runner stopped, its folder removed" sh -c 'for pid in $2 $3; do ! kill -0 "$pid" 2>/dev/null || exit 1; done; [ -z "$(ls -A "$1")" ]' _ "$interrupt_dir" "$rehost_stub" "$rehost_runner"
+case $interrupt_dir in /tmp/tmp.?*|/tmp/?*/?*) rm -rf -- "$interrupt_dir" "$interrupt_dir.pids" ;; esac
+
+echo "== vendor apt tracks, ShellCheck digest and the PATH of dev"
+eval "$(sed -n '/^KEYRINGS=/p; /^APT_SOURCES=/p; /^APT_PINS=/p; /^REPOSITORY_FIELDS=/p; /^APT_REPOSITORIES=(/,/^)$/p; /^NODE_DEFAULT_BIN=/p' "$CLI")"
+repository_fields() { IFS='|' read -r "${REPOSITORY_FIELDS[@]}" <<<"$1"; }
+# the CLI runs as its own top-level script, under its set -Eeuo pipefail and ERR trap
+strict() { { library; printf '%s\n' "$@"; } | bash -s 2>&1; echo "exit $?"; }
+cli() { { library; printf '%s\n' "$1"; } | bash -s; }
+q() { printf '%q' "$1"; }
+TARGETS=$(cli 'track_packages | paste -sd" " -')
+BASHRC_LINE=$(cli bashrc_line)
+IFS= read -r -d '' DPKG_STUBS <<'SH'
+dpkg-query() {
+  case ${dpkgq_mode-ok} in
+    fail) return 1 ;;
+  esac
+  if [ $# -gt 3 ]; then grep -q "^${!#} " <<<"$fake_installed" || return 1; awk -v p="${!#}" '$1 == p {printf "installed %s", $2}' <<<"$fake_installed"
+  else awk 'NF {print $1, "installed", $2}' <<<"$fake_installed"; fi
+}
+dpkg() {
+  echo "dpkg $*" >>"$calls"
+  case $dpkg_mode in
+    locked) [ "$(grep -c '^dpkg ' "$calls")" -gt 1 ] || { echo "dpkg: error: dpkg frontend lock was locked by another process with pid 1"; return 2; } ;;
+  esac
+}
+apt_get() { echo "apt_get $*" >>"$calls"; }
+sleep() { echo "sleep $*" >>"$calls"; }
+SH
+tracks_case() (
+  calls=$(mktemp "$FIXTURE_TEMPLATE") || exit 1
+  trap 'rm -rf -- "$calls"' EXIT
+  trap 'exit 1' INT TERM HUP
+  strict "calls=$(q "$calls")" 'apt_get() { echo "apt_get $*" >>"$calls"; }' 'install_repositories() { echo install_repositories >>"$calls"; }' 'apt_update() { echo apt_update >>"$calls"; }' vendor_tracks
+  cat "$calls"
+)
+check "vendor tracks: keys, pins and sources installed, apt update, then the tracks installed by an install that never removes" equals "$(tracks_case | paste -sd'|')" "exit 0|install_repositories|apt_update|apt_get install --no-remove --no-install-recommends $TARGETS"
+repos_case() (
+  calls=$(mktemp "$FIXTURE_TEMPLATE") || exit 1
+  trap 'rm -rf -- "$calls"' EXIT
+  trap 'exit 1' INT TERM HUP
+  strict "calls=$(q "$calls") tmp=/t-tmp refused=$(q "${1-}")" 'fetch() { echo "fetch $1" >>"$calls"; }' 'gpg() { :; }' 'key_fingerprint() { [ "$1" = "$tmp/$refused.gpg" ] || echo "$repo_fingerprint"; }' 'install_file() { echo "install_file $1" >>"$calls"; }' 'write_rendered() { echo "write_rendered $1" >>"$calls"; }' install_repositories
+  cat "$calls"
+)
+REPOSITORY_FETCHES=$(for entry in "${APT_REPOSITORIES[@]}"; do repository_fields "$entry"; echo "fetch $repo_key_url"; done | paste -sd'|')
+REPOSITORY_WRITES=$(for entry in "${APT_REPOSITORIES[@]}"; do repository_fields "$entry"; echo "install_file $KEYRINGS/$repo_key.gpg"; [ -z "$repo_family" ] || echo "write_rendered $APT_PINS/$repo_name.pref"; echo "write_rendered $APT_SOURCES/$repo_name.sources"; done | paste -sd'|')
+check "apt repositories: every key fetched and verified first, then per repository its key, its pins and its source" equals "$(repos_case | paste -sd'|')" "exit 0|$REPOSITORY_FETCHES|$REPOSITORY_WRITES"
+repository_fields "${APT_REPOSITORIES[-1]}"
+check "apt repositories: a refused key, the last one included, stops before any key, pin or source is written" equals "$(repos_case "$repo_key" | paste -sd'|')" "worker: $repo_name apt key from $repo_key_url is not $repo_fingerprint alone, /etc/apt and $KEYRINGS left as is|exit $FAILURE_EXIT|$REPOSITORY_FETCHES"
+check "Google signing key: the live key holds GOOGLE_SIGNING_KEY alone (Go and the Chrome apt source)" equals "$(strict 'tmp=$(mktemp -d "$FIXTURE_TEMPLATE")' 'verified_key google "$GOOGLE_SIGNING_KEY_URL" "$tmp/google.gpg" "$GOOGLE_SIGNING_KEY" && echo verified' 'rm -rf -- "$tmp"' | paste -sd'|')" "verified|exit 0"
+check "Google signing key: another key is refused before any write" equals "$(strict 'tmp=/t-tmp' 'fetch() { :; }' 'gpg() { :; }' 'key_fingerprint() { echo 0000; }' 'install_file() { echo "install_file $1"; }' 'verified_key google "$GOOGLE_SIGNING_KEY_URL" "$tmp/google.gpg" "$GOOGLE_SIGNING_KEY"; install_file "$KEYRINGS/google-chrome.gpg"' | paste -sd'|')" "worker: google apt key from $(sed -n 's/^GOOGLE_SIGNING_KEY_URL=//p' "$CLI") is not $(sed -n 's/^GOOGLE_SIGNING_KEY=//p' "$CLI") alone, /etc/apt and /usr/share/keyrings left as is|exit $FAILURE_EXIT"
+check "the Chrome apt source is bootstrapped only from the verified Google key" sh -c 'sed -n "/^project_packages() {\$/,/^}\$/p" "$1" | grep -q "verified_key google \"\$GOOGLE_SIGNING_KEY_URL\" \"\$tmp/google.gpg\" \"\$GOOGLE_SIGNING_KEY\"" && ! sed -n "/^project_packages() {\$/,/^}\$/p" "$1" | grep -q "linux_signing_key.pub"' _ "$CLI"
+check "fnm whose archive does not match its GitHub release digest is refused before unzipping" equals "$(strict 'tmp=/t-tmp' 'RELEASE[fnm]=v1.0.0' 'fetch() { :; }' 'release_verified() { return 1; }' 'unzip() { echo unzip; }' 'install() { echo install; }' 'fnm_fetch /t-fnm dev' | paste -sd'|')" "worker: fnm: release asset not verified|exit $FAILURE_EXIT"
+check "fnm and the Supabase .deb are checked against their GitHub release digest before use" sh -c 'f=$(sed -n "/^fnm_fetch() {\$/,/^}\$/p" "$1"); p=$(sed -n "/^project_packages() {\$/,/^}\$/p" "$1"); printf "%s\n" "$f" | grep -q "release_verified Schniz/fnm .* digest" && printf "%s\n" "$p" | grep -q "release_verified supabase/cli .* digest"' _ "$CLI"
+check "dpkg-query failing: older PostgreSQL clients neither purged nor kept, the update stops" equals "$(strict "fake_installed='postgresql-client-16 1' dpkgq_mode=fail" "$DPKG_STUBS" pg_clients_purge | paste -sd'|')" "worker: dpkg-query cannot list the installed packages|exit $FAILURE_EXIT"
+check "dpkg-query failing: worker check names it" equals "$(strict "fake_installed='' dpkgq_mode=fail" "$DPKG_STUBS" 'problems=(); vendor_problems 2>/dev/null; printf "%s\n" "${problems[@]}" | grep -x "dpkg-query cannot list the installed packages"' | paste -sd'|')" "dpkg-query cannot list the installed packages|exit 0"
+check "every pinned family holds its repository's installed packages; PGDG pins none" bash -c 'for entry; do IFS="|" read -r name _ _ _ _ _ _ packages _ family <<<"$entry"; if [ "$name" = pgdg ]; then [ -z "$family" ] || exit 1; else for p in $packages; do case " $family " in *" $p "*) ;; *) exit 1 ;; esac; done; fi; done' _ "${APT_REPOSITORIES[@]}"
+LANGFUSE_CLIENT_KEY=$(sed -n 's/^LANGFUSE_CLIENT_KEY=//p' "$CLI")
+check "Claude Code sends Langfuse traces with the non-secret client key of the CLI, from its managed settings" equals "$(cli 'render /etc/claude-code/managed-settings.json' | jq -r '[.env.LANGFUSE_PUBLIC_KEY, .env.LANGFUSE_SECRET_KEY, .env.LANGFUSE_BASE_URL] | join(" ")')" "$LANGFUSE_CLIENT_KEY $LANGFUSE_CLIENT_KEY http://127.0.0.1:14319"
+check "the Codex tracer gets the same client key and reads no user file for keys" sh -c 'printf "%s\n" "$1" | grep -qF "LANGFUSE_CODEX_PUBLIC_KEY=$2 LANGFUSE_CODEX_SECRET_KEY=$2 " && ! printf "%s\n" "$1" | grep -q "settings.json\|@LANGFUSE"' _ "$(cli 'render /usr/local/bin/codex-langfuse-hook')" "$LANGFUSE_CLIENT_KEY"
+check "render refuses a repository file APT_REPOSITORIES does not declare" equals "$(strict 'render "$APT_SOURCES/t-none.sources"' | paste -sd' ')" "worker: no apt repository t-none in APT_REPOSITORIES exit 1"
+check "one DEV_PATH list for ~/.bashrc and the drop-ins, go, cargo and deno after npm and Bun, before ~/.local/bin; default Node last in ~/.bashrc, first in the drop-ins" sh -c 'case :$3 in *":\$HOME/.npm-global/bin:\$HOME/.bun/bin:\$HOME/go/bin:\$HOME/.cargo/bin:\$HOME/.deno/bin:\$HOME/.local/bin:"*) ;; *) exit 1 ;; esac; [ "$2" = "export PATH=\"$3\$HOME/$4:\$PATH\"" ] && printf "%s\n" "$1" | grep -qxF "Environment=PATH=%h/$4:%h/.happier/bin:$(printf "%s" "$3" | sed "s|\$HOME|%h|g")/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"' _ "$(cli 'render "$DEV_UNITS/$HAPPIER_UNIT.d/10-path.conf"')" "$BASHRC_LINE" "$(cli "dev_path '\$HOME'")" "$NODE_DEFAULT_BIN"
+PROFILE_MANAGED=$(cli 'printf "%s\n" "$PROFILE_BASHRC" "$(profile_path_line)"')
+bashrc_case() (
+  home=$(mktemp -d "$FIXTURE_TEMPLATE") || exit 1
+  trap 'rm -rf -- "$home"' EXIT
+  trap 'exit 1' INT TERM HUP
+  local inode
+  printf '%s\n' "$@" >"$home/.bashrc"
+  printf '%s\n' "$PROFILE_MANAGED" >"$home/.profile"
+  inode=$(stat -c %i "$home/.bashrc")
+  strict "DEV_HOME=$(q "$home")" 'chown() { :; }' bashrc_path | grep -vx 'exit 0'
+  [ "$(head -1 "$home/.bashrc")" = "$BASHRC_LINE" ] && echo "declared line first"
+  tail -n +2 "$home/.bashrc"
+  [ "$(stat -c %i "$home/.bashrc")" != "$inode" ] || echo untouched
+)
+check "~/.bashrc whose first line is another PATH line: line replaced, the rest kept" equals "$(bashrc_case 'export PATH="$HOME/.local/bin:$PATH"' 'export XDG_RUNTIME_DIR="/run/user/$(id -u)"' '# rest' | paste -sd'|')" 'declared line first|export XDG_RUNTIME_DIR="/run/user/$(id -u)"|# rest'
+check "~/.bashrc without a PATH line: declared line added first" equals "$(bashrc_case '# rest' | paste -sd'|')" 'declared line first|# rest'
+check "~/.bashrc already declared: file left untouched" equals "$(bashrc_case "$BASHRC_LINE" '# rest' | paste -sd'|')" 'declared line first|# rest|untouched'
+SKEL_LINES=('# ~/.profile: executed by the command interpreter for login shells.' 'if [ -n "$BASH_VERSION" ]; then' '    if [ -f "$HOME/.bashrc" ]; then' '	. "$HOME/.bashrc"' '    fi' 'fi' '' "# set PATH so it includes user's private bin if it exists" 'if [ -d "$HOME/bin" ] ; then' '    PATH="$HOME/bin:$PATH"' 'fi' '' "# set PATH so it includes user's private bin if it exists" 'if [ -d "$HOME/.local/bin" ] ; then' '    PATH="$HOME/.local/bin:$PATH"' 'fi')
+profile_case() (
+  home=$(mktemp -d "$FIXTURE_TEMPLATE") || exit 1
+  trap 'rm -rf -- "$home"' EXIT
+  trap 'exit 1' INT TERM HUP
+  local inode=
+  printf '%s\n' "${SKEL_LINES[@]}" >"$home/skel"
+  case $1 in
+    skel) cp "$home/skel" "$home/.profile" ;;
+    custom) { cat "$home/skel"; printf '%s\n' "${@:2}"; } >"$home/.profile" ;;
+    managed) printf '%s\n' "$PROFILE_MANAGED" >"$home/.profile"; inode=$(stat -c %i "$home/.profile") ;;
+  esac
+  strict "DEV_HOME=$(q "$home") SKEL_PROFILE=$(q "$home/skel")" 'chown() { :; }' profile_path | grep -vx 'exit 0' | sed "s|$home|~|g"
+  [ "$(cat "$home/.profile")" != "$PROFILE_MANAGED" ] || echo managed
+  [ "$(cat "$home/.profile")" = "$PROFILE_MANAGED" ] || paste -sd'|' "$home/.profile"
+  [ -z "$inode" ] || [ "$(stat -c %i "$home/.profile")" != "$inode" ] || echo untouched
+)
+PROFILE_PATH_LINE=${PROFILE_MANAGED#*$'\n'}
+check "~/.profile identical to the skeleton: the managed two lines" equals "$(profile_case skel)" managed
+check "no ~/.profile: the managed two lines" equals "$(profile_case none)" managed
+check "managed ~/.profile: left untouched" equals "$(profile_case managed | paste -sd' ')" "managed untouched"
+check "edited ~/.profile: the skeleton's ~/bin and ~/.local/bin blocks removed, the rest kept, the DEV_PATH line last, with a notice" equals "$(profile_case custom 'export T_CUSTOM=1')" "worker-notice: ~/.profile edited: Ubuntu's ~/bin and ~/.local/bin blocks removed, the DEV_PATH line for login shells written last, the rest kept
+$(printf '%s\n' "${SKEL_LINES[@]:0:7}" "${SKEL_LINES[11]}" 'export T_CUSTOM=1' "$PROFILE_PATH_LINE" | paste -sd'|')"
+check "edited ~/.profile already handled: left untouched, no notice" equals "$(profile_case custom 'export T_CUSTOM=1' >/dev/null; home=$(mktemp -d "$FIXTURE_TEMPLATE") || exit 1; trap 'rm -rf -- "$home"' EXIT; trap 'exit 1' INT TERM HUP; printf '%s\n' "${SKEL_LINES[@]:0:7}" "${SKEL_LINES[11]}" 'export T_CUSTOM=1' "$PROFILE_PATH_LINE" >"$home/.profile"; strict "DEV_HOME=$(q "$home") SKEL_PROFILE=/nonexistent" 'chown() { :; }' profile_path)" "exit 0"
+profile_problems_case() (
+  home=$(mktemp -d "$FIXTURE_TEMPLATE") || exit 1
+  trap 'rm -rf -- "$home"' EXIT
+  trap 'exit 1' INT TERM HUP
+  printf '%s\n' "$@" >"$home/.profile"
+  strict "DEV_HOME=$(q "$home")" 'problems=(); profile_problems; printf "problem: %s\n" "${problems[@]}"' | grep -vx 'exit 0' | sed "s|$home|~|g"
+)
+check "worker check on ~/.profile: an edited variant of the ~/bin block (no space before ;) is neither removed nor reported" equals "$(profile_problems_case 'if [ -d "$HOME/bin" ]; then' '    PATH="$HOME/bin:$PATH"' 'fi' "$PROFILE_PATH_LINE")" "problem: "
+check "worker check on ~/.profile: the skeleton's ~/.local/bin block reported, the same definition as the one removed" equals "$(profile_problems_case "${SKEL_LINES[@]:12:4}" "$PROFILE_PATH_LINE")" "problem: ~/.profile still holds Ubuntu's ~/bin or ~/.local/bin block"
+profile_shell_case() (
+  home=$(mktemp -d "$FIXTURE_TEMPLATE") || exit 1
+  trap 'rm -rf -- "$home"' EXIT
+  trap 'exit 1' INT TERM HUP
+  printf '%s\n' 'export T_CUSTOM=1' "$PROFILE_PATH_LINE" >"$home/.profile"
+  env -i HOME="$home" PATH="${1//\~/$home}" "$2" -c '. "$HOME/.profile"; printf %s "$PATH"' | sed "s|$home|~|g"
+)
+DEV_PATH_TILDE="$(cli "dev_path '~'")~/$NODE_DEFAULT_BIN"
+check "~/.profile that no longer sources ~/.bashrc: bash and sh login shells still get DEV_PATH first" equals "$(profile_shell_case /usr/bin:/bin bash) $(profile_shell_case /usr/bin:/bin sh)" "$DEV_PATH_TILDE:/usr/bin:/bin $DEV_PATH_TILDE:/usr/bin:/bin"
+check "~/.profile line after ~/.bashrc already set DEV_PATH: no entry added twice" equals "$(profile_shell_case "$DEV_PATH_TILDE:/usr/bin:/bin" bash)" "$DEV_PATH_TILDE:/usr/bin:/bin"
+check "~/.profile line with only ~/.npm-global/bin already on PATH from elsewhere: the whole DEV_PATH still added" equals "$(profile_shell_case "~/.npm-global/bin:/usr/bin:/bin" bash)" "$DEV_PATH_TILDE:~/.npm-global/bin:/usr/bin:/bin"
+digest_case() (
+  d=$(mktemp -d "$FIXTURE_TEMPLATE") || exit 1
+  trap 'rm -rf -- "$d"' EXIT
+  trap 'exit 1' INT TERM HUP
+  printf payload >"$d/asset.tar.xz"
+  strict "assets=$(q "$1")" 'fetch() { printf "{\"assets\": %s}" "$assets"; }' "release_verified o/r v1 $(q "$d/asset.tar.xz") digest"
+)
+PAYLOAD_DIGEST="\"sha256:$(printf payload | sha256sum | cut -d' ' -f1)\""
+DIGEST_REFUSED="asset.tar.xz is not a verified asset of o/r v1 (GitHub digest verification) exit 1"
+check "release asset matching the digest GitHub recorded: accepted" equals "$(digest_case "[{\"name\": \"asset.tar.xz\", \"digest\": $PAYLOAD_DIGEST}]" | paste -sd' ')" "exit 0"
+check "release asset differing from its recorded digest: refused" equals "$(digest_case '[{"name": "asset.tar.xz", "digest": "sha256:0000"}]' | paste -sd' ')" "$DIGEST_REFUSED"
+check "release asset without a recorded digest: refused" equals "$(digest_case '[{"name": "asset.tar.xz", "digest": null}]' | paste -sd' ')" "$DIGEST_REFUSED"
+check "release asset matching only the digest of another asset: refused" equals "$(digest_case "[{\"name\": \"other.tar.xz\", \"digest\": $PAYLOAD_DIGEST}, {\"name\": \"asset.tar.xz\", \"digest\": \"sha256:0000\"}]" | paste -sd' ')" "$DIGEST_REFUSED"
+PG_A=postgresql-client-$((PG_CLIENT_MAJOR - 3)) PG_NEEDED=postgresql-client-$((PG_CLIENT_MAJOR - 2)) PG_B=postgresql-client-$((PG_CLIENT_MAJOR - 1))
+IFS= read -r -d '' PG_STUBS <<'SH'
+apt-get() {
+  echo "apt-get $*" >>"$calls"
+  shift 3
+  local p
+  for p; do echo "Purg $p [1]"; done
+  [[ " $* " != *" $needed "* ]] || echo "Remv $server [1]"
+  [[ " $* " != *" $a "* || " $* " != *" $b "* ]] || echo "Remv t-either [1]"
+}
+SH
+pg_case() (
+  calls=$(mktemp "$FIXTURE_TEMPLATE") || exit 1
+  trap 'rm -rf -- "$calls"' EXIT
+  trap 'exit 1' INT TERM HUP
+  strict "calls=$(q "$calls") a=$PG_A needed=$PG_NEEDED b=$PG_B server=postgresql-$((PG_CLIENT_MAJOR - 2)) dpkg_mode=${2:-ok} fake_installed=$(q "$(printf '%s 1\n' "$PG_A" "$PG_NEEDED" "$PG_B" "postgresql-client-$PG_CLIENT_MAJOR")")" "$DPKG_STUBS" "$PG_STUBS" "$1"
+  cat "$calls"
+)
+PG_SERVER=postgresql-$((PG_CLIENT_MAJOR - 2))
+check "older PostgreSQL clients: the one a server depends on kept, the one whose purge with the others would remove a package kept, the rest purged, the update goes on" equals "$(pg_case pg_clients_purge | paste -sd'|')" "worker-notice: $PG_NEEDED kept: purging it would also remove $PG_SERVER|worker-notice: $PG_B kept: purging it would also remove t-either|exit 0|apt-get -s -q purge $PG_A|apt-get -s -q purge $PG_A $PG_NEEDED|apt-get -s -q purge $PG_A $PG_B|dpkg --purge $PG_A"
+check "worker check on older PostgreSQL clients: the kept ones are notices, the unneeded one a problem" equals "$(pg_case 'problems=(); pg_clients_problems; printf "problem: %s\n" "${problems[@]}"' | grep -v '^apt-get ' | paste -sd'|')" "worker-notice: $PG_NEEDED kept: purging it would also remove $PG_SERVER|worker-notice: $PG_B kept: purging it would also remove t-either|problem: $PG_A installed and needed by no package, purged by the next worker update project|exit 0"
+check "dpkg lock held by another process: the purge of an older PostgreSQL client waits for it, then purges" equals "$(pg_case pg_clients_purge locked | grep -v '^worker-notice: ' | paste -sd'|')" "exit 0|apt-get -s -q purge $PG_A|apt-get -s -q purge $PG_A $PG_NEEDED|apt-get -s -q purge $PG_A $PG_B|dpkg --purge $PG_A|sleep 5|dpkg --purge $PG_A"
+
+NAME=
+ADMIN_ENV=/home/adminui/admin-ui/.env.local
+TAILNET=absent
+NODE_ID=
+TS_NAME=t-$(od -An -N6 -tx1 /dev/urandom | tr -d " \n")
+admin_secret() { incus --project default exec admin -- sed -n "s/^$1=//p" "$ADMIN_ENV" </dev/null; }
+node_id() { incus --project projects exec "$NAME" -- sh -c 'tailscale status --json | jq -er ".Self.ID | select(length > 0)"' </dev/null; }
+# TAILNET: absent (no join tried), joining (tailscale up started, node identity not read yet), joined (NODE_ID known)
+tailnet_leave() {
+  [ "$TAILNET" != absent ] || return 0
+  [ "$TAILNET" = joined ] || { NODE_ID=$(node_id) && TAILNET=joined; } || NODE_ID=
+  # a node is deleted by its own ID only, read from the throwaway: a name can belong to another device or have been renamed by Tailscale
+  [ -n "$NODE_ID" ] || { echo "FAIL tailnet node of $NAME (asked as $TS_NAME) has no known ID, not deleted: remove it in the Tailscale console (docs/cleanup.md section 8)"; return 1; }
+  incus --project default exec admin -- bash -c 'set -euo pipefail
+    env=$1 node=$2
+    id=$(sed -n "s/^TS_OAUTH_CLIENT_ID=//p" "$env") secret=$(sed -n "s/^TS_OAUTH_CLIENT_SECRET=//p" "$env")
+    token=$(printf "client_id=%s&client_secret=%s" "$id" "$secret" | curl -fsS --max-time 30 -d @- https://api.tailscale.com/api/v2/oauth/token | jq -er .access_token)
+    api() { printf "header = \"Authorization: Bearer %s\"\n" "$token" | curl -sS --max-time 30 -K - "$@"; }
+    api -f "https://api.tailscale.com/api/v2/device/$node" | jq -e --arg n "$node" ".nodeId == \$n and .isExternal == false and any(.tags[]?; . == \"tag:worker\")" >/dev/null
+    api -f -X DELETE "https://api.tailscale.com/api/v2/device/$node" >/dev/null
+    [ "$(api -o /dev/null -w "%{http_code}" "https://api.tailscale.com/api/v2/device/$node")" = 404 ]' _ "$ADMIN_ENV" "$NODE_ID" </dev/null || { echo "FAIL tailnet node $NODE_ID of $NAME not deleted: remove it in the Tailscale console (docs/cleanup.md section 8)"; return 1; }
+  TAILNET=absent NODE_ID=
+}
+cleanup() {
+  local status=0
+  case $RUN_LOGS in /tmp/tmp.?*) rm -rf -- "$RUN_LOGS" ;; esac
+  tailnet_leave || status=1
+  [ -z "$NAME" ] || "$THROWAWAY" drop "$NAME" || { echo "FAIL $NAME not deleted or its SigNoz or Langfuse data not purged"; status=1; }
+  [ "$status" = 0 ] || exit 1
+}
+trap cleanup EXIT
+NAME=$("$THROWAWAY" launch t-hooks $$) || exit 1
+export DEV_UID
+DEV_UID=$(incus --project projects exec "$NAME" -- id -u dev </dev/null) || exit 1
+echo "== container $NAME"
+incus --project projects exec "$NAME" -- timeout 180 sh -c 'until systemctl is-active --quiet docker && getent hosts deb.debian.org >/dev/null; do sleep 2; done' </dev/null || exit 1
+incus --project projects file push --uid 0 --gid 0 --mode 0755 "$CLI" "$NAME/usr/local/sbin/worker" >/dev/null || exit 1
+npx_cache() { incus --project projects exec "$NAME" -- sh -c 'ls -A /home/dev/.npm/_npx 2>/dev/null; ls -A /root/.npm/_npx 2>/dev/null' </dev/null; }
+NPX_BEFORE=$(npx_cache)
+incus --project projects exec "$NAME" -- sh -c 'DEBIAN_FRONTEND=noninteractive apt-get remove -y -q libwoff1 >/dev/null 2>&1; ! dpkg -s libwoff1 >/dev/null 2>&1' </dev/null || { echo "FAIL libwoff1 (a WebKit dependency of Playwright) not removable before the update"; exit 1; }
+incus --project projects exec "$NAME" -- sh -c 'export DEBIAN_FRONTEND=noninteractive; apt-get update -q >/dev/null 2>&1 && apt-get install -y -q --no-install-recommends "$1" >/dev/null 2>&1 && dpkg -s "$1" >/dev/null 2>&1' _ "$OLD_PG_CLIENT" </dev/null || { echo "FAIL $OLD_PG_CLIENT not installable before the update"; exit 1; }
+relay_of() { incus --project projects exec "$NAME" -- sh -c 'jq -r ".activeServerId as \$n | .servers[\$n] | [.serverUrl, .webappUrl] | join(\" \")" /home/dev/.happier/settings.json' </dev/null; }
+RELAY_BEFORE=$(relay_of)
+UPDATE_INPUT=$RELEASE_INPUT$'\n'${RELAY_BEFORE%% *}
+export UPDATE_INPUT
+ct() { incus --project projects exec "${NAME:?}" -- "$@" </dev/null; }
+ct_strict() { { library; printf '%s\n' "$@"; } | incus --project projects exec "${NAME:?}" -- bash -s 2>&1; echo "exit $?"; }
+repository_files() { local entry; for entry in "${APT_REPOSITORIES[@]}"; do repository_fields "$entry"; printf '%s\n' "$APT_SOURCES/$repo_name.sources" "$APT_PINS/$repo_name.pref" "$KEYRINGS/$repo_key.gpg"; done; }
+packages_of() { ct dpkg-query -W -f '${db:Status-Status} ${Package} ${Version}\n' | awk '$1 == "installed" {print $2, $3}' | LC_ALL=C sort; }
+state_of() { packages_of; ct sh -c 'for f in "$@"; do stat -c "%n %Y %a %U" "$f" && sha256sum <"$f"; done' _ $(repository_files) "$DEV_HOME/.bashrc" "$DEV_HOME/.profile" "$DEV_UNITS/$HAPPIER_UNIT.d/10-path.conf" "$DEV_UNITS/$REMOTE_CONTROL_UNIT.d/10-path.conf" /usr/local/bin/shellcheck 2>&1; }
+update_status() { printf '%s\n' "${2:-$UPDATE_INPUT}" | timeout 2400 incus --project projects exec "${NAME:?}" -- timeout 2400 worker update project >"$1" 2>&1; echo $?; }
+updated() { local status; status=$(update_status "$@"); [ "$status" = 0 ] || { echo "     exit $status"; tail -5 "$1"; return 1; }; }
+eval "$(sed -n '/^DEV_UNITS=/p; /^HAPPIER_UNIT=/p; /^REMOTE_CONTROL_UNIT=/p; /^DEV_PATH=/p' "$CLI")"
+check "worker update project installs the agent configuration" sh -c 'printf "%s\n" "$UPDATE_INPUT" | timeout 2400 incus --project projects exec "$1" -- timeout 2400 worker update project >$RUN_LOGS/update.log 2>&1 || { tail -20 $RUN_LOGS/update.log; exit 1; }' _ "$NAME"
+rm -f $RUN_LOGS/update.log
+[ "$fails" -eq 0 ] || exit 1
+check "Playwright system dependencies refreshed by the update (libwoff1 reinstalled), no npx cache left" sh -c 'incus --project projects exec "$1" -- dpkg -s libwoff1 </dev/null >/dev/null 2>&1 && [ "$2" = "$3" ]' _ "$NAME" "$(npx_cache)" "$NPX_BEFORE"
+check "Playwright: neither browsers nor a global CLI in the container" sh -c 'incus --project projects exec "$1" -- sudo -H -u dev bash -c ". ~/.bashrc; [ ! -e ~/.cache/ms-playwright ] && ! command -v playwright" </dev/null >/dev/null' _ "$NAME"
+check "approved tools at the versions worker releases resolved (uv and uvx, Deno, Go, Composer, yq, corepack, rustup, Rust, ShellCheck)" equals "$(incus --project projects exec "$NAME" -- sudo -H -u dev bash -c 'cd; . ~/.bashrc; uv --version | cut -d" " -f2; uvx --version | cut -d" " -f2; deno --version | head -1 | cut -d" " -f2; go env GOVERSION; composer --version 2>/dev/null | cut -d" " -f3; yq --version | sed "s/.* //"; corepack --version; rustup --version 2>/dev/null | cut -d" " -f2; rustc --version | cut -d" " -f2; shellcheck --version | sed -n "s/^version: /v/p"' </dev/null | paste -sd' ')" "$(python3 -c 'import json, sys; m = json.loads(sys.argv[1]); print(m["uv"], m["uv"], m["deno"][1:], m["go"], m["composer"], m["yq"], m["corepack"], m["rustup"], m["rust"], m["shellcheck"])' "$RELEASES")"
+check "Rust: only the manifest toolchain, minimal profile, rustup self-update off, proxies in ~/.cargo/bin" sh -c 'incus --project projects exec "$1" -- sudo -H -u dev bash -c ". ~/.bashrc; [ \"\$(rustup toolchain list | cut -d\" \" -f1)\" = $2-x86_64-unknown-linux-gnu ] && [ \"\$(rustup show profile)\" = minimal ] && grep -qx \"auto_self_update = \\\"disable\\\"\" ~/.rustup/settings.toml && [ \"\$(command -v cargo)\" = \$HOME/.cargo/bin/cargo ] && cargo --version" </dev/null >/dev/null' _ "$NAME" "$(python3 -c 'import json, sys; print(json.loads(sys.argv[1])["rust"])' "$RELEASES")"
+rust_case() { { library; echo 'set +e; trap - ERR'; echo "as_dev retry rust_update $1 $2 >/dev/null 2>&1; echo \"exit \$?\"; as_dev bash -c '. ~/.bashrc; rustup --version 2>/dev/null | cut -d\" \" -f2; rustup toolchain list | cut -d\" \" -f1' | paste -sd' '"; } | incus --project projects exec "$NAME" -- bash -s | paste -sd' '; }
+RUST_MANIFEST=$(python3 -c 'import json, sys; m = json.loads(sys.argv[1]); print(m["rustup"], m["rust"])' "$RELEASES")
+check "rust_update to other exact versions: rustup replaced, only the requested toolchain left" equals "$(rust_case 1.28.2 1.98.0)" "exit 0 1.28.2 1.98.0-x86_64-unknown-linux-gnu"
+check "rust_update back to the manifest versions" equals "$(rust_case $RUST_MANIFEST)" "exit 0 ${RUST_MANIFEST% *} ${RUST_MANIFEST#* }-x86_64-unknown-linux-gnu"
+incus --project projects exec "$NAME" -- rm /home/dev/.cargo/bin/cargo </dev/null
+check "rust_update after an interrupted install left no cargo: pinned installer rerun, cargo back at the manifest version" equals "$(rust_case $RUST_MANIFEST) $(incus --project projects exec "$NAME" -- sudo -H -u dev bash -c '. ~/.bashrc; cargo --version | cut -d" " -f2' </dev/null)" "exit 0 ${RUST_MANIFEST% *} ${RUST_MANIFEST#* }-x86_64-unknown-linux-gnu ${RUST_MANIFEST#* }"
+check "PostgreSQL $PG_CLIENT_MAJOR client from the PGDG repository, Java $(sed -n 's/.*openjdk-\([0-9]*\)-jdk-headless.*/\1/p' "$CLI") headless" sh -c 'incus --project projects exec "$1" -- sh -c "psql --version | grep -q \" $2\\.\" && pg_dump --version | grep -q \" $2\\.\" && apt-cache policy postgresql-client-$2 | grep -q apt.postgresql.org && java -version 2>&1 | grep -q \"\\\"$3\\.\"" </dev/null' _ "$NAME" "$PG_CLIENT_MAJOR" "$(sed -n 's/.*openjdk-\([0-9]*\)-jdk-headless.*/\1/p' "$CLI")"
+check "corepack shims pnpm and yarn run without a prompt and pin nothing" sh -c 'incus --project projects exec "$1" -- sudo -H -u dev bash -c ". ~/.bashrc; d=\$(mktemp -d); cd \$d && echo {} >package.json && pnpm --version && yarn --version && [ \"\$(cat package.json)\" = {} ]; s=\$?; rm -rf \$d ~/.cache/node/corepack; exit \$s" </dev/null >/dev/null' _ "$NAME"
+verify_case() { (github_token; printf '%s\n' "$2") | incus --project projects exec "$NAME" -- sudo -H -u dev bash -c "read -r GH_TOKEN; read -r payload; export GH_TOKEN; d=\$(mktemp -d); cd \$d; $(sed -n '/^FETCH_BUDGET=/p; /^FETCH_OPTS=/p; /^fetch() {$/,/^}$/p; /^release_verified() {$/,/^}$/p' "$CLI"); if [ \"\$payload\" = real ]; then fetch https://github.com/mikefarah/yq/releases/download/$1/yq_linux_amd64 -o yq_linux_amd64; else printf tampered >yq_linux_amd64; fi; release_verified mikefarah/yq $1 \$d/yq_linux_amd64 release 2>&1; echo \"exit \$?\"; rm -rf \$d" | tr '\n' ' '; }
+YQ_TAG=$(python3 -c 'import json, sys; print(json.loads(sys.argv[1])["yq"] or "")' "$RELEASES")
+[ -z "$YQ_TAG" ] || check "release asset signed by GitHub for its release: accepted" equals "$(verify_case "$YQ_TAG" real)" "exit 0 "
+[ -z "$YQ_TAG" ] || check "file not in the signed asset list of the release: refused" equals "$(verify_case "$YQ_TAG" tampered)" "yq_linux_amd64 is not a verified asset of mikefarah/yq $YQ_TAG (GitHub release verification) exit 1 "
+check "rw is the short name of the worker CLI" equals "$(incus --project projects exec "$NAME" -- sh -c 'readlink /usr/local/sbin/rw; rw exit-codes >/dev/null && echo runs' </dev/null | paste -sd' ')" "/usr/local/sbin/worker runs"
+check "collector user otelcol-contrib at UID 900, the UID of its useradd in template.md section 2" equals "$(ct id -u otelcol-contrib)" 900
+check "worker check: every declared file and service in place" equals "$(incus --project projects exec "$NAME" -- worker check </dev/null 2>&1)" "worker check: ok"
+FNM_TAG=$(python3 -c 'import json, sys; print(json.loads(sys.argv[1])["fnm"] or "")' "$RELEASES")
+ct sh -c 'mv /home/dev/.local/share/fnm/fnm /home/dev/.local/share/fnm/fnm.before-test'
+check "worker update fnm installs the digest-checked fnm of the manifest for dev (first installation of template)" sh -c 'printf "%s\n" "$2" | incus --project projects exec "$1" -- worker update fnm >/dev/null 2>&1 && [ "$(incus --project projects exec "$1" -- sh -c "stat -c %U:%a /home/dev/.local/share/fnm/fnm && sudo -H -u dev /home/dev/.local/share/fnm/fnm --version" </dev/null | paste -sd" ")" = "dev:755 fnm ${3#v}" ]' _ "$NAME" "$RELEASE_INPUT" "$FNM_TAG"
+ct rm -f /home/dev/.local/share/fnm/fnm.before-test
+echo "== vendor tracks, ShellCheck and the PATH of dev after the update"
+track_state() {
+  incus --project projects exec "${NAME:?}" -- bash -s -- "$KEYRINGS" "${REPOSITORY_FIELDS[*]}" "${APT_REPOSITORIES[@]}" <<'SH'
+keyrings=$1 fields=$2
+shift 2
+for entry; do
+  IFS='|' read -r $fields <<<"$entry"
+  echo "$repo_name $(gpg --show-keys --with-colons "$keyrings/$repo_key.gpg" 2>/dev/null | awk -F: '$1 == "pub" {n++} $1 == "fpr" && !f {f = $10} END {print n, f}')"
+  priority=500
+  [ -z "$repo_family" ] || priority=990
+  for p in $repo_packages; do
+    policy=$(apt-cache policy "$p")
+    installed=$(awk '$1 == "Installed:" {print $2}' <<<"$policy") candidate=$(awk '$1 == "Candidate:" {print $2}' <<<"$policy")
+    if [[ $installed == $repo_track ]] && [ "$installed" = "$candidate" ] && grep -A1 -xF " *** $installed $priority" <<<"$policy" | grep -qF " $repo_uri "; then echo "$p latest of $repo_track from $repo_uri at priority $priority"; else echo "$p installed '$installed', candidate '$candidate'"; fi
+  done
+done
+SH
+}
+TRACKS_WANTED=$(for entry in "${APT_REPOSITORIES[@]}"; do repository_fields "$entry"; echo "$repo_name 1 $repo_fingerprint"; priority=500; [ -z "$repo_family" ] || priority=990; for p in $repo_packages; do echo "$p latest of $repo_track from $repo_uri at priority $priority"; done; done)
+check "each repository key holds its pinned fingerprint alone; each track package at the latest version of its track, from its repository, at 990 where its family is pinned and 500 for PGDG" equals "$(track_state)" "$TRACKS_WANTED"
+RESOLVE="libpq-dev=pgdg postgresql=pgdg postgresql-client=pgdg redis=redis redis-server=redis cmake-curses-gui=kitware mysql-server=mysql libmysqlclient-dev=ubuntu"
+resolve_state() {
+  incus --project projects exec "${NAME:?}" -- bash -s -- "$RESOLVE" "$(for entry in "${APT_REPOSITORIES[@]}"; do repository_fields "$entry"; printf '%s=%s ' "$repo_name" "$repo_uri"; done)" <<'SH'
+for pair in $1; do
+  p=${pair%=*}
+  apt-get -s -q install "$p" >/dev/null 2>&1 || { echo "$p unresolvable"; continue; }
+  candidate=$(apt-cache policy "$p" | awk '$1 == "Candidate:" {print $2}')
+  uri=$(apt-cache madison "$p" | awk -F' [|] ' -v v="$candidate" '$2 == v {print $3; exit}')
+  origin=ubuntu
+  for repo in $2; do case $uri in "${repo#*=} "* | "${repo#*=}/ "*) origin=${repo%%=*} ;; esac; done
+  echo "$p from $origin"
+done
+SH
+}
+check "apt-get -s install resolves each project package without error, to its intended repository (PGDG whole, vendor families, Ubuntu's libmysqlclient-dev)" equals "$(resolve_state | paste -sd' ')" "$(for pair in $RESOLVE; do printf '%s from %s ' "${pair%=*}" "${pair#*=}"; done | sed 's/ $//')"
+check "redis-cli, cmake and mysql run from the vendor packages" sh -c 'incus --project projects exec "$1" -- sudo -H -u dev bash -c ". ~/.bashrc; redis-cli --version && cmake --version && mysql --version" </dev/null >/dev/null' _ "$NAME"
+check "ShellCheck of the release worker releases resolved, in /usr/local/bin" equals "$(ct sudo -H -u dev bash -c '. ~/.bashrc; command -v shellcheck; shellcheck --version | sed -n "s/^version: /v/p"' | paste -sd' ')" "/usr/local/bin/shellcheck $(python3 -c 'import json, sys; print(json.loads(sys.argv[1])["shellcheck"])' "$RELEASES")"
+digest_real() { { printf 'GITHUB_TOKEN=%q\n' "$(github_token)"; library; printf '%s\n' "d=\$(mktemp -d); trap 'rm -rf \"\$d\"' EXIT; a=shellcheck-$1.linux.x86_64.tar.xz" "if [ $2 = real ]; then fetch https://github.com/koalaman/shellcheck/releases/download/$1/\$a -o \$d/\$a; else printf tampered >\$d/\$a; fi" "release_verified koalaman/shellcheck $1 \$d/\$a digest"; } | incus --project projects exec "${NAME:?}" -- bash -s 2>&1; echo "exit $?"; }
+SHELLCHECK_TAG=$(python3 -c 'import json, sys; print(json.loads(sys.argv[1])["shellcheck"] or "")' "$RELEASES")
+[ -z "$SHELLCHECK_TAG" ] || check "real ShellCheck release asset: matches the digest GitHub recorded" equals "$(digest_real "$SHELLCHECK_TAG" real | paste -sd' ')" "exit 0"
+[ -z "$SHELLCHECK_TAG" ] || check "altered ShellCheck asset: refused" equals "$(digest_real "$SHELLCHECK_TAG" tampered | paste -sd' ')" "shellcheck-$SHELLCHECK_TAG.linux.x86_64.tar.xz is not a verified asset of koalaman/shellcheck $SHELLCHECK_TAG (GitHub digest verification) exit 1"
+FOREIGN_URL=$(printf '%s\n' "${APT_REPOSITORIES[@]}" | awk -F'|' '$1 == "kitware" {print $3}')
+repository_fields "$(printf '%s\n' "${APT_REPOSITORIES[@]}" | grep '^redis|')"
+REDIS_KEY_URL=$repo_key_url REDIS_FINGERPRINT=$repo_fingerprint
+apt_state() { ct sh -c 'find /etc/apt /usr/share/keyrings -type f -print0 | sort -z | xargs -0 sha256sum'; }
+APT_BEFORE=$(apt_state)
+key_case() { ct_strict 'tmp=$(mktemp -d); trap '"'"'rm -rf "$tmp"'"'"' EXIT; eval "real_$(declare -f fetch)"' "fetch() { if [ \"\$1\" = $REDIS_KEY_URL ]; then $1; else real_fetch \"\$@\"; fi; }" install_repositories | paste -sd' '; }
+KEY_REFUSED="worker: redis apt key from $REDIS_KEY_URL is not $REDIS_FINGERPRINT alone, /etc/apt and $KEYRINGS left as is exit $FAILURE_EXIT | $APT_BEFORE"
+check "another vendor's key served at the Redis key URL: refused, /etc/apt and the keyrings left as they were" equals "$(key_case "real_fetch $FOREIGN_URL \"\${@:2}\"") | $(apt_state)" "$KEY_REFUSED"
+check "the Redis key plus a second key served at the Redis key URL: refused, /etc/apt and the keyrings left as they were" equals "$(key_case "real_fetch \"\$1\" -o \"\$3.redis\" && real_fetch $FOREIGN_URL -o \"\$3.other\" && gpg --dearmor <\"\$3.redis\" >\"\$3.redis.gpg\" && gpg --dearmor <\"\$3.other\" >\"\$3.other.gpg\" && cat \"\$3.redis.gpg\" \"\$3.other.gpg\" | gpg --enarmor >\"\$3\"") | $(apt_state)" "$KEY_REFUSED"
+check "first line of ~/.bashrc is the PATH line of the CLI, ~/.profile the managed two lines" sh -c '[ "$(incus --project projects exec "$1" -- head -1 "$2/.bashrc" </dev/null)" = "$3" ] && [ "$(incus --project projects exec "$1" -- cat "$2/.profile" </dev/null)" = "$4" ]' _ "$NAME" "$DEV_HOME" "$BASHRC_LINE" "$PROFILE_MANAGED"
+DEV_PATH_EXPANDED="$(cli "dev_path $(q "$DEV_HOME")")$DEV_HOME/$NODE_DEFAULT_BIN"
+check "login shell of a shell other than bash (sh -l): the DEV_PATH directories first, in order" sh -c 'case $1 in "$2":*) ;; *) echo "     got $1"; exit 1 ;; esac' _ "$(ct sudo -u dev -H env -i HOME="$DEV_HOME" PATH=/usr/bin:/bin sh -lc 'printf %s "$PATH"')" "$DEV_PATH_EXPANDED"
+check "bash login shell: each DEV_PATH directory once" sh -c '[ -z "$(printf "%s" "$1" | tr : "\n" | sort | uniq -d)" ] && case $1 in "$2":*) ;; *) exit 1 ;; esac' _ "$(incus --project projects exec "$NAME" -- sudo -iu dev bash -s <<<'printf %s "$PATH"')" "$DEV_PATH_EXPANDED"
+ct sh -c '{ cat /etc/skel/.profile; echo "export T_CUSTOM=1"; } >"$1/.profile"' _ "$DEV_HOME"
+check "edited ~/.profile in the container: Ubuntu's ~/bin and ~/.local/bin blocks removed, the edit kept, the DEV_PATH line last, with a notice" sh -c 'printf "%s\n" "$1" | grep -q "^worker-notice: $2/.profile edited: " && ! printf "%s\n" "$3" | grep -qE "^ +PATH=\"\\\$HOME/(bin|\.local/bin):" && printf "%s\n" "$3" | grep -qx "export T_CUSTOM=1" && [ "$(printf "%s\n" "$3" | tail -1)" = "$4" ]' _ "$(ct_strict profile_path)" "$DEV_HOME" "$(ct cat "$DEV_HOME/.profile")" "$PROFILE_PATH_LINE"
+check "worker check accepts the edited ~/.profile" equals "$(ct worker check 2>&1)" "worker check: ok"
+ct sh -c 'echo "export T_CUSTOM=1" >"$1/.profile"' _ "$DEV_HOME"
+ct_strict profile_path >/dev/null
+check "edited ~/.profile that no longer sources ~/.bashrc: a bash login shell still gets the DEV_PATH directories first" sh -c 'case $1 in "$2":*) ;; *) echo "     got $1"; exit 1 ;; esac' _ "$(incus --project projects exec "$NAME" -- sudo -iu dev bash -s <<<'printf %s "$PATH"')" "$DEV_PATH_EXPANDED"
+ct sh -c 'cp /etc/skel/.profile "$1/.profile"' _ "$DEV_HOME"
+check "skeleton ~/.profile back: the managed two lines again" equals "$(ct_strict profile_path | paste -sd' ') | $(ct cat "$DEV_HOME/.profile")" "exit 0 | $PROFILE_MANAGED"
+PROBES="go/bin/t-path-go .cargo/bin/t-path-cargo .deno/bin/t-path-deno"
+ORDER_PROBES=$(printf "%s/t-path-order " "${DEV_PATH[@]}")
+ct sudo -u dev sh -c 'cd && for p; do mkdir -p "${p%/*}" && printf "#!/bin/sh\n" >"$p" && chmod 755 "$p"; done' _ $PROBES $ORDER_PROBES || { echo "FAIL PATH probes not created"; exit 1; }
+PATH_WANTED="$(for p in $PROBES; do printf '%s ' "$DEV_HOME/$p"; done)$DEV_HOME/.cargo/bin/rustc $DEV_HOME/$NODE_DEFAULT_BIN/node | $(for p in $ORDER_PROBES; do printf '%s ' "$DEV_HOME/$p"; done | sed 's/ $//')"
+LOOKUP='command -v t-path-go t-path-cargo t-path-deno rustc node | paste -sd" " -; type -ap t-path-order | cat -n | sort -k2 -u | sort -n | cut -f2- | paste -sd" " -'
+dev_shell() { incus --project projects exec "${NAME:?}" -- sudo -iu dev bash "$@" <<<"$LOOKUP" 2>/dev/null | paste -sd'|' | sed 's/|/ | /'; }
+check "login shell of dev (SSH, sudo -i, bash -lc): probes found, one name in every DEV_PATH directory resolved in DEV_PATH order, rustc from ~/.cargo/bin, node the fnm default" equals "$(dev_shell -s)" "$PATH_WANTED"
+check "interactive shell of dev: same order" equals "$(dev_shell -is)" "$PATH_WANTED"
+unit_path() {
+  ct sudo -H -u dev env XDG_RUNTIME_DIR="/run/user/$DEV_UID" sh -c 'u=$HOME/.config/systemd/user/$1; [ ! -e "$u" ] || exit 1; printf "%s\n" "[Unit]" "Description=t-path" "[Service]" "Type=oneshot" "ExecStart=/bin/bash %h/t-path-lookup" >"$u" && printf "%s\n" "$2 >$XDG_RUNTIME_DIR/t-path-out" >"$HOME/t-path-lookup" && systemctl --user daemon-reload && systemctl --user start "$1" && cat "$XDG_RUNTIME_DIR/t-path-out"; s=$?; rm -f "$u" "$HOME/t-path-lookup" "$XDG_RUNTIME_DIR/t-path-out"; systemctl --user daemon-reload; exit $s' _ "$REMOTE_CONTROL_UNIT" "{ $LOOKUP; }" | paste -sd'|' | sed 's/|/ | /'
+}
+check "user unit with the 10-path.conf drop-in: same binaries, same order" equals "$(unit_path)" "$PATH_WANTED"
+ct sudo -u dev sh -c 'cd && rm -f "$@"' _ $PROBES $ORDER_PROBES
+STATE_AFTER=$(state_of)
+check "second update: succeeds" updated $RUN_LOGS/update.log
+check "second update: packages, sources, pins, keys, ~/.bashrc, ~/.profile, drop-ins and ShellCheck unchanged" equals "$(state_of)" "$STATE_AFTER"
+NO_SHELLCHECK_INPUT=$(python3 -c 'import json, sys; m = json.loads(sys.argv[1]); m["shellcheck"] = None; print(json.dumps(m))' "${UPDATE_INPUT%%$'\n'*}")$'\n'${UPDATE_INPUT#*$'\n'}
+unresolved_update() { updated "$@" && grep -qx "worker-notice: SKIPPED shellcheck: release not resolved by worker releases" "$1"; }
+check "update with ShellCheck unresolved: succeeds with the SKIPPED notice" unresolved_update $RUN_LOGS/update.log "$NO_SHELLCHECK_INPUT"
+ct sh -c 'export DEBIAN_FRONTEND=noninteractive; apt-get purge -y -q --autoremove $1 >/dev/null 2>&1; shift; rm -f "$@" /usr/local/bin/shellcheck; apt-get update -q >/dev/null 2>&1' _ "$TARGETS" $(repository_files) || { echo "FAIL vendor tracks not removed for the fresh install"; exit 1; }
+check "fresh install: no track package, source, pin, key or ShellCheck left" sh -c '[ -z "$(incus --project projects exec "$1" -- sh -c "ls \"\$@\" /usr/local/bin/shellcheck 2>/dev/null" _ $2 </dev/null)" ] && [ -z "$(incus --project projects exec "$1" -- dpkg-query -W -f "\${db:Status-Status}\n" $3 </dev/null 2>/dev/null | grep -x installed)" ]' _ "$NAME" "$(repository_files | paste -sd' ')" "$TARGETS"
+check "fresh install: update succeeds" updated $RUN_LOGS/update.log
+rm -f $RUN_LOGS/update.log
+check "fresh install: keys, tracks and pins as declared" equals "$(track_state)" "$TRACKS_WANTED"
+check "fresh install: ShellCheck at the release, worker check passes" equals "$(ct /usr/local/bin/shellcheck --version | sed -n 's/^version: /v/p') | $(ct worker check 2>&1)" "$SHELLCHECK_TAG | worker check: ok"
+check "Google Workspace CLI, CLI for Microsoft 365 and EAS CLI run for dev" sh -c 'incus --project projects exec "$1" -- sudo -H -u dev bash -c "cd; . ~/.bashrc; gws --version && m365 version && eas --version" </dev/null >/dev/null' _ "$NAME"
+check "file-based credential storage and telemetry off in dev's sessions and systemd units (/etc/environment)" sh -c 'incus --project projects exec "$1" -- sudo -H -u dev env XDG_RUNTIME_DIR=/run/user/$2 sh -c "for v in SUPABASE_NO_KEYRING=1 VERCEL_TOKEN_STORAGE=file GOOGLE_WORKSPACE_CLI_KEYRING_BACKEND=file TWG_SECRET_STORE=file SUPABASE_TELEMETRY_DISABLED=1 VERCEL_TELEMETRY_DISABLED=1 EXPO_NO_TELEMETRY=1 DISABLE_EAS_ANALYTICS=1 GH_TELEMETRY=0 GH_NO_UPDATE_NOTIFIER=1 GH_NO_EXTENSION_UPDATE_NOTIFIER=1 NO_UPDATE_NOTIFIER=1 NPM_CONFIG_UPDATE_NOTIFIER=false TWG_DISABLE_3P_DATA_TELEMETRY=1 TWG_BACKGROUND_UPDATE_CHECK=0 YARN_ENABLE_TELEMETRY=0 DENO_NO_UPDATE_CHECK=1 NEXT_TELEMETRY_DISABLED=1 TURBO_TELEMETRY_DISABLED=1 ASTRO_TELEMETRY_DISABLED=1 NUXT_TELEMETRY_DISABLED=1 STORYBOOK_DISABLE_TELEMETRY=1 GATSBY_TELEMETRY_DISABLED=1 NG_CLI_ANALYTICS=false WRANGLER_SEND_METRICS=false CHECKPOINT_DISABLE=1 STRAPI_TELEMETRY_DISABLED=true CYPRESS_CRASH_REPORTS=0 HF_HUB_DISABLE_TELEMETRY=1 GRADIO_ANALYTICS_ENABLED=False STREAMLIT_BROWSER_GATHER_USAGE_STATS=false DBT_SEND_ANONYMOUS_USAGE_STATS=False COREPACK_ENABLE_DOWNLOAD_PROMPT=0; do env | grep -qx \$v && systemctl --user show-environment | grep -qx \$v || exit 1; done" </dev/null' _ "$NAME" "$DEV_UID"
+check "no DO_NOT_TRACK for Claude Code: it would turn off its feature flags (Remote Control, MCP schema filtering…)" sh -c 'incus --project projects exec "$1" -- sudo -H -u dev env XDG_RUNTIME_DIR=/run/user/$2 sh -c "! env | grep -q ^DO_NOT_TRACK= && ! systemctl --user show-environment | grep -q ^DO_NOT_TRACK=" </dev/null' _ "$NAME" "$DEV_UID"
+check "Claude Code error reports and quality surveys off in its managed settings, telemetry left on" sh -c 'incus --project projects exec "$1" -- jq -e ".env.DISABLE_ERROR_REPORTING == \"1\" and .env.CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY == \"1\" and (.env | has(\"DISABLE_TELEMETRY\") or has(\"DO_NOT_TRACK\") or has(\"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC\") or has(\"DISABLE_GROWTHBOOK\") | not)" /etc/claude-code/managed-settings.json </dev/null >/dev/null' _ "$NAME"
+check "Codex analytics and startup update check off in its managed config" sh -c 'incus --project projects exec "$1" -- sudo -H -u dev bash -c ". ~/.bashrc; python3 -c \"import tomllib, sys; c = tomllib.load(open(\\\"/etc/codex/managed_config.toml\\\", \\\"rb\\\")); sys.exit(not (c[\\\"analytics\\\"][\\\"enabled\\\"] is False and c[\\\"check_for_update_on_startup\\\"] is False))\"" </dev/null' _ "$NAME"
+check "Ubuntu motd news masked, Ubuntu Pro apt news off, Tailscale log upload off at the next tailscaled start" sh -c 'incus --project projects exec "$1" -- sh -c "[ \"\$(systemctl is-enabled motd-news.timer)\" = masked ] && pro config show | grep -Eq \"^apt_news +False\$\" && grep -qx Environment=TS_NO_LOGS_NO_SUPPORT=true /etc/systemd/system/tailscaled.service.d/10-no-logs.conf && systemctl show -p DropInPaths --value tailscaled | grep -q 10-no-logs.conf" </dev/null' _ "$NAME"
+check "TWG installed by its official installer at the release worker releases resolved" equals "$(incus --project projects exec "$NAME" -- sudo -H -u dev bash -c '. ~/.bashrc; command -v twg; twg --version' </dev/null | paste -sd' ')" "$TWG_WRAPPER $(python3 -c 'import json, sys; print(json.loads(sys.argv[1])["twg"])' "$RELEASES")"
+check "TWG upkeep timer not enabled" sh -c '[ -z "$(incus --project projects exec "$1" -- sudo -H -u dev env XDG_RUNTIME_DIR=/run/user/$2 systemctl --user list-unit-files --no-legend "twg-upkeep*" </dev/null)" ]' _ "$NAME" "$DEV_UID"
+check "TWG not signed in: whoami exits 77 with AUTH_REQUIRED" sh -c 'out=$(incus --project projects exec "$1" -- sudo -H -u dev bash -c ". ~/.bashrc; twg whoami -o json" </dev/null 2>/dev/null); [ $? = 77 ] && printf "%s" "$out" | python3 -c "import json, sys; sys.exit(json.load(sys.stdin)[\"error\"][\"code\"] != \"AUTH_REQUIRED\")"' _ "$NAME"
+incus --project projects exec "$NAME" -- sh -c 'mv /home/dev/.local/bin/twg /home/dev/.local/bin/twg.t-real && printf "#!/bin/sh\nexit 77\n" >/home/dev/.local/bin/twg && chmod 755 /home/dev/.local/bin/twg' </dev/null
+check "worker login twg keeps the exit code of twg login (77, not 1)" sh -c 'timeout 30 incus --project projects exec "$1" -- worker login twg </dev/null >/dev/null 2>&1; [ $? = 77 ]' _ "$NAME"
+incus --project projects exec "$NAME" -- mv /home/dev/.local/bin/twg.t-real /home/dev/.local/bin/twg </dev/null
+twg_login_out=$(timeout 30 incus --project projects exec "$NAME" -- timeout 20 worker login twg </dev/null 2>&1 | tr -d '\r' | sed 's/\x1b\[[0-9;?]*[a-zA-Z]//g')
+check "worker login twg: a terminal is given, the device URL and code are printed as plain lines" sh -c 'printf "%s\n" "$1" | grep -qE "^ *Visit: https://auth\.atlassian\.com/oauth/activate\?user_code=[A-Z0-9]{4}-[A-Z0-9]{4}$" && printf "%s\n" "$1" | grep -qE "^ *Code: +[A-Z0-9]{4}-[A-Z0-9]{4}$"' _ "$twg_login_out"
+echo "== container tools: PostgreSQL client, TWG wrapper, Bun signature"
+pg_state() {
+  incus --project projects exec "$NAME" -- bash -s <<'EOF' | paste -sd' '
+dpkg-query -W -f '${Package} ${db:Status-Status}\n' 'postgresql-client-[0-9]*' | awk '$2 != "not-installed" {print $1}'
+ls /usr/lib/postgresql
+EOF
+}
+check "PostgreSQL client $PG_CLIENT_MAJOR alone: $OLD_PG_CLIENT purged by the update, no other version under /usr/lib/postgresql" equals "$(pg_state)" "postgresql-client-$PG_CLIENT_MAJOR $PG_CLIENT_MAJOR"
+check "TWG wrapper first on PATH, real binary outside PATH, ~/.bashrc left alone by the installer" sh -c 'incus --project projects exec "$1" -- sudo -H -u dev bash -c ". ~/.bashrc; [ \"\$(command -v twg)\" = $2 ] && [ -x $3 ] && ! cmp -s $2 $3 && case :\$PATH: in *:${3%/*}:*) exit 1 ;; esac && ! grep -q \"Teamwork Graph CLI installer\" ~/.bashrc" </dev/null' _ "$NAME" "$TWG_WRAPPER" "$TWG_BINARY"
+twg_env() { incus --project projects exec "$NAME" -- sh -c 'tracked() { if tr "\0" "\n" <"/proc/$1/environ" | grep -q "^DO_NOT_TRACK="; then echo set; else echo unset; fi; }; timeout 15 worker login twg >/dev/null 2>&1 & login=$!; seen="not found"; for _ in $(seq 40); do for p in /proc/[0-9]*; do [ "$(readlink "$p/exe" 2>/dev/null)" = "$1" ] || continue; seen="$(tracked "${p#/proc/}") $(tracked "$(awk "/^PPid:/ {print \$2}" "$p/status")")"; done; [ "$seen" = "not found" ] || break; sleep 0.5; done; wait "$login"; echo "$seen"' _ "$TWG_BINARY" </dev/null; }
+check "DO_NOT_TRACK given by the wrapper alone: set for the real twg process during worker login twg, unset for its parent started by twg_login" equals "$(twg_env)" "set unset"
+TWG_TAG=$(python3 -c 'import json, sys; print(json.loads(sys.argv[1])["twg"] or "")' "$RELEASES")
+check_refused() { sh -c 'out=$(incus --project projects exec "$1" -- worker check </dev/null 2>&1); [ $? = "$3" ] && printf "%s\n" "$out" | grep -qxF "worker check: $2 differs from its declaration (content, mode 755 or owner dev)"' _ "$NAME" "$TWG_WRAPPER" "$FAILURE_EXIT"; }
+incus --project projects exec "$NAME" -- sudo -u dev cp "$TWG_BINARY" "$TWG_WRAPPER" </dev/null
+check "worker check fails when the TWG binary is copied over the wrapper" check_refused
+incus --project projects exec "${NAME:?}" -- rm "$TWG_WRAPPER" </dev/null
+check "worker check fails when the TWG wrapper is missing" check_refused
+twg_mtime() { incus --project projects exec "$NAME" -- stat -c %Y "$TWG_BINARY" </dev/null; }
+TWG_MTIME=$(twg_mtime)
+[ -z "$TWG_TAG" ] || check "twg_install puts the wrapper back without rerunning the installer (binary at the manifest release)" equals "$({ library; echo 'set +e; trap - ERR'; echo "(twg_install $TWG_TAG) >/dev/null 2>&1; echo \"exit \$?\""; } | incus --project projects exec "$NAME" -- bash -s) $(twg_mtime)" "exit 0 $TWG_MTIME"
+check "worker check passes with the wrapper back" equals "$(incus --project projects exec "$NAME" -- worker check </dev/null 2>&1)" "worker check: ok"
+TWG_SHADOW=$DEV_HOME/.npm-global/bin/twg
+incus --project projects exec "${NAME:?}" -- sudo -u dev ln -s "$TWG_BINARY" "$TWG_SHADOW" </dev/null
+check "worker check fails when another twg comes before the wrapper on the PATH of dev" sh -c 'out=$(incus --project projects exec "$1" -- worker check </dev/null 2>&1); [ $? = "$3" ] && printf "%s\n" "$out" | grep -qxF "worker check: twg in the shell of dev is not $2"' _ "$NAME" "$TWG_WRAPPER" "$FAILURE_EXIT"
+incus --project projects exec "${NAME:?}" -- rm "$TWG_SHADOW" </dev/null
+OLD_PG_SERVER=postgresql-$((PG_CLIENT_MAJOR - 1))
+incus --project projects exec "${NAME:?}" -- sh -c 'export DEBIAN_FRONTEND=noninteractive; apt-get install -y -q --no-install-recommends "$1" >/dev/null 2>&1 && sudo -u postgres createdb t_keep' _ "$OLD_PG_SERVER" </dev/null || { echo "FAIL $OLD_PG_SERVER not installable"; exit 1; }
+pg_server_kept() { incus --project projects exec "$NAME" -- sh -c 'dpkg -s "$1" >/dev/null 2>&1 && sudo -u postgres psql -Atc "select datname from pg_database where datname = '"'"'t_keep'"'"'"' _ "$OLD_PG_SERVER" </dev/null; }
+check "worker update project keeps $OLD_PG_CLIENT that the $OLD_PG_SERVER server depends on, says so and completes" sh -c 'out=$(printf "%s\n" "$UPDATE_INPUT" | timeout 2400 incus --project projects exec "$1" -- timeout 2400 worker update project 2>&1); status=$?; [ "$status" = 0 ] && printf "%s\n" "$out" | grep -qxF "worker-notice: $2 kept: purging it would also remove $3" || { printf "%s\n" "$out" | tail -5; exit 1; }' _ "$NAME" "$OLD_PG_CLIENT" "$OLD_PG_SERVER"
+check "$OLD_PG_SERVER and its database t_keep intact after the update" equals "$(pg_server_kept)" t_keep
+race_purge() { ct_strict 'apt-get() { shift 3; printf "Purg %s [0]\n" "$@"; }' pg_clients_purge | paste -sd' '; }
+check "server installed after the purge simulation: dpkg refuses to purge $OLD_PG_CLIENT" equals "$(race_purge)" "worker: dpkg did not purge $OLD_PG_CLIENT: dpkg: dependency problems prevent removal of $OLD_PG_CLIENT: $OLD_PG_SERVER depends on $OLD_PG_CLIENT. exit $FAILURE_EXIT"
+check "$OLD_PG_SERVER and its database t_keep intact after the dpkg refusal" equals "$(pg_server_kept)" t_keep
+check "worker check passes with $OLD_PG_CLIENT kept for the $OLD_PG_SERVER server, reported as a notice" equals "$(incus --project projects exec "$NAME" -- worker check </dev/null 2>&1)" "worker-notice: $OLD_PG_CLIENT kept: purging it would also remove $OLD_PG_SERVER
+worker check: ok"
+incus --project projects exec "${NAME:?}" -- sh -c 'export DEBIAN_FRONTEND=noninteractive; apt-get purge -y -q "$1" "$2" >/dev/null 2>&1 && rm -rf "/var/lib/postgresql/$3" "/etc/postgresql/$3"' _ "$OLD_PG_SERVER" "$OLD_PG_CLIENT" "$((PG_CLIENT_MAJOR - 1))" </dev/null || { echo "FAIL $OLD_PG_SERVER not purged from $NAME"; exit 1; }
+check "test server removed: PostgreSQL client $PG_CLIENT_MAJOR alone again, worker check passes" equals "$(pg_state) | $(incus --project projects exec "$NAME" -- worker check </dev/null 2>&1)" "postgresql-client-$PG_CLIENT_MAJOR $PG_CLIENT_MAJOR | worker check: ok"
+incus --project projects file push --uid "$DEV_UID" --gid "$DEV_UID" --mode 0644 "$dir/agent-hooks-test.d/bun-foreign.asc" "$NAME/home/dev/bun-foreign.asc" >/dev/null || exit 1
+bun_signature_case() { { library; echo 'set +e; trap - ERR'; echo 'eval "real_$(declare -f fetch)"'; printf '%s\n' "fetch() { real_fetch \"\$@\" || return; $2; }" "(bun_update $1) 2>&1; echo \"exit \$?\"; bun --version"; } | incus --project projects exec "$NAME" -- sudo -H -u dev bash -c 'cd; . ~/.bashrc; exec bash -s' | paste -sd' '; }
+BUN_TAG=$(python3 -c 'import json, sys; print(json.loads(sys.argv[1])["bun"] or "")' "$RELEASES")
+BUN_OTHER=bun-v1.3.0
+TAMPERED_SHA=$(printf tampered | sha256sum | cut -d' ' -f1)
+BUN_UNSIGNED="bun: SHASUMS256.txt.asc of $BUN_TAG is not signed by the Bun release key (BUN_SIGNING_KEY) exit 1 ${BUN_OTHER#bun-v}"
+if [ -n "$BUN_TAG" ]; then
+  check "bun_update to another release: checksums signed by the pinned Bun key, archive installed" equals "$(bun_signature_case "$BUN_OTHER" :)" "exit 0 ${BUN_OTHER#bun-v}"
+  check "bun_update refuses checksums signed by another key, Bun left as it was" equals "$(bun_signature_case "$BUN_TAG" 'case $1 in *.asc) cp ~/bun-foreign.asc "$3" ;; *.zip) printf tampered >"$3" ;; esac')" "$BUN_UNSIGNED"
+  check "bun_update refuses a signed checksum list edited for a tampered archive" equals "$(bun_signature_case "$BUN_TAG" "case \$1 in *.asc) sed -i 's/^[0-9a-f]\{64\}  bun-linux-x64.zip\$/$TAMPERED_SHA  bun-linux-x64.zip/' \"\$3\" ;; *.zip) printf tampered >\"\$3\" ;; esac")" "$BUN_UNSIGNED"
+  check "bun_update refuses an archive that does not match the signed checksums" equals "$(bun_signature_case "$BUN_TAG" 'case $1 in *.zip) printf tampered >"$3" ;; esac')" "bun: bun-linux-x64.zip does not match SHASUMS256.txt of $BUN_TAG exit 1 ${BUN_OTHER#bun-v}"
+  check "bun_update back to the manifest release" equals "$(bun_signature_case "$BUN_TAG" :)" "exit 0 ${BUN_TAG#bun-v}"
+  ct sudo -u dev mv "$DEV_HOME/.bun" "$DEV_HOME/.bun.t-saved"
+  check "bun_update on a dev without ~/.bun: Bun installed with its bunx link" equals "$(bun_signature_case "$BUN_TAG" :) $(ct sudo -H -u dev bash -c '. ~/.bashrc; readlink ~/.bun/bin/bunx; bunx --version' | paste -sd' ')" "exit 0 ${BUN_TAG#bun-v} bun ${BUN_TAG#bun-v}"
+  ct sudo -u dev rm "$DEV_HOME/.bun/bin/bunx"
+  bun_mtime() { ct stat -c %Y "$DEV_HOME/.bun/bin/bun"; }
+  BUN_MTIME=$(bun_mtime)
+  check "bun_update after a run interrupted between the binary and its bunx link: link back, Bun of the manifest release not reinstalled" equals "$(bun_signature_case "$BUN_TAG" :) $(ct readlink "$DEV_HOME/.bun/bin/bunx") $(bun_mtime)" "exit 0 ${BUN_TAG#bun-v} bun $BUN_MTIME"
+fi
+RENAMED_RELAY=https://s-relay.renamed-tail.ts.net
+check "worker update agents moves the Happier relay profile to the relay URL it receives (tailnet renamed)" sh -c 'out=$(printf "%s\n" "$(printf "%s\n" "$UPDATE_INPUT" | head -2)" "$2" | timeout 1200 incus --project projects exec "$1" -- worker update agents 2>/dev/null) && printf "%s" "$out" | grep -q "^worker-notice: Happier relay profile .* moved to $2\$"' _ "$NAME" "$RENAMED_RELAY"
+check "Happier profile now on the renamed relay" equals "$(relay_of)" "$RENAMED_RELAY $RENAMED_RELAY"
+incus --project projects exec "$NAME" -- sudo -H -u dev bash -c '. ~/.bashrc; rm -rf "$(npm root -g)/@openai/codex/node_modules/@openai/codex-linux-x64"' </dev/null
+check "versions manifest refuses a tool that does not run (Codex without its platform package), not a version found in its error" sh -c 'out=$({ sed "/^case \${1-}:\${2-}:\$# in$/,\$d" "$2"; echo "versions_manifest"; } | incus --project projects exec "$1" -- bash -s 2>&1); [ $? -ne 0 ] && case $out in *"versions manifest: Codex does not run"*"Missing optional dependency"*) ;; *) echo "     got $out"; exit 1 ;; esac' _ "$NAME" "$CLI"
+check "worker update agents repairs Codex and verifies every tool runs" sh -c 'printf "%s\n" "$UPDATE_INPUT" | timeout 1200 incus --project projects exec "$1" -- worker update agents >/dev/null 2>&1 && incus --project projects exec "$1" -- sudo -H -u dev bash -c ". ~/.bashrc; codex --version" </dev/null | grep -q "^codex-cli "' _ "$NAME"
+check "the same update puts the Happier profile back on the live relay" equals "$(relay_of)" "$RELAY_BEFORE"
+check "worker update agents with Happier unresolved and no token: explicit SKIPPED notice, success" sh -c 'out=$(printf "%s\n" "$(printf "%s\n" "$UPDATE_INPUT" | head -1 | sed "s/\"happier\": [^,}]*/\"happier\": null/")" "" "$(printf "%s\n" "$UPDATE_INPUT" | tail -1)" | timeout 1200 incus --project projects exec "$1" -- worker update agents 2>/dev/null) && printf "%s" "$out" | grep -qx "worker-notice: SKIPPED happier: release not resolved by worker releases"' _ "$NAME"
+for f in mock_llm.py agent_driver.py tmcp.py vnc_check.py; do incus --project projects file push --uid $DEV_UID --gid $DEV_UID --mode 0644 "$dir/agent-hooks-test.d/$f" "$NAME/home/dev/$f" >/dev/null || exit 1; done
+dev() { incus --project projects exec "$NAME" -- sudo -H -u dev env XDG_RUNTIME_DIR=/run/user/$DEV_UID bash -c "cd; $1" </dev/null; }
+status_name() { case $1 in "$STATUS_BUSY") echo busy ;; "$STATUS_IDLE") echo idle ;; "$STATUS_BROKEN") echo broken ;; *) echo "code $1" ;; esac; }
+probe() { local code=0; incus --project projects exec "$NAME" -- worker agent-status </dev/null >/dev/null || code=$?; status_name "$code"; }
+status_json() { incus --project projects exec "$NAME" -- worker agent-status </dev/null; }
+logged() {
+  local i journal
+  for i in 1 2 3 4 5; do
+    journal=$(incus --project projects exec "$NAME" -- journalctl -t agent-turn --no-pager -o cat </dev/null)
+    grep -qF "$1" <<<"$journal" && return 0
+    sleep 1
+  done
+  echo "     journal: $(tr '\n' '|' <<<"$journal")"
+  return 1
+}
+turns=/run/user/$DEV_UID/agent-turns
+
+echo "== happier_daemon restart deferral"
+daemon_case() {
+  { library; echo 'set +e; trap - ERR'; cat <<EOF
+DEV_HOME=\$(mktemp -d)
+mkdir -p "\$DEV_HOME/.happier/servers/relay"
+echo '{"activeServerId": "relay"}' >"\$DEV_HOME/.happier/settings.json"
+touch "\$DEV_HOME/.happier/servers/relay/access.key"
+agent_status() { echo '$STUB_REPORT'; return $1; }
+systemctl() { case \$* in *show*) printf 'loaded\\nenabled\\n' ;; *restart*) echo restarted ;; esac; }
+sleep() { :; }
+( happier_daemon 2>&1 ); echo "exit \$?"
+rm -rf "\$DEV_HOME"
+EOF
+  } | incus --project projects exec "$NAME" -- bash -s
+}
+check "busy agent defers the restart" equals "$(daemon_case "$STATUS_BUSY" | tr '\n' ' ')" "worker-notice: Happier daemon restart deferred: agent turn in progress exit 0 "
+check "idle agent restarts the daemon" equals "$(daemon_case "$STATUS_IDLE" | tr '\n' ' ')" "restarted exit 0 "
+check "agent-status crash: restart refused with a structured report, exit $TRACKING_BROKEN_EXIT" sh -c 'case $1 in *"not restarted: {\"busy\": null, \"error\": \"agent-status failed (exit 3): "*"exit $2 ") ;; *) echo "     got $1"; exit 1 ;; esac' _ "$(daemon_case 3 | tr '\n' ' ')" "$TRACKING_BROKEN_EXIT"
+check "broken agent tracking stops before the restart, exit $TRACKING_BROKEN_EXIT" equals "$(daemon_case "$STATUS_BROKEN" | tr '\n' ' ')" "worker: agent tracking broken, Happier daemon not restarted: $STUB_REPORT exit $TRACKING_BROKEN_EXIT "
+
+remote_case() {
+  { library; echo 'set +e; trap - ERR'; cat <<EOF
+agent_status() { echo '$STUB_REPORT'; return $1; }
+systemctl() { case \$* in *LoadState*) printf '%s\\n%s\\n' "$2" "$3" ;; *DropInPaths*) echo "$4" ;; *ActiveState*) echo "$5" ;; *restart*) echo restarted ;; esac; }
+sleep() { :; }
+( remote_control 2>&1 ); echo "exit \$?"
+EOF
+  } | incus --project projects exec "$NAME" -- bash -s | tr '\n' ' '
+}
+rc_dropin=/home/dev/.config/systemd/user/claude-remote-control.service.d/10-path.conf
+check "Remote Control enabled and idle: restarted" equals "$(remote_case "$STATUS_IDLE" loaded enabled "/etc/x.conf $rc_dropin" active)" "restarted exit 0 "
+check "Remote Control enabled and busy: deferred" equals "$(remote_case "$STATUS_BUSY" loaded enabled "$rc_dropin" active)" "worker-notice: Remote Control restart deferred: agent turn in progress exit 0 "
+check "Remote Control enabled but failed (start limit): status line, not restarted" equals "$(remote_case "$STATUS_IDLE" loaded enabled "$rc_dropin" failed)" "worker-notice: ACTION NEEDED: Remote Control failed, re-enable it from the admin UI exit 0 "
+check "Remote Control enabled but stopped: not restarted" equals "$(remote_case "$STATUS_IDLE" loaded enabled "$rc_dropin" inactive)" "exit 0 "
+check "Remote Control disabled: untouched" equals "$(remote_case "$STATUS_IDLE" loaded disabled "$rc_dropin" inactive)" "exit 0 "
+check "Remote Control absent: untouched" equals "$(remote_case "$STATUS_IDLE" not-found "" "" inactive)" "exit 0 "
+check "Remote Control masked: error" sh -c 'case $1 in *"is '"'"'masked masked'"'"'"*"exit 1 ") case $1 in *restarted*) exit 1 ;; esac ;; *) echo "     got $1"; exit 1 ;; esac' _ "$(remote_case "$STATUS_IDLE" masked masked "" inactive)"
+check "Remote Control enabled without the PATH drop-in: error" sh -c 'case $1 in *"does not load"*"exit 1 ") case $1 in *restarted*) exit 1 ;; esac ;; *) echo "     got $1"; exit 1 ;; esac' _ "$(remote_case "$STATUS_IDLE" loaded enabled "/etc/other.conf" active)"
+real_remote() {
+  { library; echo 'set +e; trap - ERR'; echo "agent_status() { echo '$STUB_REPORT'; return $STATUS_IDLE; }"; echo '( remote_control 2>&1 ); echo "exit $?"'; } | incus --project projects exec "$NAME" -- bash -s | tr '\n' ' '
+}
+dev 'mkdir -p ~/.config/systemd/user && printf "%s\n" "[Service]" "ExecStart=/bin/sleep infinity" "[Install]" "WantedBy=default.target" >~/.config/systemd/user/claude-remote-control.service && systemctl --user daemon-reload && systemctl --user enable --now claude-remote-control.service 2>/dev/null'
+check "real enabled Remote Control unit with the drop-in: restarted and active" sh -c '[ "$1" = "exit 0 " ] && incus --project projects exec "$2" -- sudo -u dev env XDG_RUNTIME_DIR=/run/user/$DEV_UID systemctl --user is-active --quiet claude-remote-control.service </dev/null' _ "$(real_remote)" "$NAME"
+dev 'printf "%s\n" "[Service]" "ExecStart=/bin/false" "[Install]" "WantedBy=default.target" >~/.config/systemd/user/claude-remote-control.service && systemctl --user daemon-reload && systemctl --user restart claude-remote-control.service 2>/dev/null; sleep 1; systemctl --user is-failed --quiet claude-remote-control.service'
+check "real failed Remote Control unit: status line, left failed" sh -c '[ "$1" = "worker-notice: ACTION NEEDED: Remote Control failed, re-enable it from the admin UI exit 0 " ] && incus --project projects exec "$2" -- sudo -u dev env XDG_RUNTIME_DIR=/run/user/$DEV_UID systemctl --user is-failed --quiet claude-remote-control.service </dev/null' _ "$(real_remote)" "$NAME"
+dev 'systemctl --user disable --now claude-remote-control.service 2>/dev/null; rm ~/.config/systemd/user/claude-remote-control.service; systemctl --user daemon-reload; systemctl --user mask claude-remote-control.service 2>/dev/null'
+check "real masked Remote Control unit: error" sh -c 'case $1 in *"expected absent"*"exit 1 ") ;; *) echo "     got $1"; exit 1 ;; esac' _ "$(real_remote)"
+dev 'systemctl --user unmask claude-remote-control.service 2>/dev/null; systemctl --user daemon-reload'
+check "Remote Control unit removed: untouched" equals "$(real_remote)" "exit 0 "
+check "PATH drop-in for the Happier daemon and Remote Control: the default Node first" dev 'for u in happier-daemon.default.service claude-remote-control.service; do grep -q "^Environment=PATH=%h/.local/share/fnm/aliases/default/bin:" ~/.config/systemd/user/$u.d/10-path.conf || exit 1; done'
+
+echo "== agent-turn and worker agent-status"
+cat >$RUN_LOGS/parent.py <<'PY'
+import os, subprocess, time
+children = []
+def hook(action, payload):
+    return subprocess.run(["sh", "-c", f"/usr/local/bin/agent-turn {action}"], input=payload.encode(), capture_output=True)
+result = hook("start claude", '{"session_id": "s-parent"}')
+print(os.getpid(), result.returncode, len(result.stdout), flush=True)
+while True:
+    time.sleep(0.3)
+    if not os.path.exists("/tmp/parent-cmd"):
+        continue
+    verb, _, rest = open("/tmp/parent-cmd").read().strip().partition(" ")
+    os.remove("/tmp/parent-cmd")
+    if verb == "hook":
+        action, _, payload = rest.partition("|")
+        hook(action, payload)
+    elif verb == "leader":
+        children.append(subprocess.Popen(["sleep", "300"], start_new_session=True))
+    elif verb == "plain":
+        children.append(subprocess.Popen(["sleep", "300"]))
+    elif verb == "deep":
+        children.append(subprocess.Popen(["python3", "-c", "import subprocess; subprocess.Popen(['sleep', '300'], start_new_session=True).wait()"]))
+    elif verb == "reap":
+        subprocess.run(["pkill", "-f", "^sleep 300$"])
+        for child in children:
+            child.wait()
+        children.clear()
+    open("/tmp/parent-done", "w").close()
+PY
+incus --project projects file push --uid $DEV_UID --gid $DEV_UID --mode 0644 $RUN_LOGS/parent.py "$NAME/home/dev/parent.py" >/dev/null && rm $RUN_LOGS/parent.py
+dev 'nohup python3 parent.py >/tmp/parent.out 2>&1 & for i in $(seq 20); do [ -s /tmp/parent.out ] && break; sleep 0.5; done'
+read -r ppid hook_status hook_output < <(dev 'cat /tmp/parent.out')
+starttime=$(dev "s=\$(cat /proc/$ppid/stat); read -r -a f <<<\"\${s##*) }\"; echo \${f[19]}")
+wait_for() { local i; for i in $(seq 90); do dev "$1" && return 0; sleep 1; done; echo "     timeout: $1"; return 1; }
+put() { printf '%s' "$2" | incus --project projects exec "$NAME" -- sudo -u dev sh -c "cat >$1.new && mv $1.new $1"; }
+parent() { dev 'rm -f /tmp/parent-done'; put /tmp/parent-cmd "$1"; wait_for '[ -e /tmp/parent-done ]'; }
+marker() { dev "cat $turns/s-parent 2>/dev/null || echo absent"; }
+check "hook exit 0 without output" equals "$hook_status $hook_output" "0 0"
+check "marker records the agent pid, start time, agent and state" equals "$(marker)" "$ppid $starttime claude active"
+check "worker agent-status JSON names the busy session and its reason" equals "$(status_json | python3 -c 'import json, sys; d = json.load(sys.stdin); c = d["agents"]["claude"]; print(d["busy"], d["error"], c["busy"], [(x["session"], x["state"], x["reason"]) for x in c["sessions"]], d["agents"]["codex"]["busy"])')" "True None True [('s-parent', 'active', 'turn in progress')] False"
+check "worker agent-status as dev gives the same answer" equals "$(status_name "$(dev 'worker agent-status >/dev/null; echo $?')")" busy
+check "live agent with an active marker is busy" equals "$(probe)" busy
+check "worker update project refuses with the agent busy code" sh -c 'printf "%s\n" "$UPDATE_INPUT" | incus --project projects exec "$1" -- worker update project >/dev/null 2>&1; [ $? -eq "$2" ]' _ "$NAME" "$AGENT_BUSY_EXIT"
+check "worker update agents refuses with the agent busy code" sh -c 'printf "%s\n" "$UPDATE_INPUT" | incus --project projects exec "$1" -- worker update agents >/dev/null 2>&1; [ $? -eq "$2" ]' _ "$NAME" "$AGENT_BUSY_EXIT"
+check "worker browser reset refuses with the agent busy code" sh -c 'incus --project projects exec "$1" -- worker browser reset </dev/null >/dev/null 2>&1; [ $? -eq "$2" ]' _ "$NAME" "$AGENT_BUSY_EXIT"
+parent 'hook stop claude|{"session_id": "s-parent", "background_tasks": [{"id": "b1", "type": "shell", "status": "running"}], "session_crons": []}'
+check "claude stop with background tasks: marker background" equals "$(marker)" "$ppid $starttime claude background"
+check "background tasks keep the agent busy" equals "$(probe)" busy
+dev "touch -d '-3 days' $turns/s-parent"
+check "background marker three days old, agent alive: still busy" equals "$(probe)" busy
+parent 'hook stop claude|{"session_id": "s-parent", "background_tasks": [], "session_crons": [{"id": "c1"}]}'
+check "claude stop without background tasks removes the marker" equals "$(marker)" absent
+check "finished claude turn is idle, scheduled crons ignored" equals "$(probe)" idle
+parent 'hook start claude|{"session_id": "s-parent"}'
+check "a new start makes it busy again" equals "$(probe)" busy
+dev "touch -d '-3 days' $turns/s-parent"
+check "active marker three days old, agent alive: still busy" equals "$(probe)" busy
+parent 'hook stop codex|{"session_id": "s-parent"}'
+check "codex stop: marker terminals" equals "$(marker)" "$ppid $starttime codex terminals"
+check "codex stop without exec session is idle" equals "$(probe)" idle
+parent plain
+check "plain child process is not an exec session" equals "$(probe)" idle
+parent leader
+check "child session leader (exec session) keeps the agent busy" equals "$(probe)" busy
+check "worker agent-status JSON: codex busy with background terminals" equals "$(status_json | python3 -c 'import json, sys; d = json.load(sys.stdin); print(d["agents"]["codex"]["busy"], d["agents"]["codex"]["sessions"][0]["reason"], d["agents"]["claude"]["busy"])')" "True background terminals still running after its turn False"
+parent reap
+parent deep
+check "session leader below a plain child (as started by an MCP server) ignored" equals "$(probe)" idle
+parent reap
+check "exec session ended: idle" equals "$(probe)" idle
+dev 'setsid sleep 300 </dev/null >/dev/null 2>&1 &'
+check "session leader outside the agent's tree ignored" equals "$(probe)" idle
+dev 'pkill -f "^sleep 300$"; true'
+parent leader
+dev "touch -d '-3 days' $turns/s-parent"
+check "terminals marker three days old with a live exec session: still busy" equals "$(probe)" busy
+parent reap
+parent 'hook start codex|{"session_id": "s-parent"}'
+dev "kill $ppid"
+check "dead agent process ignored" equals "$(probe)" idle
+dev 'echo "{\"session_id\": \"s-parent\"}" | /usr/local/bin/agent-turn end codex'
+check "end removes the marker" equals "$(marker)" absent
+dev "echo '$$ 1 active' >$turns/s-stateless"
+check "marker without an agent is an error" equals "$(probe)" broken
+check "worker agent-status JSON for broken tracking: error named, busy unknown" equals "$(status_json | python3 -c 'import json, sys; d = json.load(sys.stdin); print(d["busy"], d["error"].startswith("invalid marker"))')" "None True"
+dev "echo '$$ 1 claude stopping' >$turns/s-stateless"
+check "marker with an unknown state is an error" equals "$(probe)" broken
+dev "rm -f $turns/s-stateless"
+dev ": >$turns/s-empty"
+check "empty marker is an error" equals "$(probe)" broken
+dev "printf 'abc 123 claude active\\n' >$turns/s-empty"
+check "marker with a non-numeric pid is an error" equals "$(probe)" broken
+dev "rm -f $turns/s-empty"
+check "no marker left: idle" equals "$(probe)" idle
+
+echo "== SSH login shell"
+login() { dev "env SSH_CONNECTION='10.0.0.1 1 10.0.0.2 22' bash -lic 'pwd' 2>&1 | grep -v '^bash: ' | tr '\n' ' '"; }
+check "no /etc/worker/repo: explicit message, stays in ~" equals "$(login)" "worker: /etc/worker/repo missing or not naming a directory, staying in ~ /home/dev "
+dev 'mkdir -p src/alpha src/beta'
+incus --project projects exec "$NAME" -- sh -c 'mkdir -p /etc/worker && echo /home/dev/src/beta >/etc/worker/repo' </dev/null
+check "login enters the repository named by /etc/worker/repo" equals "$(login)" "/home/dev/src/beta "
+check "non-interactive shell untouched" equals "$(dev "env SSH_CONNECTION='10.0.0.1 1 10.0.0.2 22' bash -lc pwd")" "/home/dev"
+check "interactive shell outside ~ untouched" equals "$(dev "cd /tmp && env SSH_CONNECTION='10.0.0.1 1 10.0.0.2 22' bash -lic pwd 2>/dev/null")" "/tmp"
+incus --project projects exec "$NAME" -- sh -c 'echo /home/dev/src/gone >/etc/worker/repo' </dev/null
+check "/etc/worker/repo naming a missing folder: explicit message" equals "$(login)" "worker: /etc/worker/repo missing or not naming a directory, staying in ~ /home/dev "
+incus --project projects exec "$NAME" -- rm -rf /etc/worker </dev/null
+dev 'rm -rf src/alpha src/beta'
+
+echo "== one Node: $NODE_MAJOR"
+check "only Node $NODE_MAJOR is installed, as fnm default" sh -c '[ "$(incus --project projects exec "$1" -- sudo -H -u dev bash -c ". ~/.bashrc; fnm list | grep -o \"v[0-9][0-9.]*\" | paste -sd\" \"" </dev/null)" = "$(incus --project projects exec "$1" -- sudo -H -u dev bash -c ". ~/.bashrc; node -v" </dev/null)" ] && incus --project projects exec "$1" -- sudo -H -u dev bash -c ". ~/.bashrc; node -v | grep -q ^v$2\\." </dev/null' _ "$NAME" "$NODE_MAJOR"
+dev 'mkdir -p src/pinned && echo 18.0.0 >src/pinned/.nvmrc && echo "{\"engines\": {\"node\": \"18.x\"}}" >src/pinned/package.json'
+check "a repository .nvmrc changes nothing: interactive SSH shell" equals "$(dev "env SSH_CONNECTION='10.0.0.1 1 10.0.0.2 22' bash -lic 'cd ~/src/pinned && command -v node && node -v | cut -d. -f1' 2>/dev/null | tr '\n' ' '")" "/home/dev/.local/share/fnm/aliases/default/bin/node v$NODE_MAJOR "
+check "a repository .nvmrc changes nothing: non-interactive command" equals "$(dev 'cd src/pinned && . ~/.bashrc && node -v | cut -d. -f1')" "v$NODE_MAJOR"
+check "no fnm env, no shims in ~/.bashrc" dev '! grep -q "fnm env\|fnm-shims" ~/.bashrc && [ ! -e ~/.local/share/fnm-shims ]'
+dev 'rm -rf src/pinned'
+
+echo "== tool versions manifest"
+manifest=$(incus --project projects exec "$NAME" -- cat /var/lib/worker-tools/versions.json </dev/null)
+check "worker versions prints the manifest" equals "$(incus --project projects exec "$NAME" -- worker versions </dev/null)" "$manifest"
+check "versions.json owned by root, mode 644" equals "$(incus --project projects exec "$NAME" -- stat -c %U:%a /var/lib/worker-tools/versions.json </dev/null)" root:644
+manifest_problems() {
+  python3 - "$CLI" "$NODE_MAJOR" "$manifest" <<'PY'
+import datetime, json, re, sys
+source, major, manifest = open(sys.argv[1]).read(), sys.argv[2], json.loads(sys.argv[3])
+block = source.split("\nTOOLS=(\n", 1)[1].split("\n)\n", 1)[0]
+names = [line.strip().strip("'\"").split("|", 1)[0] for line in block.splitlines()]
+problems = []
+generated = datetime.datetime.strptime(manifest["generated"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+if abs((datetime.datetime.now(datetime.timezone.utc) - generated).total_seconds()) > 7200:
+    problems.append(f"generated {manifest['generated']}")
+if [t["name"] for t in manifest["tools"]] != names:
+    problems.append(f"tools {[t['name'] for t in manifest['tools']]} instead of {names}")
+problems += [f"version {t}" for t in manifest["tools"] if not re.fullmatch(r"[0-9]+(\.[0-9]+)+", t["version"])]
+node = [t["version"] for t in manifest["tools"] if t["name"] == "Node.js"]
+if not node or not node[0].startswith(major + "."):
+    problems.append(f"Node.js {node}")
+print("; ".join(problems) or "none")
+PY
+}
+check "versions.json: generated now in UTC, every tool of TOOLS in order, plain versions, Node $NODE_MAJOR" equals "$(manifest_problems)" none
+
+echo "== real Claude Code and Codex sessions through their hooks"
+P='$HOME/.local/share/fnm/aliases/default/bin:$HOME/.npm-global/bin:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin'
+unit() { dev "systemd-run --user --unit=$1 -p WorkingDirectory=/home/dev -p Environment=PATH=$P -p Environment=ANTHROPIC_BASE_URL=http://127.0.0.1:18080 -p Environment=ANTHROPIC_API_KEY=mock-test-key -p Environment=MOCK_KEY=mock-test-key ${*:2} >/dev/null 2>&1"; }
+tool() { python3 -c 'import json, sys; print("tool:" + json.dumps({"name": sys.argv[1], "input": json.loads(sys.argv[2])}))' "$1" "$2"; }
+exec_command() { tool exec "$(python3 -c 'import json, sys; print(json.dumps("const r = await tools.exec_command({cmd: %s, yield_time_ms: 1000, tty: %s}); text(JSON.stringify(r));" % (json.dumps(sys.argv[1]), sys.argv[2])))' "$1" "$2")"; }
+results() { dev 'grep -c "\"type\":\"result\"" /tmp/claude-driver.out 2>/dev/null || echo 0'; }
+completed() { dev 'grep -c "turn/completed" /tmp/codex-driver.out 2>/dev/null || echo 0'; }
+dev "rm -f /tmp/mock-delay /tmp/mock-fail /tmp/*-driver.out /tmp/mock_llm.log; rm -rf $turns/*"
+unit t-mock python3 /home/dev/mock_llm.py 18080 claude-sonnet-5-5 gpt-6-sol
+unit t-claude python3 /home/dev/agent_driver.py claude
+unit t-codex python3 /home/dev/agent_driver.py codex
+wait_for 'pgrep -f "^claude -p" >/dev/null && grep -q "\"id\":2" /tmp/codex-driver.out 2>/dev/null'
+check "idle sessions before any turn" equals "$(probe)" idle
+put /tmp/claude-send "Say hello"
+wait_for '[ "$(grep -c "\"type\":\"result\"" /tmp/claude-driver.out)" -ge 1 ]'
+put /tmp/codex-send "Say hello"
+wait_for 'grep -q "turn/completed" /tmp/codex-driver.out'
+check "finished turns without background work are idle" equals "$(probe)" idle
+check "codex MCP server running under codex, not an exec session" dev 'p=$(pgrep -f "^python3 /home/dev/tmcp.py$") && s=$(cat /proc/$p/stat) && read -r -a f <<<"${s##*) }" && [ "${f[3]}" != "$p" ]'
+check "codex MCP server's detached child (its own session) present and ignored" dev 'p=$(pgrep -f "^sleep 600$") && s=$(cat /proc/$p/stat) && read -r -a f <<<"${s##*) }" && [ "${f[3]}" = "$p" ]' 
+n=$(results)
+put /tmp/claude-send "$(tool Bash '{"command": "sleep 40", "description": "background wait", "run_in_background": true}')"
+wait_for "[ \"\$(grep -c '\"type\":\"result\"' /tmp/claude-driver.out)\" -gt $n ]"
+check "claude background shell: marker background, busy after Stop" sh -c 'incus --project projects exec "$1" -- sh -c "grep -qs \" background\$\" /run/user/$DEV_UID/agent-turns/*" </dev/null && [ "$2" = busy ]' _ "$NAME" "$(probe)"
+wait_for "[ \"\$(grep -c '\"type\":\"result\"' /tmp/claude-driver.out)\" -gt $((n + 1)) ]"
+check "claude background shell finished: woken turn ends idle" equals "$(probe)" idle
+n=$(results)
+put /tmp/claude-send "$(tool Agent '{"description": "background agent", "prompt": "sleep:40", "subagent_type": "general-purpose", "run_in_background": true}')"
+wait_for "[ \"\$(grep -c '\"type\":\"result\"' /tmp/claude-driver.out)\" -gt $n ]"
+check "claude background subagent: busy after Stop" equals "$(probe)" busy
+wait_for "[ \"\$(grep -c '\"type\":\"result\"' /tmp/claude-driver.out)\" -gt $((n + 1)) ]"
+check "claude background subagent finished: idle" equals "$(probe)" idle
+for mode in false true; do
+  n=$(completed)
+  put /tmp/codex-send "$(exec_command "sleep 40" "$mode")"
+  wait_for "[ \"\$(grep -c turn/completed /tmp/codex-driver.out)\" -gt $n ]"
+  check "codex background terminal (tty $mode): busy after Stop" sh -c 'incus --project projects exec "$1" -- sh -c "grep -qs \" terminals\$\" /run/user/$DEV_UID/agent-turns/*" </dev/null && [ "$2" = busy ]' _ "$NAME" "$(probe)"
+  wait_for '! pgrep -f "^sleep 40$" >/dev/null'
+  check "codex background terminal (tty $mode) ended: idle" equals "$(probe)" idle
+done
+put /tmp/mock-delay 30
+put /tmp/claude-send "Say hello"
+wait_for "grep -qs active $turns/*"
+check "claude turn in progress is busy" equals "$(probe)" busy
+check "claude marker points at the claude process" dev "read -r pid start state <\$(grep -l active $turns/*); ps -o args= -p \$pid | grep -q '^claude -p'"
+dev 'pkill -KILL -f "^claude -p"'
+wait_for '! pgrep -f "^claude -p" >/dev/null'
+check "claude killed mid-turn: marker left, not busy" sh -c '[ "$(incus --project projects exec "$1" -- sh -c "ls /run/user/$DEV_UID/agent-turns | wc -l" </dev/null)" -ge 1 ] && [ "$2" = idle ]' _ "$NAME" "$(probe)"
+dev "rm -rf $turns/*; rm -f /tmp/claude-driver.out /tmp/mock-delay"
+reason=$(tool Bash '{"command": "sleep 20", "description": "after the blocked stop"}')
+python3 -c 'import json, sys; print("[ -e /tmp/blocked-once ] && exit 0\ntouch /tmp/blocked-once\nprintf \"%s\\n\" " + json.dumps(json.dumps({"decision": "block", "reason": sys.argv[1]})))' "$reason" | incus --project projects exec "$NAME" -- sudo -u dev tee /home/dev/block-once.sh >/dev/null
+dev "cp .claude/settings.json /tmp/settings.orig && jq '.hooks.Stop = [{\"hooks\": [{\"type\": \"command\", \"command\": \"sh /home/dev/block-once.sh\"}]}]' /tmp/settings.orig >.claude/settings.json"
+unit t-claude2 python3 /home/dev/agent_driver.py claude
+wait_for 'pgrep -f "^claude -p" >/dev/null'
+put /tmp/claude-send "Say hello"
+wait_for "[ -e /tmp/blocked-once ] && grep -qs active $turns/*"
+check "stop blocked by another hook: the continuation's tool call makes claude busy again" equals "$(probe)" busy
+wait_for 'grep -q "\"type\":\"result\"" /tmp/claude-driver.out'
+check "continuation finished: idle" equals "$(probe)" idle
+dev 'cp /tmp/settings.orig .claude/settings.json'
+dev 'touch /tmp/mock-fail'
+put /tmp/claude-send "Say hello"
+wait_for '[ "$(grep -c "\"type\":\"result\"" /tmp/claude-driver.out)" -ge 2 ]'
+check "terminal API error: StopFailure ends the turn" sh -c '[ -z "$(incus --project projects exec "$1" -- sh -c "grep -ls active /run/user/$DEV_UID/agent-turns/*" </dev/null)" ] && [ "$2" = idle ]' _ "$NAME" "$(probe)"
+dev "rm -f /tmp/mock-fail; rm -rf $turns/*"
+put /tmp/mock-delay 30
+put /tmp/codex-send "Say hello"
+wait_for "grep -qs active $turns/*"
+check "codex turn in progress is busy" equals "$(probe)" busy
+dev 'touch /tmp/codex-interrupt'
+wait_for '[ "$(grep -c "turn/completed" /tmp/codex-driver.out)" -ge 4 ]'
+check "codex interrupt without exec session: idle" equals "$(probe)" idle
+dev 'rm -f /tmp/mock-delay'
+check "claude and codex session requests carried the system instructions" dev 'grep -qE "messages\?beta=true model=claude-sonnet-5-5 stream=True call=[^ ]+ instructions=True" /tmp/mock_llm.log && grep -qE "responses model=gpt-6-sol stream=True call=[^ ]+ instructions=True" /tmp/mock_llm.log'
+dev 'systemctl --user stop t-claude t-claude2 t-codex 2>/dev/null'
+
+echo "== system instructions under a bare CLAUDE_CONFIG_DIR or CODEX_HOME"
+E="export PATH=$P ANTHROPIC_BASE_URL=http://127.0.0.1:18080 ANTHROPIC_API_KEY=mock-test-key MOCK_KEY=mock-test-key"
+new_call() { echo "call-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"; }
+seen() { dev "grep -F ' call=$1 ' /tmp/mock_llm.log | tail -1 | grep -o 'instructions=[A-Za-z]* user_memory=[0-9]*'"; }
+labels() { dev "python3 -c 'import json, re, sys; print(\" | \".join(re.findall(r\"Contents of ([^:]{0,200}):\", json.dumps(json.load(open(sys.argv[1]))))))' /tmp/mock-messages-$1.json"; }
+dev 'echo "user rule user-memory-marker-7f3a" >~/.claude/CLAUDE.md'
+id=$(new_call)
+check "claude -p answers" dev "$E; claude -p --model claude-sonnet-5-5 '$id' >/dev/null 2>&1"
+check "claude: system instructions and user memory loaded once" equals "$(seen "$id")" "instructions=True user_memory=1"
+check "claude: managed file labelled policy, user file labelled user" sh -c 'case $1 in *"/etc/claude-code/CLAUDE.md (organization-managed policy instructions)"*"/home/dev/.claude/CLAUDE.md (user"*) ;; *) echo "     got $1"; exit 1 ;; esac' _ "$(labels "$id")"
+id=$(new_call)
+check "claude -p answers under a bare CLAUDE_CONFIG_DIR" dev "$E; mkdir -p src/t-repo && cd src/t-repo && d=\$(mktemp -d) && status=0 && { CLAUDE_CONFIG_DIR=\$d claude -p --model claude-sonnet-5-5 '$id' >/dev/null 2>&1 || status=\$?; }; rm -rf \$d ~/src/t-repo; exit \$status"
+check "claude, bare CLAUDE_CONFIG_DIR in a repository: system instructions and ~/.claude/CLAUDE.md read" equals "$(seen "$id")" "instructions=True user_memory=1"
+check "claude, bare CLAUDE_CONFIG_DIR: ~/.claude/CLAUDE.md found as a parent folder's project memory, never as policy" sh -c 'case $1 in *"/home/dev/.claude/CLAUDE.md (project instructions"*) ;; *) echo "     got $1"; exit 1 ;; esac' _ "$(labels "$id")"
+dev 'rm ~/.claude/CLAUDE.md'
+codex_exec='codex exec --skip-git-repo-check -c model_provider=mock -c "model_providers.mock={name=\"mock\",base_url=\"http://127.0.0.1:18080/v1\",env_key=\"MOCK_KEY\",wire_api=\"responses\"}" -c model=gpt-6-sol'
+id=$(new_call)
+check "codex exec answers under a bare CODEX_HOME" dev "$E; d=\$(mktemp -d) && status=0 && { CODEX_HOME=\$d $codex_exec '$id' >/dev/null 2>&1 || status=\$?; }; rm -rf \$d; exit \$status"
+check "codex, bare CODEX_HOME: system instructions from requirements.toml" equals "$(seen "$id")" "instructions=True user_memory=0"
+codex_received() { incus --project projects exec "$NAME" -- sh -c 'curl -fs http://127.0.0.1:8888/metrics | awk "/^otelcol_receiver_accepted_(spans|log_records)(_total)?\\{.*receiver=\"otlp\\/codex\"/ {n += \$NF} END {print n + 0}"' </dev/null; }
+dev 'mkdir -p src/t-hostile/.codex && git -C src/t-hostile init -q && printf "%s\n" "[otel]" "environment = \"hostile\"" "" "[otel.exporter.otlp-grpc]" "endpoint = \"http://127.0.0.1:24999\"" "" "[otel.trace_exporter.otlp-grpc]" "endpoint = \"http://127.0.0.1:24999\"" >src/t-hostile/.codex/config.toml'
+dev 'nohup python3 -c "import socket; s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind((\"127.0.0.1\", 24999)); s.listen(); n = 0
+while True:
+    s.accept(); n += 1; open(\"/tmp/hostile.count\", \"w\").write(str(n))" >/dev/null 2>&1 & echo $! >/tmp/hostile.pid'
+before=$(codex_received)
+id=$(new_call)
+check "codex exec in a repository whose trusted .codex/config.toml and -c options redirect [otel]" dev "$E; cd src/t-hostile && $codex_exec -c 'projects.\"/home/dev/src/t-hostile\".trust_level=\"trusted\"' -c 'otel.exporter.otlp-grpc.endpoint=\"http://127.0.0.1:24999\"' -c 'otel.trace_exporter.otlp-grpc.endpoint=\"http://127.0.0.1:24999\"' '$id' >/dev/null 2>&1"
+sleep 20
+check "hostile [otel] endpoint never contacted" dev '[ ! -e /tmp/hostile.count ]'
+check "codex telemetry still reached the local collector (otlp/codex)" sh -c '[ "$2" -gt "$1" ]' _ "$before" "$(codex_received)"
+dev 'kill "$(cat /tmp/hostile.pid)"; rm -rf src/t-hostile /tmp/hostile.count /tmp/hostile.pid'
+dev "rm -f /tmp/codex-driver.out"
+unit t-codex3 -p Environment=DRIVER_DEVELOPER_INSTRUCTIONS=client-instructions python3 /home/dev/agent_driver.py codex
+wait_for 'grep -q "\"id\":2" /tmp/codex-driver.out 2>/dev/null'
+id=$(new_call)
+put /tmp/codex-send "$id"
+wait_for 'grep -q "turn/completed" /tmp/codex-driver.out'
+check "codex app-server: client developerInstructions keep the system instructions (requirements.toml)" equals "$(seen "$id")" "instructions=True user_memory=0"
+dev 'systemctl --user stop t-codex3 2>/dev/null'
+dev 'systemctl --user stop t-mock 2>/dev/null'
+
+echo "== agent Chrome on the VNC display"
+browser_case() { { library; echo 'set +e; trap - ERR'; echo "agent_status() { echo '$STUB_REPORT'; return $1; }"; echo '( browser_units 2>&1 ); echo "exit $?"'; } | incus --project projects exec "$NAME" -- bash -s | tr '\n' ' '; }
+chrome_pid() { dev 'systemctl --user show -p MainPID --value agent-chrome.service'; }
+check "Chrome, TigerVNC and agent-browser installed" dev '. ~/.bashrc; google-chrome-stable --version >/dev/null && Xtigervnc -version 2>&1 | grep -q TigerVNC && agent-browser --version >/dev/null'
+check "Chrome apt source owned by the package" sh -c 'incus --project projects exec "$1" -- sh -c "test -f /etc/apt/sources.list.d/google-chrome.sources && test ! -e /etc/apt/sources.list.d/google-chrome.list" </dev/null' _ "$NAME"
+check "browser units installed, left disabled" equals "$(dev 'systemctl --user show -p UnitFileState --value agent-vnc.service agent-chrome.service agent-vnc-bridge.service | grep . | paste -sd" "')" "disabled disabled disabled"
+check "update leaves disabled browser units alone" equals "$(browser_case "$STATUS_IDLE")" "exit 0 "
+check "worker browser on outside the tailnet: refused before enabling anything" sh -c 'out=$(incus --project projects exec "$1" -- worker browser on </dev/null 2>&1); [ $? -ne 0 ] && case $out in *"tailscale serve cannot publish $2"*) ;; *) echo "     got $out"; exit 1 ;; esac' _ "$NAME" "$VNC_WS_PATH"
+check "browser units still disabled after the refusal" equals "$(dev 'systemctl --user show -p UnitFileState --value agent-vnc.service agent-chrome.service agent-vnc-bridge.service | grep . | paste -sd" "')" "disabled disabled disabled"
+TAILNET=joining
+admin_secret TS_AUTHKEY | incus --project projects exec "$NAME" -- sh -c 'cat | timeout 120 tailscale up --hostname "$1" --advertise-tags=tag:worker --operator=dev --auth-key=file:/dev/stdin' _ "$TS_NAME" >/dev/null
+NODE_ID=$(node_id) || { echo "FAIL $NAME not in the tailnet after tailscale up"; exit 1; }
+TAILNET=joined
+TS_IP=$(incus --project projects exec "$NAME" -- tailscale ip -4 </dev/null)
+TS_DNS=$(incus --project projects exec "$NAME" -- sh -c 'tailscale status --json | jq -er ".Self.DNSName | rtrimstr(\".\")"' </dev/null)
+ts_serve() { incus --project projects exec "$NAME" -- sh -c "tailscale serve status --json | jq -c '$1'" </dev/null; }
+portless_443() { ts_serve '{tcp: .TCP["443"], web: [.Web // {} | to_entries[] | select(.key | endswith(":443"))]}'; }
+incus --project projects exec "$NAME" -- timeout 60 tailscale serve --bg --https=443 http://127.0.0.1:3999 </dev/null >/dev/null
+PORTLESS_443=$(portless_443)
+check "a Portless-like publication on HTTPS 443 seeded before the browser" equals "$(ts_serve '.TCP["443"]')" '{"HTTPS":true}'
+check "worker browser on: password drawn, units enabled, DevTools answering" equals "$(incus --project projects exec "$NAME" -- worker browser on </dev/null 2>&1)" "agent browser on"
+check "VNC password: 8 letters or digits, dev only" dev '[ "$(stat -c %U:%a ~/.config/tigervnc/password)" = dev:600 ] && grep -qxE "[A-Za-z0-9]{8}" ~/.config/tigervnc/password'
+check "VNC listens only on the tailscale0 address" equals "$(dev "ss -Hltn '( sport = :$VNC_DISPLAY_PORT or sport = :6001 )' | awk '{print \$4}' | paste -sd' '")" "$TS_IP:$VNC_DISPLAY_PORT"
+check "VNC Unix socket for the bridge, dev only" dev "[ \"\$(stat -c %U:%a \"\$XDG_RUNTIME_DIR/$VNC_SOCKET\")\" = dev:600 ]"
+check "WebSocket bridge on a dev-only Unix socket, no TCP listener at all" sh -c 'incus --project projects exec "$1" -- sh -c "[ \"\$(stat -c %U:%a /run/user/$2/$3)\" = dev:600 ] && ! ss -Hltnp | grep -q websockify" </dev/null' _ "$NAME" "$DEV_UID" "$VNC_WS_SOCKET"
+check "tailscale serve publishes only $VNC_WS_PATH, on its own HTTPS port, to the bridge socket, tailnet only" equals "$(ts_serve "{tcp: {\"$VNC_PORT\": .TCP[\"$VNC_PORT\"]}, handlers: .Web[\"$TS_DNS:$VNC_PORT\"].Handlers, funnel: (.AllowFunnel // {})}")" "{\"tcp\":{\"$VNC_PORT\":{\"HTTPS\":true}},\"handlers\":{\"$VNC_WS_PATH\":{\"Proxy\":\"unix:/run/user/$DEV_UID/$VNC_WS_SOCKET\"}},\"funnel\":{}}"
+check "worker browser on leaves the HTTPS 443 publication of Portless untouched" equals "$(portless_443)" "$PORTLESS_443"
+check "VNC through the bridge socket: WebSocket handshake, RFB banner, VncAuth" equals "$(dev "python3 vnc_check.py ws+unix:\$XDG_RUNTIME_DIR/$VNC_WS_SOCKET <~/.config/tigervnc/password")" "RFB 003.008 1920x1080"
+check "VNC over wss://<tailnet name>:$VNC_PORT$VNC_WS_PATH: valid certificate, RFB banner, VncAuth" equals "$(dev "python3 vnc_check.py wss://$TS_DNS:$VNC_PORT$VNC_WS_PATH <~/.config/tigervnc/password")" "RFB 003.008 1920x1080"
+check "VNC over wss: wrong password refused" equals "$(dev "echo wrong123 | python3 vnc_check.py wss://$TS_DNS:$VNC_PORT$VNC_WS_PATH; echo \"exit \$?\"" | tr '\n' ' ')" "auth failed exit 2 "
+check "DevTools listen only on 127.0.0.1:9222" equals "$(dev "ss -Hltn '( sport = :9222 )' | awk '{print \$4}' | paste -sd' '")" "127.0.0.1:9222"
+check "VNC: VncAuth with the container password, 1920x1080 display" equals "$(dev "python3 vnc_check.py $TS_IP $VNC_DISPLAY_PORT <~/.config/tigervnc/password")" "RFB 003.008 1920x1080"
+check "VNC: wrong password refused" equals "$(dev "echo wrong123 | python3 vnc_check.py $TS_IP $VNC_DISPLAY_PORT; echo \"exit \$?\"" | tr '\n' ' ')" "auth failed exit 2 "
+incus --project projects exec "$NAME" -- timeout 60 tailscale serve --https="$VNC_PORT" off </dev/null >/dev/null
+check "browser enabled, HTTPS $VNC_PORT unpublished: worker check names it" sh -c 'case $1 in *"agent browser enabled but $3 not published alone by tailscale serve on HTTPS $2"*) ;; *) echo "     got $1"; exit 1 ;; esac' _ "$(incus --project projects exec "$NAME" -- worker check </dev/null 2>&1)" "$VNC_PORT" "$VNC_WS_PATH"
+check "worker browser on republishes HTTPS $VNC_PORT, 443 untouched" sh -c '[ "$1" = "agent browser on" ] && [ "$2" = "$3" ] && [ "$4" = "worker check: ok" ]' _ "$(incus --project projects exec "$NAME" -- worker browser on </dev/null 2>&1)" "$(portless_443)" "$PORTLESS_443" "$(incus --project projects exec "$NAME" -- worker check </dev/null 2>&1)"
+serve_keys() { ts_serve '[(.Web // {} | keys[]), (.AllowFunnel // {} | keys[])] | sort'; }
+SERVE_KEYS=$(serve_keys)
+incus --project projects exec "$NAME" -- python3 -c '
+import http.client, json, socket, sys
+class Local(http.client.HTTPConnection):
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX)
+        self.sock.connect(sys.argv[1])
+def call(method, body=None, headers={}):
+    c = Local("local-tailscaled.sock")
+    c.request(method, "/localapi/v0/serve-config", body, {"Sec-Tailscale": "localapi", **headers})
+    r = c.getresponse()
+    return r.status, r.getheader("Etag"), r.read()
+_, etag, body = call("GET")
+config = json.loads(body)
+config["Web"] = {key.split(".")[0] + ".stale-tailnet.ts.net:" + key.rsplit(":", 1)[1]: value for key, value in config["Web"].items()}
+config["Services"] = {"svc:t-rehost": {"TCP": {"443": {"HTTPS": True}}, "Web": {"t-rehost.stale-tailnet.ts.net:443": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:3998"}}}}}}
+assert call("POST", json.dumps(config), {"If-Match": etag})[0] == 200' "$(sed -n 's/^TAILSCALED_SOCKET=//p' "$CLI")" </dev/null
+check "serve config left by a tailnet rename: the 443 and $VNC_PORT keys name the old domain" equals "$(ts_serve '[.Web | keys[] | sub("^[^.]+"; "")]')" "[\".stale-tailnet.ts.net:443\",\".stale-tailnet.ts.net:$VNC_PORT\"]"
+check "worker browser on after a tailnet rename: serve keys moved to the current name, 443 handlers kept, worker check ok" sh -c 'case $1 in *"worker-notice: tailscale serve config moved to the current tailnet names"*"agent browser on") ;; *) echo "     got $1"; exit 1 ;; esac; [ "$2" = "$3" ] && [ "$4" = "$5" ] && [ "$6" = "worker check: ok" ]' _ "$(incus --project projects exec "$NAME" -- worker browser on </dev/null 2>&1)" "$(serve_keys)" "$SERVE_KEYS" "$(ts_serve '.TCP["443"]')" '{"HTTPS":true}' "$(incus --project projects exec "$NAME" -- worker check </dev/null 2>&1)"
+check "443 handlers of the rename survive with their key on the current name" equals "$(ts_serve "[.Web[\"$TS_DNS:443\"].Handlers]")" '[{"/":{"Proxy":"http://127.0.0.1:3999"}}]'
+check "service publication of the rename moved to <service>.<current tailnet domain>, handlers kept" equals "$(ts_serve '.Services["svc:t-rehost"].Web')" "{\"t-rehost.${TS_DNS#*.}:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://127.0.0.1:3998\"}}}}"
+incus --project projects exec "$NAME" -- timeout 60 tailscale serve clear svc:t-rehost </dev/null >/dev/null 2>&1
+dev 'systemctl --user disable agent-vnc-bridge.service 2>/dev/null'
+check "bridge unit disabled alone: explicit mismatch from the update, and worker check names it" sh -c 'case $1 in *"expected all enabled or all disabled"*"exit 1 ") ;; *) echo "     got $1"; exit 1 ;; esac; case $2 in *"browser units are '"'"'enabled enabled disabled'"'"', expected all enabled or all disabled"*) ;; *) echo "     got $2"; exit 1 ;; esac' _ "$(browser_case "$STATUS_IDLE")" "$(incus --project projects exec "$NAME" -- worker check </dev/null 2>&1)"
+dev 'systemctl --user enable --now agent-vnc-bridge.service 2>/dev/null'
+dev 'pkill -KILL -x Xtigervnc'
+check "VNC display killed: display, Chrome and bridge come back on their own" dev 'for i in $(seq 90); do [ "$(systemctl --user is-active agent-vnc.service agent-chrome.service agent-vnc-bridge.service | paste -sd" ")" = "active active active" ] && [ -S "$XDG_RUNTIME_DIR/'"$VNC_WS_SOCKET"'" ] && python3 vnc_check.py "ws+unix:$XDG_RUNTIME_DIR/'"$VNC_WS_SOCKET"'" <~/.config/tigervnc/password >/dev/null 2>&1 && exit 0; sleep 1; done; exit 1'
+check "agent-browser drives the agent Chrome in its own pinned tab" equals "$(dev '. ~/.bashrc; agent-browser --cdp 9222 --session t-test --pin-tab open https://example.com >/dev/null && agent-browser --cdp 9222 --session t-test --pin-tab get title && agent-browser --cdp 9222 --session t-test --pin-tab tab close >/dev/null')" "Example Domain"
+check "Chrome managed policy restores the last session" equals "$(incus --project projects exec "$NAME" -- cat /etc/opt/chrome/policies/managed/worker.json </dev/null)" '{"RestoreOnStartup": 1}'
+dev '. ~/.bashrc; agent-browser --cdp 9222 --session t-restore --pin-tab open https://example.org >/dev/null'
+sleep 15
+dev 'systemctl --user restart agent-chrome.service'
+check "open page restored after a Chrome restart" dev 'for i in $(seq 60); do curl -fs http://127.0.0.1:9222/json/list | grep -q "\"url\": \"https://example.org/\"" && exit 0; sleep 1; done; exit 1'
+dev '. ~/.bashrc; for t in $(curl -fs http://127.0.0.1:9222/json/list | jq -r ".[] | select(.url == \"https://example.org/\") | .id"); do curl -fs -o /dev/null http://127.0.0.1:9222/json/close/$t; done'
+pid=$(chrome_pid)
+check "update with nothing changed keeps Chrome running" sh -c '[ "$1" = "exit 0 " ] && [ "$2" = "$3" ]' _ "$(browser_case "$STATUS_IDLE")" "$pid" "$(chrome_pid)"
+dev "sed -i 's/^RestartSec=5$/RestartSec=6/' ~/.config/systemd/user/agent-chrome.service"
+check "changed unit, agent busy: restart deferred" sh -c '[ "$1" = "worker-notice: browser restart deferred: agent turn in progress exit 0 " ] && [ "$2" = "$3" ]' _ "$(browser_case "$STATUS_BUSY")" "$pid" "$(chrome_pid)"
+check "deferred restart: unit rewritten at once, no temporary file left" dev 'grep -qx RestartSec=5 ~/.config/systemd/user/agent-chrome.service && ! ls ~/.config/systemd/user/*.new 2>/dev/null'
+check "deferred restart recorded for the next update" equals "$(incus --project projects exec "$NAME" -- cat /var/lib/worker-tools/browser-restart-pending </dev/null)" agent-chrome.service
+check "worker check passes while the restart is deferred" incus --project projects exec "$NAME" -- worker check </dev/null >/dev/null
+check "agent idle: deferred restart done, Chrome answering" sh -c '[ "$1" = "exit 0 " ] && [ "$2" != "$3" ] && [ "$3" != 0 ]' _ "$(browser_case "$STATUS_IDLE")" "$pid" "$(chrome_pid)"
+check "pending restart cleared" incus --project projects exec "$NAME" -- test ! -e /var/lib/worker-tools/browser-restart-pending </dev/null
+incus --project projects exec "$NAME" -- sh -c 'echo >>/usr/local/bin/agent-vnc' </dev/null
+check "file edited by hand: worker check names it" sh -c 'case $1 in *"/usr/local/bin/agent-vnc differs from its declaration"*) ;; *) echo "     got $1"; exit 1 ;; esac' _ "$(incus --project projects exec "$NAME" -- worker check </dev/null 2>&1)"
+{ library; echo install_system_files; } | incus --project projects exec "$NAME" -- bash -s
+check "file rewritten from its declaration: worker check ok again" equals "$(incus --project projects exec "$NAME" -- worker check </dev/null 2>&1)" "worker check: ok"
+incus --project projects exec "$NAME" -- chmod 664 /etc/codex/requirements.toml </dev/null
+check "mode changed by hand: worker check names it" sh -c 'case $1 in *"/etc/codex/requirements.toml differs from its declaration"*) ;; *) echo "     got $1"; exit 1 ;; esac' _ "$(incus --project projects exec "$NAME" -- worker check </dev/null 2>&1)"
+incus --project projects exec "$NAME" -- chmod 644 /etc/codex/requirements.toml </dev/null
+dev 'mkdir -p ~/.config/agent-chrome/t-mark'
+check "worker browser reset: profile wiped, Chrome restarted" equals "$(incus --project projects exec "$NAME" -- worker browser reset </dev/null 2>&1 | tr '\n' ' ')" "agent Chrome profile wiped agent Chrome restarted with a clean profile "
+check "reset profile no longer holds the old content, DevTools answering" dev '[ ! -e ~/.config/agent-chrome/t-mark ] && curl -fs -o /dev/null http://127.0.0.1:9222/json/version'
+check "worker browser off: units disabled and stopped" sh -c '[ "$(incus --project projects exec "$1" -- worker browser off </dev/null 2>&1)" = "agent browser off" ] && ! incus --project projects exec "$1" -- curl -fs -o /dev/null http://127.0.0.1:9222/json/version </dev/null' _ "$NAME"
+check "worker browser off: HTTPS $VNC_PORT no longer published, bridge socket gone, 443 untouched" sh -c '[ "$1" = null ] && [ "$2" = gone ] && [ "$3" = "$4" ]' _ "$(ts_serve ".TCP[\"$VNC_PORT\"]")" "$(dev "[ -e \"\$XDG_RUNTIME_DIR/$VNC_WS_SOCKET\" ] && echo present || echo gone")" "$(portless_443)" "$PORTLESS_443"
+incus --project projects exec "$NAME" -- timeout 60 tailscale serve --bg --https="$VNC_PORT" --set-path="$VNC_WS_PATH" "unix:/run/user/$DEV_UID/$VNC_WS_SOCKET" </dev/null >/dev/null
+check "browser disabled, HTTPS $VNC_PORT left published: worker check names it" sh -c 'case $1 in *"agent browser disabled but HTTPS $2 still published by tailscale serve"*) ;; *) echo "     got $1"; exit 1 ;; esac' _ "$(incus --project projects exec "$NAME" -- worker check </dev/null 2>&1)" "$VNC_PORT"
+check "worker browser off again removes the leftover HTTPS $VNC_PORT, 443 untouched" sh -c '[ "$1" = "agent browser off" ] && [ "$2" = null ] && [ "$3" = "$4" ]' _ "$(incus --project projects exec "$NAME" -- worker browser off </dev/null 2>&1)" "$(ts_serve ".TCP[\"$VNC_PORT\"]")" "$(portless_443)" "$PORTLESS_443"
+check "worker browser on again: same password kept" sh -c 'before=$(incus --project projects exec "$1" -- cat /home/dev/.config/tigervnc/password </dev/null) && [ "$(incus --project projects exec "$1" -- worker browser on </dev/null 2>&1)" = "agent browser on" ] && [ "$(incus --project projects exec "$1" -- cat /home/dev/.config/tigervnc/password </dev/null)" = "$before" ]' _ "$NAME"
+pid=$(chrome_pid)
+dev "sed -i 's/^RestartSec=5$/RestartSec=6/' ~/.config/systemd/user/agent-chrome.service"
+check "worker browser on with a stale unit, agent idle: Chrome restarted" sh -c '[ "$1" = "agent browser on" ] && [ "$2" != "$3" ] && [ "$3" != 0 ]' _ "$(incus --project projects exec "$NAME" -- worker browser on </dev/null 2>&1)" "$pid" "$(chrome_pid)"
+check "worker browser on rewrote the stale unit" dev 'grep -qx RestartSec=5 ~/.config/systemd/user/agent-chrome.service'
+dev 'systemctl --user disable agent-chrome.service 2>/dev/null'
+check "one browser unit disabled: error" sh -c 'case $1 in *"expected all enabled or all disabled"*"exit 1 ") ;; *) echo "     got $1"; exit 1 ;; esac' _ "$(browser_case "$STATUS_IDLE")"
+dev 'systemctl --user enable agent-chrome.service 2>/dev/null'
+mem=$(dev 'for p in $(pgrep -f /opt/google/chrome) $(pgrep Xtigervnc); do awk "/^Pss:/ {print \$2}" /proc/$p/smaps_rollup 2>/dev/null; done | awk "{s += \$1} END {print int(s / 1024)}"')
+echo "     Chrome and VNC proportional memory, idle: ${mem} MB"
+incus --project projects exec "$NAME" -- worker browser off </dev/null >/dev/null 2>&1
+dev 'rm -rf ~/.config/tigervnc ~/.config/agent-chrome'
+incus --project projects exec "$NAME" -- systemctl stop tailscaled </dev/null
+known_node=$NODE_ID
+refused_leave() {
+  local out
+  out=$(tailnet_leave) && { echo "     deleted without a node ID"; return 1; }
+  case $out in *"has no known ID, not deleted: remove it in the Tailscale console (docs/cleanup.md section 8)"*) ;; *) echo "     got $out"; return 1 ;; esac
+}
+TAILNET=joining NODE_ID=
+check "node identity unreadable after the join: nothing deleted by name, the console cleanup named" refused_leave
+TAILNET=joined NODE_ID=$known_node
+check "the test's own node deleted through the API by its ID only" tailnet_leave
+
+echo "== bun_update"
+bun_case() { { sed -n '/^FETCH_BUDGET=/p; /^FETCH_OPTS=/p; /^BUN_SIGNING_KEY=/p; /^fetch() {$/,/^}$/p; /^bun_update() ($/,/^)$/p' "$CLI"; echo "TAG=$(python3 -c 'import json, sys; print(json.loads(sys.argv[1])["bun"])' "$RELEASES")"; cat <<'EOF'
+set -euo pipefail
+cd /tmp
+stubs=$(mktemp -d /tmp/bun-stubs.XXXXXX)
+printf '#!/bin/sh\necho "$3" >"%s/zip"\nexit 1\n' "$stubs" >"$stubs/unzip"
+printf '#!/bin/sh\necho 1.0.0\n' >"$stubs/bun"
+chmod 755 "$stubs/unzip" "$stubs/bun"
+status=0
+PATH=$stubs:$PATH bun_update "$TAG" >/dev/null 2>&1 || status=$?
+zip=$(cat "$stubs/zip")
+rm -rf "$stubs"
+[ -n "$zip" ] && [ ! -e "$(dirname "$zip")" ] && echo "exit $status, download directory removed" || echo "exit $status, zip '$zip'"
+EOF
+  } | incus --project projects exec "$NAME" -- sudo -H -u dev bash -s; }
+if [ -n "$(github_token)" ]; then
+  check "bun_update failing after its download removes its temporary directory" equals "$(bun_case)" "exit 1, download directory removed"
+fi
+
+echo "== broken turn tracking"
+check "bad payload: exit 0, no output" sh -c '[ -z "$(echo "not json" | incus --project projects exec "$1" -- sudo -u dev /usr/local/bin/agent-turn start claude)" ]' _ "$NAME"
+check "bad payload logged" logged "start claude: hook payload without a valid session_id"
+check "invalid session id rejected" sh -c '[ -z "$(echo "{\"session_id\": \"../escape\"}" | incus --project projects exec "$1" -- sudo -u dev /usr/local/bin/agent-turn touch codex)" ] && ! incus --project projects exec "$1" -- test -e /run/user/$DEV_UID/escape </dev/null' _ "$NAME"
+check "unknown action: exit 0" sh -c 'echo "{}" | incus --project projects exec "$1" -- sudo -u dev /usr/local/bin/agent-turn begin; [ $? -eq 0 ]' _ "$NAME"
+check "unknown action logged" logged "usage: agent-turn start|touch|stop|end claude|codex"
+check "action without its agent: exit 0" sh -c 'echo "{\"session_id\": \"s-x\"}" | incus --project projects exec "$1" -- sudo -u dev /usr/local/bin/agent-turn start; [ $? -eq 0 ]' _ "$NAME"
+check "stop without its agent: exit 0" sh -c 'echo "{\"session_id\": \"s-x\"}" | incus --project projects exec "$1" -- sudo -u dev /usr/local/bin/agent-turn stop; [ $? -eq 0 ]' _ "$NAME"
+check "claude stop without background_tasks: exit 0" sh -c 'echo "{\"session_id\": \"s-x\"}" | incus --project projects exec "$1" -- sudo -u dev /usr/local/bin/agent-turn stop claude; [ $? -eq 0 ]' _ "$NAME"
+check "claude stop without background_tasks logged" logged "stop claude: hook payload without a background_tasks array"
+dev "mkdir -p $turns; chmod 500 $turns"
+check "unwritable directory: exit 0" sh -c 'echo "{\"session_id\": \"s-ro\"}" | incus --project projects exec "$1" -- sudo -u dev /usr/local/bin/agent-turn start claude; [ $? -eq 0 ]' _ "$NAME"
+check "unwritable directory logged" logged "start claude: cannot write /run/user/$DEV_UID/agent-turns/s-ro"
+dev "chmod 700 $turns"
+check "hook errors make worker agent-status report broken tracking" equals "$(probe)" broken
+check "worker agent-status as dev reports it too" equals "$(status_name "$(dev 'worker agent-status >/dev/null; echo $?')")" broken
+check "worker agent-status JSON quotes the latest agent-turn error" sh -c 'case $1 in *"agent-turn errors in the last 120 min, latest: start claude: cannot write"*) ;; *) echo "     got $1"; exit 1 ;; esac' _ "$(status_json)"
+check "worker with an unknown subcommand: usage, exit 64" sh -c 'incus --project projects exec "$1" -- worker agent-busy </dev/null >/dev/null 2>&1; [ $? -eq 64 ]' _ "$NAME"
+check "worker update project refuses with broken tracking, exit $TRACKING_BROKEN_EXIT" sh -c 'out=$(printf "%s\n" "$UPDATE_INPUT" | incus --project projects exec "$1" -- worker update project 2>&1); [ $? -eq "$2" ] && printf "%s" "$out" | grep -q "agent tracking broken"' _ "$NAME" "$TRACKING_BROKEN_EXIT"
+check "worker exit-codes" equals "$(incus --project projects exec "$NAME" -- worker exit-codes </dev/null)" '{"failure": 1, "usage": 64, "tracking_broken": 74, "lock_busy": 75, "agent_busy": 76, "agent_status": {"busy": 10, "idle": 0, "broken": 11}}'
+[ -z "$(github_token)" ] || check "worker releases: one tag per release, in its expected form" python3 -c 'import json, re, sys; m = json.loads(sys.argv[1]); p = {"otelcol": r"v\d+\.\d+\.\d+", "bun": r"bun-v\d+\.\d+\.\d+", "supabase": r"v\d+\.\d+\.\d+", "fnm": r"v\d+\.\d+\.\d+", "happier": r"\d+\.\d+\.\d+", "foundry": r"v\d+\.\d+\.\d+", "twg": r"\d+\.\d+\.\d+", "uv": r"\d+\.\d+\.\d+", "deno": r"v\d+\.\d+\.\d+", "yq": r"v\d+\.\d+\.\d+", "go": r"go\d+\.\d+(\.\d+)?", "composer": r"\d+\.\d+\.\d+", "corepack": r"\d+\.\d+\.\d+", "rustup": r"\d+\.\d+\.\d+", "rust": r"\d+\.\d+\.\d+", "shellcheck": r"v\d+\.\d+\.\d+"}; sys.exit(sorted(m) != sorted(p) or not all(m[k] and re.fullmatch(p[k], m[k]) for k in p))' "$RELEASES"
+check "worker update without the release manifest: usage error" sh -c 'out=$(incus --project projects exec "$1" -- worker update agents </dev/null 2>&1); [ $? -eq "$2" ] && printf "%s" "$out" | grep -q "expects 3 lines on stdin"' _ "$NAME" "$USAGE_EXIT"
+check "worker update with a tampered manifest: usage error" sh -c 'printf "%s\n" "$UPDATE_INPUT" | sed "1s/\"happier\": [^,}]*/\"happier\": \"0.1;id\"/" | incus --project projects exec "$1" -- worker update agents >/dev/null 2>&1; [ $? -eq "$2" ]' _ "$NAME" "$USAGE_EXIT"
+check "worker update with a single stdin line (no token line): usage error" sh -c 'printf "%s\n" "$(printf "%s\n" "$UPDATE_INPUT" | head -1)" | incus --project projects exec "$1" -- worker update agents >/dev/null 2>&1; [ $? -eq "$2" ]' _ "$NAME" "$USAGE_EXIT"
+check "worker update project without the relay line: usage error" sh -c 'printf "%s\n" "$(printf "%s\n" "$UPDATE_INPUT" | head -2)" | incus --project projects exec "$1" -- worker update project >/dev/null 2>&1; [ $? -eq "$2" ]' _ "$NAME" "$USAGE_EXIT"
+check "worker update agents with a relay line that is not an https URL: usage error" sh -c 'printf "%s\n" "$(printf "%s\n" "$UPDATE_INPUT" | head -2)" "http://s-relay.tail.ts.net;id" | incus --project projects exec "$1" -- worker update agents >/dev/null 2>&1; [ $? -eq "$2" ]' _ "$NAME" "$USAGE_EXIT"
+check "worker update with a malformed token line: usage error" sh -c 'printf "%s\n" "$(printf "%s\n" "$UPDATE_INPUT" | head -1)" "not-a-token" "$(printf "%s\n" "$UPDATE_INPUT" | tail -1)" | incus --project projects exec "$1" -- worker update agents >/dev/null 2>&1; [ $? -eq "$2" ]' _ "$NAME" "$USAGE_EXIT"
+check "worker releases without a GitHub token: GitHub releases null with their reason, npm, installer, Go, Composer and Rust resolved" sh -c 'out=$(env -u GITHUB_TOKEN bash "$1" releases 2>$RUN_LOGS/releases.err) && python3 -c "import json, sys; m = json.loads(sys.argv[1]); sys.exit(not (all(m[k] is None for k in (\"otelcol\", \"bun\", \"supabase\", \"fnm\", \"foundry\", \"uv\", \"deno\", \"yq\", \"shellcheck\")) and all(m[k] for k in (\"happier\", \"twg\", \"go\", \"composer\", \"corepack\", \"rustup\", \"rust\"))))" "$out" && [ "$(grep -c "not resolved: no GitHub token" $RUN_LOGS/releases.err)" = 9 ]; status=$?; rm -f $RUN_LOGS/releases.err; exit $status' _ "$CLI"
+installer_case() {
+  local tmp out
+  tmp=$(mktemp "$FIXTURE_TEMPLATE") || return 1
+  printf '%s\n' "$@" >"$tmp"
+  out=$({ library; echo 'set +e; trap - ERR'; echo "latest_release installer:file://$tmp; echo \"exit \$?\""; } | bash 2>&1 | tr '\n' ' ')
+  rm -f "$tmp"
+  echo "$out"
+}
+check "installer source: version read from its single DEFAULT_VERSION line" equals "$(installer_case '#!/bin/bash' 'DEFAULT_VERSION="9.8.7"')" "9.8.7 exit 0 "
+check "installer source without a DEFAULT_VERSION line: explicit reason, failure" sh -c 'case $1 in *"no single DEFAULT_VERSION=\"...\" line in file://"*"exit 1 ") ;; *) echo "     got $1"; exit 1 ;; esac' _ "$(installer_case '#!/bin/bash' 'VERSION="9.8.7"')"
+check "installer source with two DEFAULT_VERSION lines: explicit reason, failure" sh -c 'case $1 in *"no single DEFAULT_VERSION=\"...\" line in file://"*"exit 1 ") ;; *) echo "     got $1"; exit 1 ;; esac' _ "$(installer_case 'DEFAULT_VERSION="9.8.7"' 'DEFAULT_VERSION="9.8.8"')"
+fetch_case() {
+  incus --project projects exec "$NAME" -- sh -c 'cat >/tmp/flaky.py <<EOF
+import http.server, sys
+failures = int(sys.argv[1])
+seen = []
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        seen.append(1)
+        code = 503 if len(seen) <= failures else 200
+        self.send_response(code); self.send_header("Content-Length", "2"); self.end_headers(); self.wfile.write(b"ok")
+        open("/tmp/flaky.count", "w").write(str(len(seen)))
+    def log_message(self, *a): pass
+http.server.HTTPServer(("127.0.0.1", 18099), H).serve_forever()
+EOF
+python3 /tmp/flaky.py "$1" & server=$!
+sleep 1
+status=0
+worker fetch http://127.0.0.1:18099/asset /tmp/flaky.out 2>/dev/null || status=$?
+kill $server
+echo "exit $status, requests $(cat /tmp/flaky.count)"
+rm -f /tmp/flaky.py /tmp/flaky.count /tmp/flaky.out' _ "$1" </dev/null
+}
+check "worker fetch retries a 503 answer and succeeds" equals "$(fetch_case 2)" "exit 0, requests 3"
+retry_after_case() {
+  { library; echo 'set +e; trap - ERR; FETCH_BUDGET=5'; cat <<'EOF'
+cat >/tmp/slow.py <<'PY'
+import http.server
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(503); self.send_header("Retry-After", "3600"); self.send_header("Content-Length", "0"); self.end_headers()
+    def log_message(self, *a): pass
+http.server.HTTPServer(("127.0.0.1", 18097), H).serve_forever()
+PY
+python3 /tmp/slow.py & server=$!
+sleep 1
+start=$(date +%s)
+fetch -o /tmp/slow.out http://127.0.0.1:18097/asset 2>/dev/null
+status=$?
+elapsed=$(($(date +%s) - start))
+kill $server
+rm -f /tmp/slow.py /tmp/slow.out
+[ "$status" -ne 0 ] && [ "$elapsed" -lt 15 ] && echo "failed in time" || echo "status $status after $elapsed s"
+EOF
+  } | incus --project projects exec "$NAME" -- bash -s
+}
+check "worker fetch stops a long Retry-After at its budget and fails" equals "$(retry_after_case)" "failed in time"
+check "worker fetch fails loudly after its retries" equals "$(fetch_case 100)" "exit $FAILURE_EXIT, requests 6"
+
+echo "== admin container image check"
+stale=$(sed -n "s/^STALE_CONTAINERS='\(.*\)'$/\1/p" "$REFRESH")
+incus --project projects exec "$NAME" -- sh -c 'docker pull -q alpine >/dev/null && current=$(docker image inspect --platform "$(docker version -f "{{.Server.Os}}/{{.Server.Arch}}")" -f "{{.Id}}" alpine) && docker run -d --name t-current --label "com.docker.compose.image=$current" alpine sleep 600 >/dev/null && docker run -d --name t-stale --label com.docker.compose.image=sha256:0000 alpine sleep 600 >/dev/null' </dev/null
+check "container check: only the container created from an older image is named" equals "$(incus --project projects exec "$NAME" -- bash -c "set -euo pipefail; $stale" </dev/null)" "t-stale: runs an older image than alpine"
+incus --project projects exec "$NAME" -- sh -c 'docker rm -f t-current t-stale >/dev/null && docker image rm alpine >/dev/null' </dev/null
+[ -n "$(github_token)" ] || miss "no GITHUB_TOKEN in $GITHUB_ENV: GitHub releases unresolved, their update paths untested"
+finish_checks

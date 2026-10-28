@@ -1,0 +1,177 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+RULE="Container collector silent for 10 min"
+UI_RULE="Alert mail failed"
+NAME=t-alerts-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')
+COPY="$NAME silent"
+UI_COPY="$NAME failed"
+SILENT_ROW=$'host\tworker-metrics (silent for 5 min)'
+ENDPOINT=http://10.10.0.10:4319/v1/metrics
+. "$(dirname "$(readlink -f "$0")")/test-lib.sh"
+ch() { incus --project default exec admin -- signoz-sql --lightweight_deletes_sync=2 "$@"; }
+PY_SIGNOZ='
+import json, sys
+sys.dont_write_bytecode = True
+sys.path.insert(0, "/opt/worker/signoz")
+import signoz_api
+client = signoz_api.Client()
+def call(path, data=None, token=None, method=None):
+    return client.call(path, data, method)
+token = None
+action, name = sys.argv[1], sys.argv[2]
+rules = {r["alert"]: r["id"] for r in call("/api/v1/rules", token=token)["data"]["rules"]}
+channels = {c["name"]: c["id"] for c in call("/api/v1/channels", token=token)["data"]}
+if action == "create":
+    call("/api/v1/channels", {"name": name, "webhook_configs": [{"send_resolved": True, "url": sys.argv[3]}]}, token)
+    query = sys.stdin.read()
+    call("/api/v1/rules", json.loads(sys.argv[4]), token)
+    call("/api/v1/rules", {"alert": f"{name} silent", "alertType": "METRIC_BASED_ALERT", "ruleType": "threshold_rule", "version": "v5", "evalWindow": "5m0s", "frequency": "1m0s", "condition": {"compositeQuery": {"queryType": "clickhouse_sql", "panelType": "graph", "queries": [{"type": "clickhouse_sql", "spec": {"name": "A", "query": query, "legend": "{{project}}/{{instance}}", "disabled": False}}]}, "op": "1", "target": 0, "matchType": "1", "selectedQueryName": "A"}, "labels": {"severity": "critical"}, "annotations": {"summary": name, "description": name}, "preferredChannels": [name], "disabled": False}, token)
+elif action == "delete":
+    for rule in (f"{name} silent", f"{name} failed"):
+        if rule in rules:
+            call(f"/api/v1/rules/{rules[rule]}", token=token, method="DELETE")
+    if name in channels:
+        call(f"/api/v1/channels/{channels[name]}", token=token, method="DELETE")
+elif action == "list":
+    print(json.dumps({"rule": f"{name} silent" in rules, "ui_rule": f"{name} failed" in rules, "channel": name in channels, "channels": {n: c for n, c in channels.items()}}))
+'
+signoz() { incus --project default exec admin -- python3 -c "$PY_SIGNOZ" "$@"; }
+
+[ "$(id -u)" = 0 ] || { echo "signoz-alerts-test: run as root on the host" >&2; exit 2; }
+sql=$(incus --project default exec admin -- /opt/worker/signoz/alerts.sh sql </dev/null)
+ui_copy_rule=$(incus --project default exec admin -- /opt/worker/signoz/alerts.sh rules </dev/null | python3 -c '
+import json, sys
+rule = json.load(sys.stdin)[sys.argv[1]]
+spec = rule["condition"]["compositeQuery"]["queries"][0]["spec"]
+q = chr(39)
+assert spec["query"].count(q + "worker-metrics" + q) == 1
+spec["query"] = spec["query"].replace(q + "worker-metrics" + q, q + sys.argv[3] + q)
+rule["alert"] = sys.argv[2]
+print(json.dumps(rule))' "$UI_RULE" "$UI_COPY" "$NAME")
+rule_sql() { python3 -c 'import json, sys; print(json.loads(sys.argv[1])[sys.argv[2]])' "$sql" "$1"; }
+copy_sql=$(rule_sql "$RULE" | sed "s/resource_attrs\['service.name'\] = 'worker-metrics'/resource_attrs['service.name'] = '$NAME'/g")
+silent() { rule_sql "$RULE" | ch --format TSV | cut -f1,2; }
+copy() { printf '%s' "$copy_sql" | ch --format TSV | cut -f1,2; }
+states() { ch --format TSV -q "SELECT state FROM signoz_analytics.distributed_rule_state_history_v0 WHERE rule_name = '${1:-$COPY}' ORDER BY unix_milli" </dev/null | paste -sd' '; }
+sender=
+send() {
+  python3 - "$ENDPOINT" "$NAME" "$1" <<'PY' &
+import json, sys, time, urllib.request
+endpoint, name, failed = sys.argv[1], sys.argv[2], sys.argv[3]
+attr = lambda k, v: {"key": k, "value": {"stringValue": v}}
+while True:
+    gauge = lambda value: {"gauge": {"dataPoints": [{"timeUnixNano": str(time.time_ns()), "asInt": value}]}}
+    body = {"resourceMetrics": [{"resource": {"attributes": [attr("service.name", name), attr("host.name", name)]}, "scopeMetrics": [{"scope": {"name": name}, "metrics": [dict(name="worker.notify.pending", unit="1", **gauge("0")), dict(name="worker.notify.failed", unit="1", **gauge(failed))]}]}]}
+    request = urllib.request.Request(endpoint, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
+    urllib.request.urlopen(request, timeout=20).read()
+    time.sleep(30)
+PY
+  sender=$!
+}
+sink=
+SINK_PY=$(cat <<'PY'
+import http.server, json, sys, threading
+address, port, path = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+class Sink(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        with open(path, "a") as f:
+            f.write(json.dumps(json.loads(body)) + "\n")
+        self.send_response(200)
+        self.end_headers()
+    def log_message(self, *args):
+        pass
+server = http.server.HTTPServer((address, port), Sink)
+threading.Timer(3600, server.shutdown).start()
+server.serve_forever()
+PY
+)
+sink_start() {
+  incus --project default exec admin -- systemd-run --quiet --unit="$NAME-sink" --collect -p RuntimeMaxSec=3600 python3 -c "$SINK_PY" "$1" "$2" "/tmp/$NAME-sink.jsonl" </dev/null && sink=$NAME-sink
+}
+sink_stop() {
+  local status=0
+  if [ -n "$sink" ]; then
+    incus --project default exec admin -- systemctl stop "$sink" </dev/null || status=1
+    sink=
+  fi
+  incus --project default exec admin -- rm -f "/tmp/$NAME-sink.jsonl" </dev/null || status=1
+  return "$status"
+}
+received() { incus --project default exec admin -- cat "/tmp/$NAME-sink.jsonl" </dev/null 2>/dev/null; }
+quiet() { [ -z "$sender" ] || { kill "$sender" 2>/dev/null; wait "$sender" 2>/dev/null || true; sender=; }; }
+wait_for() {
+  local deadline=$(($(date +%s) + $1)) check=$2
+  until eval "$check"; do
+    [ "$(date +%s)" -lt "$deadline" ] || return 1
+    sleep 15
+  done
+}
+cleanup() {
+  local status=0
+  quiet
+  sink_stop || status=1
+  signoz delete "$NAME" </dev/null >/dev/null || status=1
+  ch -q "DELETE FROM signoz_analytics.rule_state_history_v0 WHERE rule_name IN ('$COPY', '$UI_COPY')" </dev/null && incus --project default exec admin -- /usr/local/sbin/signoz-purge rewrite signoz_analytics.rule_state_history_v0 </dev/null >/dev/null || status=1
+  incus --project default exec admin -- /usr/local/sbin/signoz-purge project "$NAME" </dev/null >/dev/null 2>&1 || { echo "FAIL SigNoz data of $NAME not purged"; return 1; }
+  return "$status"
+}
+trap 'cleanup || exit 1' EXIT
+trap 'exit 1' INT TERM HUP
+
+check "every production rule query runs and every rule is enabled in a healthy state (signoz-health rules)" incus --project default exec admin -- signoz-health rules </dev/null
+rows=$(silent)
+if [ -z "$rows" ]; then pass "'$RULE' returns no row while every running collector, worker-metrics and the host collector report"; else miss "'$RULE' returns rows on a healthy worker: $rows"; fi
+
+domain=$(incus --project default exec admin -- tailscale status --json </dev/null | python3 -c 'import json, sys; print(json.load(sys.stdin)["MagicDNSSuffix"])')
+site_env=$(sed -n 's/^SITE_ENV=//p' "$(dirname "$(readlink -f "$0")")/worker-secret")
+service=$(sed -n 's/^SERVICE_SIGNOZ=//p' "$site_env")
+public=https://$service.$domain
+if incus --project default exec admin -- tailscale serve status --json </dev/null | python3 -c 'import json, sys; web = json.load(sys.stdin)["Services"]["svc:" + sys.argv[2]]["Web"]; sys.exit(web != {sys.argv[1] + ":443": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:8080"}}}})' "${public#https://}" "$service"; then pass "SigNoz published as the Tailscale service $public"; else miss "$public is not the Tailscale service of SigNoz"; fi
+external=$(incus --project default exec admin -- docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' signoz-signoz-0 </dev/null | sed -n 's/^SIGNOZ_ALERTMANAGER_SIGNOZ_EXTERNAL__URL=//p')
+[ "$external" = "$public" ] && pass "SigNoz external URL is $public" || miss "SigNoz external URL is '$external', want $public"
+gateway=$(incus --project default exec admin -- docker inspect -f '{{(index .NetworkSettings.Networks "signoz-network").Gateway}}' signoz-signoz-0 </dev/null)
+port=$((20000 + RANDOM % 10000))
+sink_start "$gateway" "$port"
+send 1
+printf '%s' "$copy_sql" | signoz create "$NAME" "http://$gateway:$port/" "$ui_copy_rule"
+check=$(signoz list "$NAME" </dev/null)
+[[ $check == *'"rule": true, "ui_rule": true, "channel": true'* ]] && pass "copies of '$RULE' and '$UI_RULE' on service $NAME and a webhook-only channel created" || miss "copy rules or channel missing: $check"
+if wait_for 300 '[[ "$(states "$UI_COPY")" == *firing* ]]'; then pass "SigNoz fires the copy of '$UI_RULE' while $NAME reports a failed mail"; else miss "copy of '$UI_RULE' did not fire: $(states "$UI_COPY")"; fi
+if wait_for 300 '[ -z "$(copy)" ]'; then pass "copy returns no row while $NAME reports"; else miss "copy returns rows while $NAME reports: $(copy)"; fi
+quiet
+stopped=$(date +%s)
+if wait_for 420 '[ "$(copy)" = "$SILENT_ROW" ]'; then pass "copy returns only the silence row $(($(date +%s) - stopped)) s after $NAME stopped"; else miss "copy did not single out the silence after 420 s: $(copy)"; fi
+if wait_for 240 '[[ "$(states)" == *firing* ]]'; then pass "SigNoz fires the copy $(($(date +%s) - stopped)) s after $NAME stopped"; else miss "SigNoz did not fire the copy: $(states)"; fi
+send 0
+if wait_for 180 '[ -z "$(copy)" ]'; then pass "copy returns no row once $NAME reports again"; else miss "copy still returns rows: $(copy)"; fi
+if wait_for 240 '[[ "$(states "$UI_COPY")" == *"firing inactive" ]]'; then pass "SigNoz resolves the copy of '$UI_RULE' once $NAME reports no failed mail"; else miss "copy of '$UI_RULE' not resolved: $(states "$UI_COPY")"; fi
+if wait_for 240 '[[ "$(states)" == *"firing inactive" ]]'; then pass "SigNoz resolves the copy"; else miss "SigNoz did not resolve the copy: $(states)"; fi
+rows=$(silent)
+if [ -z "$rows" ]; then pass "'$RULE' itself stayed silent during the test"; else miss "'$RULE' returned rows during the test: $rows"; fi
+if wait_for 420 '[[ "$(received)" == *'"'"'"status": "resolved"'"'"'* ]]'; then pass "webhook received the firing and resolved notifications"; else miss "webhook payloads missing: $(received | head -c 300)"; fi
+links=$(received | python3 -c '
+import json, re, sys
+public = sys.argv[1]
+problems = []
+for line in sys.stdin:
+    payload = json.loads(line)
+    if payload.get("externalURL") != public:
+        problems.append("externalURL " + str(payload.get("externalURL")))
+    for alert in payload.get("alerts", []):
+        url = alert.get("generatorURL", "")
+        if not url.startswith(public + "/"):
+            problems.append("generatorURL " + url)
+    for url in re.findall(r"https?://[^\s\"]+", line):
+        if not url.startswith(public + "/") and url != public:
+            problems.append("link " + url)
+print("; ".join(sorted(set(problems))) or "ok")
+' "$public")
+[ "$links" = ok ] && pass "every link in the notifications points to $public" || miss "notification links: $links"
+leaked=$(received | python3 -c 'import json, sys; print(sum(a.get("labels", {}).get("alertname") == sys.argv[1] for line in sys.stdin for a in json.loads(line).get("alerts", [])))' "$UI_COPY")
+[ "$leaked" = 0 ] && pass "no notification sent for '$UI_COPY', a rule without channel" || miss "$leaked notifications sent for '$UI_COPY'"
+
+trap - EXIT
+if cleanup; then pass "copy rule, channel, state history and $NAME metrics removed"; else miss "cleanup incomplete"; fi
+finish_checks

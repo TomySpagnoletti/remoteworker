@@ -1,0 +1,99 @@
+#!/usr/bin/env bash
+set -uo pipefail
+dir=$(dirname "$(readlink -f "$0")")
+. "$dir/test-lib.sh"
+TW=/usr/local/sbin/worker-throwaway
+REAL=/var/lib/worker-refresh
+T=$(mktemp -d /root/defer-test.XXXXXX)
+ADMIN_DIR=/root/defer-test-status-$$
+exec 8>/run/lock/worker-refresh.lock
+flock -n 8 || { echo "FAIL worker-refresh or worker-backup holds /run/lock/worker-refresh.lock"; exit 1; }
+NAME=$($TW launch t-defer $$) || exit 1
+cleanup() {
+  incus --project projects exec "$NAME" -- pkill -u dev -f defer-agent.py </dev/null
+  $TW drop "$NAME" >/dev/null || miss "$NAME not dropped"
+  incus --project default exec admin -- rm -rf "$ADMIN_DIR" </dev/null
+  rm -rf "$T"
+}
+trap cleanup EXIT
+in_ct() { incus --project projects exec "$NAME" -- "$@" </dev/null; }
+DEV_UID=$(in_ct id -u dev)
+incus --project projects config unset "$NAME" user.worker-refresh </dev/null
+
+sed -e "s|^STATE=/var/lib/worker-refresh$|STATE=$T/state|" \
+  -e "s|^ADMIN_STATUS_DIR=/var/lib/worker-refresh$|ADMIN_STATUS_DIR=$ADMIN_DIR|" \
+  -e "s|^NOTIFY=/usr/local/sbin/worker-notify$|NOTIFY=$T/bin/notify|" \
+  -e "s|^MAINT_LOCK=/run/lock/worker-refresh.lock$|MAINT_LOCK=$T/maint.lock|" \
+  -e "s|^REPORT_LOCK=/run/lock/worker-refresh-report.lock$|REPORT_LOCK=$T/report.lock|" \
+  -e "s|^CLI=/usr/local/lib/worker/worker$|CLI=$dir/worker|" \
+  -e "s|^VERSION_FILE=/usr/local/lib/worker/VERSION$|VERSION_FILE=$T/VERSION|" "$dir/worker-refresh" >"$T/worker-refresh"
+check "test copy rewrites the seven site paths" equals "$(diff "$dir/worker-refresh" "$T/worker-refresh" | grep -c '^>')" 7
+echo 0.0.1 >"$T/VERSION"
+mkdir -p "$T/state/deferred" "$T/bin"
+PATH=$T/bin:$PATH bash "$T/worker-refresh" init-integrity >/dev/null || { echo "FAIL init-integrity of the test copy"; exit 1; }
+touch "$T/state/template-ok"
+printf '#!/bin/sh\necho "$1" >>%s/mails\ncat >/dev/null\necho "m-$(wc -l <%s/mails)"\n' "$T" "$T" >"$T/bin/notify"
+printf '#!/bin/sh\necho "$*" >>%s/logger\n' "$T" >"$T/bin/logger"
+chmod 755 "$T/bin/notify" "$T/bin/logger"
+incus --project default exec admin -- install -d -m 750 -g adminui "$ADMIN_DIR" </dev/null
+before=$(cat "$REAL/status" "$REAL/retry-status" "$REAL/integrity-status" 2>/dev/null | sha256sum)
+retry() { PATH=$T/bin:$PATH bash "$T/worker-refresh" retry-deferred >/dev/null 2>&1; }
+line_of() { grep " $NAME " "$T/state/retry-status" | tail -1; }
+mails() { wc -l <"$T/mails" 2>/dev/null || echo 0; }
+
+agent() {
+  incus --project projects exec "$NAME" -- sudo -H -u dev sh -c 'cat >/tmp/defer-agent.py; cd /tmp; setsid python3 /tmp/defer-agent.py "$1" </dev/null >/dev/null 2>&1 &' _ "$1" <<'PY'
+import subprocess, sys, time
+hook = lambda action, payload: subprocess.run(["/usr/local/bin/agent-turn", action, "claude"], input=payload.encode())
+hook("start", '{"session_id": "s-defer"}')
+if sys.argv[1] == "malformed":
+    hook("stop", '{"session_id": "s-defer"}')
+time.sleep(100000)
+PY
+}
+agent busy
+for _ in $(seq 30); do [ "$(in_ct worker agent-status >/dev/null; echo $?)" = 10 ] && break; sleep 1; done
+check "a real agent marker makes the throwaway busy" in_ct sh -c '[ -s "/run/user/$1/agent-turns/s-defer" ]' _ "$DEV_UID"
+
+echo "$(($(date +%s) - 8 * 86400)) 0" >"$T/state/deferred/$NAME"
+retry
+check "retry run: busy project still deferred, 7-day alert line" sh -c 'case $1 in *"ACTION NEEDED: not updated since "*"an agent keeps it busy: agent working: {\"busy\": true"*) ;; *) echo "     got $1"; exit 1 ;; esac' _ "$(line_of)"
+check "retry run: one mail, action needed" equals "$(cat "$T/mails")" "worker-refresh: action needed"
+check "retry run: alert also logged as an error" grep -q "^-t worker-refresh -p user.err -- $NAME not updated since" "$T/logger"
+check "retry run: alert time recorded" sh -c 'read -r since alerted <"$1" && [ "$alerted" -gt "$since" ]' _ "$T/state/deferred/$NAME"
+check "retry run: status published to the test location in admin" equals "$(incus --project default exec admin -- cat "$ADMIN_DIR/retry-status" </dev/null)" "$(cat "$T/state/retry-status")"
+
+retry
+check "second retry: alert recalled without ACTION NEEDED" sh -c 'case $1 in *"skipped: agent working: "*"alert sent "*) case $1 in *"ACTION NEEDED"*) exit 1 ;; esac ;; *) echo "     got $1"; exit 1 ;; esac' _ "$(line_of)"
+check "second retry: no new mail" equals "$(mails)" 1
+
+in_ct pkill -u dev -f defer-agent.py
+retry
+check "agent gone: deferred project updated by the retry run" sh -c 'case $1 in *"ok (guest-reported)"*) ;; *) echo "     got $1"; exit 1 ;; esac' _ "$(line_of)"
+check "agent gone: deferral removed" test ! -e "$T/state/deferred/$NAME"
+check "updated project: worker --version reads the version installed with the CLI" equals "$(in_ct worker --version)" 0.0.1
+
+runs=$(ls "$T/state/runs" | wc -l)
+retry
+check "no deferred project: retry run does nothing" equals "$(ls "$T/state/runs" | wc -l)" "$runs"
+
+agent malformed
+echo "$(date +%s) 0" >"$T/state/deferred/$NAME"
+for _ in $(seq 30); do [ "$(in_ct worker agent-status >/dev/null; echo $?)" = 11 ] && break; sleep 1; done
+retry
+check "malformed Stop payload: tracking broken, explicit failure" sh -c 'case $1 in *"FAILED: agent tracking broken, not updated: "*"without a background_tasks array"*) ;; *) echo "     got $1"; exit 1 ;; esac' _ "$(line_of)"
+check "malformed Stop payload: deferral removed, failure mailed" sh -c '[ ! -e "$1" ] && [ "$(tail -1 "$2")" = "worker-refresh FAILED" ]' _ "$T/state/deferred/$NAME" "$T/mails"
+
+integrity() { PATH=$T/bin:$PATH bash "$T/worker-refresh" check-integrity >/dev/null 2>&1; }
+mailed=$(mails)
+integrity
+check "integrity check: ok line in integrity-status, no mail" sh -c 'grep -q " integrity  *ok$" "$1" && [ "$2" = "$3" ]' _ "$T/state/integrity-status" "$(mails)" "$mailed"
+check "integrity check: status published to the test location in admin" equals "$(incus --project default exec admin -- cat "$ADMIN_DIR/integrity-status" </dev/null)" "$(cat "$T/state/integrity-status")"
+sed -i 's/^sshd .*/sshd 0000000000000000000000000000000000000000000000000000000000000000/' "$T/state/host-security.sha256"
+integrity
+check "integrity check: changed sshd settings named, FAILED mailed" sh -c 'grep -q "FAILED: host security settings changed since the recorded state: sshd;" "$1" && [ "$(tail -1 "$2")" = "worker-refresh FAILED" ]' _ "$T/state/integrity-status" "$T/mails"
+
+check "production status files untouched" equals "$(cat "$REAL/status" "$REAL/retry-status" "$REAL/integrity-status" 2>/dev/null | sha256sum)" "$before"
+trap - EXIT
+cleanup
+finish_checks

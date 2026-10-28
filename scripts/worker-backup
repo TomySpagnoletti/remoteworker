@@ -1,0 +1,495 @@
+#!/usr/bin/env bash
+set -uo pipefail
+umask 077
+
+STATE=/var/lib/worker-backup
+RUN_DIR=/run/worker-backup
+DUMPS=$RUN_DIR/incus
+HELPER=/usr/local/lib/worker/worker-backup-helper
+STATUS_LOCK=/run/lock/worker-backup-status.lock
+MAIL_LOCK=/run/lock/worker-backup-mail.lock
+SUMMARY_LOCK=/run/lock/worker-backup-summary.lock
+SUMMARY_WAIT=300
+MAIL_DIR=/var/lib/worker-backup/mail
+LOCK_BUSY=75
+REPORTED=3
+NO=3
+KEEP_RUNS=2
+MIN_FREE_PERCENT=15
+EXPORT_BUDGET=7200
+SETTLE_BUDGET=3600
+POOL=incus
+BACKUPS_VOLUME=incus/backups
+IMAGES_VOLUME=incus/images
+MODES=(nightly weekly)
+INTEGRITY=$STATE/integrity.json
+SUMMARY=$STATE/summary.json
+RESTORE_PROBE=/etc/worker-pool.uuid
+ADMIN_SUMMARY_DIR=/var/lib/worker-backup
+export RESTIC_REPOSITORY=sftp:storagebox:restic RESTIC_PASSWORD_FILE=/mnt/incus/worker/restic-password RESTIC_CACHE_DIR=/var/cache/restic
+NIGHTLY_PATHS=(/etc /usr/local/sbin /usr/local/lib/worker /var/lib/incus /var/lib/worker-refresh /root/.ssh/authorized_keys /root/.ssh/known_hosts /root/.ssh/config /root/.ssh/storagebox_ed25519.pub)
+
+if [ $# -eq 1 ] && [[ $1 =~ ^(nightly|weekly)$ ]]; then
+  MODE=$1
+elif [ $# -eq 2 ] && [ "$1" = report-failure ] && [[ $2 =~ ^(nightly|weekly)$ ]]; then
+  MODE=$2
+elif [ $# -eq 1 ] && [ "$1" = publish-summary ]; then
+  MODE=
+else
+  echo "usage: worker-backup nightly|weekly|report-failure <nightly|weekly>|publish-summary" >&2
+  exit 2
+fi
+LOG=$STATE/last-$MODE.log
+RUN_STATUS=$STATE/$MODE.tmp
+helper() { python3 "$HELPER" "$@"; }
+line() { printf '%s %-28s %s\n' "$(date -Is)" "$1" "$2"; }
+mode_lines() { [ ! -f "$STATE/status" ] || awk -v m="$1" '$2 == m || index($2, m ":") == 1' "$STATE/status"; }
+publish_status() {
+  local mode=$1 lines=$2 m
+  (
+    flock 8 || exit 1
+    for m in "${MODES[@]}"; do
+      if [ "$m" = "$mode" ]; then
+        cat "$lines"
+      else
+        mode_lines "$m"
+      fi
+    done >"$STATE/status.new" && mv "$STATE/status.new" "$STATE/status" && rm -f "$lines"
+  ) 8>"$STATUS_LOCK"
+}
+failed_steps() { awk -v m="$1" '$3 ~ /^FAILED/ && $2 != m && $2 != m ":mail" { sub("^" m ":", "", $2); if (!seen[$2]++) printf "%s%s", (n++ ? ", " : ""), $2 }'; }
+mail_line() { (flock 8 && line "$1:mail" "$2" >>"$STATE/status") 8>"$STATUS_LOCK"; }
+mails_due() { compgen -G "$MAIL_DIR/$1.*" >/dev/null; }
+mail_due() {
+  local mode=$1 lines=$2 steps tmp
+  steps=$(failed_steps "$mode" <"$lines")
+  mkdir -p "$MAIL_DIR" && tmp=$(mktemp "$MAIL_DIR/.new.XXXXXX") &&
+    { printf 'backup %s FAILED%s\n' "$mode" "${steps:+: $steps}" | cut -c1-200 && cat "$lines"; } >"$tmp" && sync "$tmp" &&
+    mv "$tmp" "$MAIL_DIR/$mode.$(date +%s%N)" && sync "$MAIL_DIR"
+}
+send_report() {
+  (
+    local mode=$1 mail code
+    flock 7 || exit 1
+    for mail in "$MAIL_DIR/$mode".*; do
+      [ -e "$mail" ] || continue
+      code=0
+      tail -n +2 "$mail" | /usr/local/sbin/worker-notify "$(head -n 1 "$mail")" || code=$?
+      case $code in
+        0 | 3) ;;
+        4) mail_line "$mode" "FAILED: Resend refused the failure mail, kept by worker-notify (worker-notify failed)" ;;
+        *) mail_line "$mode" "FAILED: worker-notify could not queue the failure mail (exit $code), kept in $mail for the next run or report"; exit 1 ;;
+      esac
+      rm -f "$mail"
+    done
+  ) 7>"$MAIL_LOCK"
+}
+# every summary publication reads the state files and copies summary.json under this lock, apart from the run lock that the deploy lock also holds
+locked_summary() { ( flock -w "$SUMMARY_WAIT" 6 || { echo "summary lock $SUMMARY_LOCK still held after $SUMMARY_WAIT s" >&2; exit 1; }; "$@" ) 6>"$SUMMARY_LOCK"; }
+publish_summary() { locked_summary record_summary "$@"; }
+record_summary() {
+  local mode=$1 run=$2 rc=$3 committed=$4
+  helper record "$mode" "$run" "$rc" "$committed" "$POOL" "$RUN_DIR" "$STATE/run-$mode.json" &&
+    { [ "$committed" = 0 ] || { cp "$STATE/run-$mode.json" "$STATE/committed-$mode.json.new" && mv "$STATE/committed-$mode.json.new" "$STATE/committed-$mode.json"; }; } &&
+    push_summary
+}
+push_summary() {
+  helper report "$STATE" "$SUMMARY" &&
+    timeout -k 5 60 incus --project default exec admin -- sh -c 'set -e; install -d -m 0750 -o root -g adminui "$1"; t=$(mktemp "$1/.summary.XXXXXX"); cat >"$t"; chown root:adminui "$t"; chmod 0640 "$t"; mv "$t" "$1/summary.json"' _ "$ADMIN_SUMMARY_DIR" <"$SUMMARY"
+}
+report_failure() {
+  local mode=$1 lines=$STATE/$1.tmp run committed=0 reason
+  shift
+  if [ -f "$lines" ]; then
+    reason=$(helper fail "$RUN_DIR/failures" "$mode" "$@") || reason="$* (message not recorded)"
+    run=$(awk 'NR == 1 {print $NF}' "$lines")
+    [ ! -s "$RUN_DIR/manifest-id" ] || committed=1
+    publish_summary "$mode" "$run" 1 "$committed" || line "$mode:summary" "FAILED: summary of $run not published to admin:$ADMIN_SUMMARY_DIR/summary.json" >>"$lines"
+  else
+    reason=$(helper render "$@") || reason="$* (message not rendered)"
+    lines=$(mktemp "$STATE/$mode.report.XXXXXX") && mode_lines "$mode" >"$lines" || return 1
+  fi
+  [ ! -f "$STATE/last-$mode.log" ] || cp "$STATE/last-$mode.log" "$STATE/last-$mode.failed.log" || return 1
+  line "$mode" "FAILED: $reason, log kept in $STATE/last-$mode.failed.log" >>"$lines" && mail_due "$mode" "$lines" && publish_status "$mode" "$lines" || return 1
+  send_report "$mode"
+}
+
+if [ -z "$MODE" ]; then
+  locked_summary push_summary
+  exit
+fi
+if [ $# -eq 2 ]; then
+  report_failure "$MODE" unit_failed "mode=$MODE"
+  exit
+fi
+
+mkdir -p "$STATE" || exit 1
+exec 9>/run/lock/worker-refresh.lock
+flock -n 9 || { echo "lock /run/lock/worker-refresh.lock held by worker-refresh or worker-backup, retry later" >&2; exit "$LOCK_BUSY"; }
+previous=()
+for m in "${MODES[@]}"; do
+  if [ -f "$STATE/$m.tmp" ]; then
+    run=$(awk 'NR == 1 {print $NF}' "$STATE/$m.tmp")
+    if report_failure "$m" never_finished "run=$run"; then
+      previous+=("$m $run never finished, reported by mail, log $STATE/last-$m.failed.log")
+    else
+      previous+=("$m $run never finished, report failed, log $STATE/last-$m.failed.log")
+    fi
+  elif mails_due "$m"; then
+    if send_report "$m"; then
+      previous+=("$m failure mail of the last run handed to worker-notify late")
+    else
+      previous+=("$m failure mail of the last run still not queued")
+    fi
+  fi
+done
+
+rc=0
+step=start
+committed=0
+signalled=0
+RUN=run-$(date -u +%Y%m%dT%H%M%SZ)
+ITEMS=$RUN_DIR/items
+snapshot=
+failure=()
+stored=
+verified=0
+note() { line "$1" "$2" >>"$RUN_STATUS"; }
+# a command's stderr kept for the failure diagnostic of its step, and still written to the run log
+noted() {
+  local code=0
+  "$@" 2>"$RUN_DIR/stderr" || code=$?
+  cat "$RUN_DIR/stderr" >&2
+  return "$code"
+}
+stderr_tail() { tail -n 3 "$RUN_DIR/stderr" | tr -s '\n' ' ' | sed 's/ *$//' | cut -c1-300; }
+# fail <step> <code> [key=value...] [-- diagnostic]: the code and its arguments go to summary.json, the English text to the status line
+fail() {
+  local target=$1 text
+  shift
+  text=$(helper fail "$RUN_DIR/failures" "$target" "$@") || text="$* (message not recorded)"
+  note "$target" "FAILED: $text"
+  rc=1
+}
+begin() { step=$1; printf '== %s %s ==\n' "$(date -Is)" "$1"; }
+finish() {
+  trap '' TERM INT HUP
+  if [ "$committed" = 1 ]; then
+    date +%s >"$STATE/last-success-$MODE.new" && mv "$STATE/last-success-$MODE.new" "$STATE/last-success-$MODE" || fail "$MODE" last_success_not_recorded "run=$RUN" "file=$STATE/last-success-$MODE"
+  fi
+  publish_summary "$MODE" "$RUN" "$rc" "$committed" || fail "$MODE:summary" summary_not_published "run=$RUN" "path=$ADMIN_SUMMARY_DIR/summary.json" "log=$LOG"
+  [ "$signalled" = 0 ] || exit 1
+  rm -rf "$RUN_DIR"
+  if [ "$rc" -eq 0 ]; then
+    note "$MODE" "COMPLETE, $RUN"
+  elif [ "$committed" = 1 ]; then
+    note "$MODE" "FAILED, $RUN committed without the elements marked FAILED (earlier copies kept where they exist), see $LOG"
+  else
+    note "$MODE" "FAILED, $RUN not committed or not verified, see $LOG"
+  fi
+  [ "$rc" -eq 0 ] || mail_due "$MODE" "$RUN_STATUS" || exit 1
+  publish_status "$MODE" "$RUN_STATUS" || exit 1
+  [ "$rc" -ne 0 ] || exit 0
+  send_report "$MODE" && exit "$REPORTED"
+  exit 1
+}
+interrupted() {
+  signalled=1
+  fail "$MODE" interrupted "step=$step"
+  exit 1
+}
+
+backup() {
+  local name=$1 out code parsed bytes added seconds
+  shift
+  begin "$name"
+  snapshot=
+  out=$(restic backup --json --quiet --tag "$MODE,$RUN" "$@")
+  code=$?
+  printf '%s\n' "$out"
+  parsed=$(helper summary <<<"$out")
+  read -r snapshot bytes added seconds _ <<<"$parsed"
+  if [ "$code" -eq 0 ] && [ -n "$parsed" ] && [ "$bytes" -gt 0 ]; then
+    note "$name" "ok, ${parsed#* * * * }"
+    stored=$bytes$'\t'$added
+    return 0
+  fi
+  if [ -n "$parsed" ]; then
+    failure=(restic_backup_rejected "exit=$code" "read_bytes=$bytes" "added_bytes=$added" "seconds=$seconds" "snapshot=${snapshot:0:8}")
+  else
+    failure=(restic_backup_failed "exit=$code")
+  fi
+  snapshot=
+  return 1
+}
+
+commit() {
+  local previous notes code element message
+  begin "$MODE:manifest"
+  if ! restic snapshots --json --tag "$MODE" >"$RUN_DIR/snapshots.json"; then
+    fail "$MODE:manifest" manifest_snapshots_unlisted "mode=$MODE" "run=$RUN"
+    return
+  fi
+  if ! previous=$(helper previous "$RUN" <"$RUN_DIR/snapshots.json"); then
+    fail "$MODE:manifest" manifest_snapshot_list_unreadable "mode=$MODE" "run=$RUN"
+    return
+  fi
+  if [ -n "$previous" ] && ! restic dump "$previous" /manifest.json >"$RUN_DIR/previous.json"; then
+    fail "$MODE:manifest" previous_manifest_unreadable "snapshot=${previous:0:8}" "run=$RUN"
+    return
+  fi
+  notes=$(helper manifest "$MODE" "$RUN" "$POOL" "$RUN_DIR")
+  code=$?
+  while IFS=$'\t' read -r element message; do
+    [ -z "$element" ] || { note "$MODE:$element" "FAILED: $message"; rc=1; }
+  done <<<"$notes"
+  case $code in
+    0)
+      if backup "$MODE:manifest" --tag manifest --stdin-from-command --stdin-filename manifest.json -- cat "$RUN_DIR/manifest.json"; then
+        committed=1
+        printf '%s\n' "$snapshot" >"$RUN_DIR/manifest-id"
+      else
+        fail "$MODE:manifest" "${failure[@]}"
+      fi ;;
+    "$NO") fail "$MODE:manifest" nothing_new "run=$RUN" ;;
+    *) fail "$MODE:manifest" manifest_not_built "run=$RUN" "exit=$code" ;;
+  esac
+}
+
+retention() {
+  local plan kept out code run sid manifests=() ids=() runs=()
+  begin "$MODE:retention"
+  if ! restic snapshots --json --tag "$MODE" >"$RUN_DIR/snapshots.json" || ! plan=$(helper kept "$KEEP_RUNS" <"$RUN_DIR/snapshots.json"); then
+    fail "$MODE:retention" retention_snapshots_unlisted "mode=$MODE"
+    return
+  fi
+  if [ -z "$plan" ]; then
+    note "$MODE:retention" "no committed run in the repository, nothing removed"
+    return
+  fi
+  kept=$(awk '{print $1}' <<<"$plan" | sort -u | paste -sd' ')
+  if [ "$committed" = 1 ] && [[ " $kept " != *" $RUN "* ]]; then
+    read -ra runs <<<"$kept"
+    fail "$MODE:retention" retention_order "${runs[@]/#/kept=}" "run=$RUN"
+    return
+  fi
+  mkdir -p "$RUN_DIR/kept"
+  while read -r run sid; do
+    if ! restic dump "$sid" /manifest.json >"$RUN_DIR/kept/$sid.json"; then
+      fail "$MODE:retention" retention_manifest_unreadable "snapshot=${sid:0:8}" "run=$run"
+      return
+    fi
+    manifests+=("$RUN_DIR/kept/$sid.json")
+  done <<<"$plan"
+  out=$(helper forget "$RUN_DIR/failures" "$MODE:retention" "$RUN_DIR/snapshots.json" "${manifests[@]}")
+  code=$?
+  case $code in
+    0) ;;
+    "$NO") note "$MODE:retention" "FAILED: $out"; rc=1; return ;;
+    *) fail "$MODE:retention" helper_failed command=forget "exit=$code"; return ;;
+  esac
+  read -ra ids <<<"$out"
+  if [ ${#ids[@]} -gt 0 ] && ! restic forget --prune "${ids[@]}"; then
+    fail "$MODE:retention" forget_failed
+    return
+  fi
+  note "$MODE:retention" "ok, committed runs kept: $kept; ${#ids[@]} snapshots neither a kept manifest nor referenced by one removed"
+}
+
+storage_usage() {
+  local size used avail pct report
+  begin "$MODE:storagebox"
+  if read -r size used avail < <(ssh storagebox df -B1 | awk 'NR == 2 {print $2, $3, $4}') && [[ $size =~ ^[0-9]+$ && $used =~ ^[0-9]+$ && $avail =~ ^[0-9]+$ ]] && [ "$size" -gt 0 ]; then
+    pct=$((avail * 100 / size))
+    report="$(numfmt --to=iec-i --suffix=B "$used") used of $(numfmt --to=iec-i --suffix=B "$size"), $pct% free"
+    if [ "$pct" -ge "$MIN_FREE_PERCENT" ]; then
+      note "$MODE:storagebox" "ok, $report"
+    else
+      fail "$MODE:storagebox" storagebox_low "used_bytes=$used" "size_bytes=$size" "free_percent=$pct" "min_percent=$MIN_FREE_PERCENT"
+    fi
+  else
+    fail "$MODE:storagebox" storagebox_unreadable
+  fi
+}
+
+settle() {
+  local project=$1 url=$2 ops names name code deadline=$((SECONDS + SETTLE_BUDGET))
+  while :; do
+    ops=$(incus query "/1.0/operations?recursion=1&project=$project") || { echo "incus_operations_unlisted project=$project"; return 1; }
+    helper busy "$url" <<<"$ops"
+    code=$?
+    [ "$code" -eq "$NO" ] && break
+    [ "$code" -eq 0 ] || { echo "incus_operations_unreadable project=$project"; return 1; }
+    [ "$SECONDS" -lt "$deadline" ] || { echo "backup_still_running url=$url seconds=$SETTLE_BUDGET"; return 1; }
+    sleep 10
+  done
+  names=$(incus query "$url/backups?project=$project" | helper backups) || { echo "incus_backups_unlisted url=$url"; return 1; }
+  for name in $names; do
+    incus query -X DELETE "$url/backups/$name?project=$project" >/dev/null || { echo "incus_backup_not_deleted name=$name url=$url"; return 1; }
+    echo "deleted leftover backup $name of $url in project $project"
+  done
+}
+
+vanished() {
+  local project=$1 url=$2 path=$3
+  incus query "${url%/*}?project=$project" | helper listed "${url##*/}"
+  [ "${PIPESTATUS[0]}${PIPESTATUS[1]}" = "0$NO" ] || return 1
+  note "$MODE:$path" "deleted during $RUN, left out"
+  printf '%s\n' "$path" >>"$RUN_DIR/deleted"
+}
+
+export_item() {
+  local kind=$1 project=$2 name=$3 path url report why=()
+  if [ "$kind" = instance ]; then
+    path=$project/$name.tar url=/1.0/instances/$name
+  else
+    path=$project/volumes/$name.tar url=/1.0/storage-pools/$POOL/volumes/custom/$name
+  fi
+  if ! report=$(settle "$project" "$url"); then
+    read -ra why <<<"$(tail -1 <<<"$report")"
+    vanished "$project" "$url" "$path" || fail "$MODE:$path" not_exported + "${why[@]}"
+    return
+  fi
+  [ -z "$report" ] || echo "$report"
+  if [ "$kind" = instance ]; then
+    backup "$MODE:$path" --stdin-from-command --stdin-filename "$path" -- timeout -k 30 "$EXPORT_BUDGET" incus --project "$project" export "$name" - --instance-only --compression none --quiet
+  else
+    backup "$MODE:$path" --stdin-from-command --stdin-filename "$path" -- timeout -k 30 "$EXPORT_BUDGET" incus --project "$project" storage volume export "$POOL" "$name" /proc/self/fd/1 --volume-only --compression none --quiet
+  fi || { vanished "$project" "$url" "$path" || fail "$MODE:$path" "${failure[@]}"; return; }
+  printf '%s\t%s\t%s\n' "$path" "$snapshot" "$stored" >>"$ITEMS"
+  if ! report=$(settle "$project" "$url"); then
+    read -ra why <<<"$(tail -1 <<<"$report")"
+    fail "$MODE:$path" "${why[@]}"
+  fi
+  [ -z "$report" ] || echo "$report"
+}
+
+nightly() {
+  begin "$MODE:incus-db"
+  local diagnostic
+  if mkdir -p "$DUMPS" && noted incus admin sql local .dump >"$DUMPS/local.sql" && noted incus admin sql global .dump >"$DUMPS/global.sql" && noted incus admin init --dump >"$DUMPS/preseed.yaml"; then
+    if backup "$MODE:incus-db" "$DUMPS"; then
+      printf 'incus-db\t%s\t%s\n' "$snapshot" "$stored" >>"$ITEMS"
+    else
+      fail "$MODE:incus-db" "${failure[@]}"
+    fi
+  else
+    diagnostic=$(stderr_tail)
+    fail "$MODE:incus-db" incus_dump_failed "log=$LOG" ${diagnostic:+-- "$diagnostic"}
+  fi
+  if backup "$MODE:files" --one-file-system --exclude /var/lib/incus/storage-pools --exclude /var/lib/incus/database "${NIGHTLY_PATHS[@]}"; then
+    printf 'files\t%s\t%s\n' "$snapshot" "$stored" >>"$ITEMS"
+  else
+    fail "$MODE:files" "${failure[@]}"
+  fi
+  commit
+  retention
+}
+
+weekly() {
+  local before after staging images targets kind project name
+  begin "$MODE:restic"
+  before=$(restic version | awk '{print $2}')
+  if ! restic self-update; then
+    fail "$MODE:restic" restic_self_update_failed
+    return
+  fi
+  after=$(restic version | awk '{print $2}')
+  note "$MODE:restic" "ok, $([ "$before" = "$after" ] && echo "$after" || echo "$before -> $after (signature verified)")"
+  begin "$MODE:incus"
+  staging=$(incus config get storage.backups_volume) && images=$(incus config get storage.images_volume) || { fail "$MODE:incus" incus_config_unreadable; return; }
+  if [ "$staging" != "$BACKUPS_VOLUME" ] || [ "$images" != "$IMAGES_VOLUME" ] || ! incus --project default storage volume show "$POOL" "${BACKUPS_VOLUME#*/}" >/dev/null || ! incus --project default storage volume show "$POOL" "${IMAGES_VOLUME#*/}" >/dev/null; then
+    fail "$MODE:incus" incus_volumes_misconfigured "staging=$staging" "images=$images" "backups_volume=$BACKUPS_VOLUME" "images_volume=$IMAGES_VOLUME"
+    return
+  fi
+  if ! incus query "/1.0/instances?recursion=1&all-projects=true" >"$RUN_DIR/instances.json" || ! incus query "/1.0/storage-pools/$POOL/volumes?recursion=1&all-projects=true" >"$RUN_DIR/volumes.json" || ! incus query "/1.0/projects?recursion=1" >"$RUN_DIR/projects.json" || ! targets=$(helper targets "$RUN_DIR/instances.json" "$RUN_DIR/volumes.json" "$RUN_DIR/projects.json" "$POOL" "${BACKUPS_VOLUME#*/}" "${IMAGES_VOLUME#*/}"); then
+    fail "$MODE:incus" incus_unlistable
+    return
+  fi
+  printf '%s\n' "$targets" >"$RUN_DIR/targets"
+  while read -r kind project name; do
+    export_item "$kind" "$project" "$name"
+  done <<<"$targets"
+  commit
+  check_structure
+  remote_hash
+  restore_probe
+  if [ "$verified" = 3 ]; then
+    retention
+  else
+    note "$MODE:retention" "skipped, the repository is not verified"
+  fi
+}
+
+check_structure() {
+  begin "$MODE:check"
+  local diagnostic
+  if noted restic check; then
+    note "$MODE:check" "ok, repository structure"
+    helper integrity "$INTEGRITY" structure ok structure_checked >/dev/null
+    verified=$((verified + 1))
+  else
+    diagnostic=$(stderr_tail)
+    fail "$MODE:check" structure_check_failed "log=$LOG" ${diagnostic:+-- "$diagnostic"}
+    helper integrity "$INTEGRITY" structure failed structure_check_failed "log=$LOG" ${diagnostic:+-- "$diagnostic"} >/dev/null
+  fi
+}
+
+restore_probe() {
+  local manifest files
+  begin "$MODE:restore"
+  if ! manifest=$(restic snapshots --json --tag nightly,manifest | helper previous run-99991231T235959Z) || [ -z "$manifest" ]; then
+    fail "$MODE:restore" restore_no_manifest
+    helper integrity "$INTEGRITY" restore failed restore_no_manifest >/dev/null
+    return
+  fi
+  if files=$(restic dump "$manifest" /manifest.json | python3 -c 'import json, sys; print(json.load(sys.stdin)["files"]["snapshot"])') &&
+    restic dump "$files" "$RESTORE_PROBE" >"$RUN_DIR/restored" && cmp -s "$RUN_DIR/restored" "$RESTORE_PROBE"; then
+    note "$MODE:restore" "ok, $RESTORE_PROBE restored from nightly snapshot ${files:0:8}, identical to the live file"
+    helper integrity "$INTEGRITY" restore ok restore_identical "probe=$RESTORE_PROBE" "snapshot=${files:0:8}" >/dev/null
+    verified=$((verified + 1))
+  else
+    fail "$MODE:restore" restore_mismatch "probe=$RESTORE_PROBE" "manifest=${manifest:0:8}"
+    helper integrity "$INTEGRITY" restore failed restore_mismatch "probe=$RESTORE_PROBE" "manifest=${manifest:0:8}" >/dev/null
+  fi
+}
+
+hash_failed() {
+  fail "$MODE:remote-hash" "$@"
+  helper integrity "$INTEGRITY" remote_hash failed "$@" >/dev/null
+}
+
+remote_hash() {
+  local dir out code repo=${RESTIC_REPOSITORY#sftp:storagebox:}
+  begin "$MODE:remote-hash"
+  : >"$RUN_DIR/hashes"
+  : >"$RUN_DIR/listed"
+  for dir in keys snapshots index; do
+    restic list "$dir" >>"$RUN_DIR/listed" || { hash_failed restic_list_failed "kind=$dir"; return; }
+  done
+  restic list packs >>"$RUN_DIR/listed" || { hash_failed restic_list_failed kind=packs; return; }
+  for dir in keys snapshots index data/0? data/1? data/2? data/3? data/4? data/5? data/6? data/7? data/8? data/9? data/a? data/b? data/c? data/d? data/e? data/f?; do
+    ssh storagebox "sha256sum $repo/$dir/*" >>"$RUN_DIR/hashes" 2>>"$LOG"
+    [ $? -ne 255 ] || { hash_failed storagebox_ssh_failed; return; }
+  done
+  out=$(helper hashes "$RUN_DIR/failures" "$MODE:remote-hash" "$INTEGRITY" "$RUN_DIR/listed" <"$RUN_DIR/hashes")
+  code=$?
+  case $code in
+    0) note "$MODE:remote-hash" "ok, $out"; verified=$((verified + 1)) ;;
+    "$NO") note "$MODE:remote-hash" "FAILED: $out"; rc=1 ;;
+    *) hash_failed helper_failed command=hashes "exit=$code" ;;
+  esac
+}
+
+exec >"$LOG" 2>&1 </dev/null
+line "$MODE" "started, $RUN" >"$RUN_STATUS" || exit 1
+for p in "${previous[@]}"; do
+  line "$MODE:previous" "$p" >>"$RUN_STATUS"
+done
+trap finish EXIT
+trap interrupted TERM INT HUP
+rm -rf "$RUN_DIR" && mkdir -p "$RUN_DIR" && : >"$ITEMS" || { fail "$MODE" run_dir_not_created "dir=$RUN_DIR"; exit 1; }
+begin "$MODE:unlock"
+restic unlock || fail "$MODE:unlock" unlock_failed
+"$MODE"
+storage_usage

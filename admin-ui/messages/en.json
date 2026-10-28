@@ -1,0 +1,900 @@
+{
+  "app": {
+    "title": "RemoteWorker",
+    "version": "v{version}"
+  },
+  "a11y": {
+    "skip": "Skip to content",
+    "loading": "Loading…"
+  },
+  "nav": {
+    "projects": "Projects",
+    "newProject": "New project",
+    "menu": "Menu",
+    "services": "Services",
+    "language": "Language",
+    "theme": "Theme",
+    "logout": "Log out",
+    "main": "Main",
+    "backups": "Backups",
+    "automations": "Automations",
+    "sections": "Pages"
+  },
+  "theme": {
+    "light": "Light",
+    "dark": "Dark",
+    "system": "System"
+  },
+  "services": {
+    "signoz": "SigNoz",
+    "langfuse": "Langfuse"
+  },
+  "locales": {
+    "fr": "Français",
+    "en": "English"
+  },
+  "login": {
+    "password": "Password",
+    "submit": "Sign in",
+    "pending": "Signing in…"
+  },
+  "errors": {
+    "forbidden": "This Tailscale identity is not allowed.",
+    "invalidPassword": "Wrong password.",
+    "rateLimited": "Too many attempts. Try again in 15 minutes.",
+    "invalidInput": "Invalid input.",
+    "nameInvalid": "The project name {name} computed from the repository is not valid: it must start with a letter and have at most {max} characters (the Tailscale name, prefix included, is limited to 63 characters).",
+    "nameTaken": "The project {name}, computed from the repository, already exists.",
+    "repoInvalid": "Expected owner/name, https://github.com/owner/name or https://github.com/owner/name.git.",
+    "notFound": "Project not found.",
+    "projectBusy": "An operation is already running on this project.",
+    "confirmationMismatch": "The typed name does not match.",
+    "inputRejected": "This operation is not waiting for input.",
+    "notRunning": "This operation is no longer running.",
+    "incusFailed": "The Incus API failed. Try again.",
+    "tokenInvalid": "Required, without spaces.",
+    "nameReserved": "The project name {name} computed from the repository is reserved by the worker (one of its containers, its host or Langfuse's default environment).",
+    "nameLangfuse": "The project name {name} computed from the repository starts with langfuse, which Langfuse removes from its environments: its traces would be filed under another name.",
+    "nameLangfuseCollision": "The project name {name} computed from the repository shares its first 40 characters with the project {other}: Langfuse, which truncates environments to 40 characters, would merge their traces.",
+    "suffixRequired": "An active project is already named {name}: add a differentiating text to create a second project from this repository.",
+    "suffixInvalid": "The differentiating text must use lowercase letters, digits and single dashes, with no space and no dash at either end (for example test or just-for-fun).",
+    "suffixUnexpected": "No active project is named {name}: a differentiating text is not needed. Reload the form.",
+    "pathNotFound": "Path not found in the container.",
+    "notDirectory": "This path is not a folder.",
+    "notFile": "This path is not a regular file.",
+    "fileExists": "A file or folder with this name already exists here: nothing is replaced.",
+    "uploadTooLarge": "File beyond the upload limit.",
+    "lengthRequired": "Upload size missing.",
+    "sizeMismatch": "Incomplete upload: the received size differs from the announced size, nothing is kept.",
+    "githubUnreachable": "GitHub unreachable: the token could not be tested.",
+    "connectionConfigMissing": "Installation value missing or invalid: {keys}. Set it on the host: ssh -t remoteworker worker-secret set {command}.",
+    "crossOrigin": "Request refused: it does not come from the administration interface.",
+    "servicesUnreadable": "Admin service names unreadable. Fix /etc/worker/site.env on the host, then copy it again: ssh remoteworker worker-secret sync-site.",
+    "tailscaleNameTaken": "The Tailscale name {other} of project {name} is already taken in the tailnet: add a differentiating text.",
+    "relayUnreadable": "Happier relay address unreadable in admin: set it again from the host: ssh remoteworker worker-secret sync-site.",
+    "prefixUnreadable": "Prefix of the project Tailscale names unreadable in admin: fix PROJECT_HOSTNAME_PREFIX in /etc/worker/site.env on the host, then copy it again: ssh remoteworker worker-secret sync-site.",
+    "tailnetUnreadable": "Device names of the tailnet unreadable through the Tailscale API: no project can be created until they are.",
+    "tailnetDomainUnreadable": "Tailnet domain unreadable by tailscale status in admin: file uploads, project creation and rerunning the setup are impossible while it stays so.",
+    "instructionsChanged": "The file changed in the container since it was read: nothing was saved. Choose between the current version and the draft.",
+    "instructionsNotRegular": "The file is no longer a regular file in the container (symbolic link, directory or other): nothing was saved. Replace it with a regular file in the container, then reload the page.",
+    "instructionsLockNotRegular": "The write lock next to the file is not a regular file in the container (symbolic link, directory or other): nothing was saved. Delete that lock in the container; the interface recreates it.",
+    "instructionsIncomplete": "The content reached the container incomplete (connection interrupted): nothing was saved, the file is intact. Save again."
+  },
+  "status": {
+    "Running": "Running",
+    "Stopped": "Stopped",
+    "Frozen": "Frozen",
+    "Error": "Error",
+    "Creating": "Creating",
+    "Missing": "Missing",
+    "Deleting": "Deleting",
+    "Deleted": "Deleted"
+  },
+  "projects": {
+    "title": "Projects",
+    "empty": "No project yet.",
+    "name": "Name",
+    "state": "State",
+    "tailscale": "Tailscale",
+    "notConnected": "Not connected",
+    "none": "—",
+    "tailscaleExpected": "expected {expected}",
+    "tailscaleError": "Check failed: {message}",
+    "showDeleted": "Deleted projects",
+    "showActive": "Active projects",
+    "deletedTitle": "Deleted projects",
+    "deletedAt": "Deleted on",
+    "deletedEmpty": "No deleted project.",
+    "repo": "Repository",
+    "count": "{count} / {limit}",
+    "limitError": "project limit unreadable: {message}"
+  },
+  "refresh": {
+    "missing": "status file {path} missing",
+    "unreadable": "status file {path} unreadable",
+    "retry": {
+      "none": "No retry has run: no project was deferred because an agent was working."
+    },
+    "integrity": {
+      "none": "No integrity check has run yet."
+    }
+  },
+  "create": {
+    "title": "New project",
+    "repo": "GitHub repository",
+    "repoPlaceholder": "owner/name or GitHub address",
+    "submit": "Create",
+    "pending": "Creating…",
+    "computedName": "Project name: <code>{name}</code>",
+    "nameRule": "The project name is the repository name, lowercased, with any other character than a-z, 0-9 and - turned into -, repeated dashes collapsed and trimmed at both ends ({max} characters at most, starting with a letter).",
+    "suffix": "Differentiating text",
+    "suffixHelp": "An active project is already named {name}. Add a short text to tell the two apart: lowercase letters, digits and single dashes (for example test).",
+    "suffixHelpTailscale": "The Tailscale name <code>{hostname}</code> is already taken in the tailnet, by another container or device. Add a short text to tell them apart: lowercase letters, digits and single dashes (for example test).",
+    "suffixPlaceholder": "test"
+  },
+  "project": {
+    "back": "Projects",
+    "repo": "Repository",
+    "tailscale": "Tailscale",
+    "more": "More actions",
+    "setupRun": "Run setup again",
+    "delete": "Delete…",
+    "creating": "Creating the container…",
+    "stopped": "Container stopped",
+    "busy": "Operation in progress",
+    "missing": "The container no longer exists.",
+    "deleted": "Project deleted on {date}.",
+    "deleting": "Deleting the container…",
+    "tabs": {
+      "overview": "Overview",
+      "guidance": "Guidance",
+      "connections": "Connections",
+      "screen": "Screen",
+      "files": "Files",
+      "operations": "Operations",
+      "running": "operation running"
+    },
+    "readFailed": "Could not read the project: {message}",
+    "notLoaded": "Loading…",
+    "historyFailed": "Operation history unreadable: {message}"
+  },
+  "agents": {
+    "title": "Agents",
+    "claude": "Claude Code",
+    "codex": "Codex",
+    "loggedIn": "Logged in",
+    "loggedOut": "Logged out",
+    "login": "Log in",
+    "reconnect": "Reconnect",
+    "error": "Check failed: {message}"
+  },
+  "instructions": {
+    "missing": "New file",
+    "save": "Save",
+    "saving": "Saving…",
+    "saved": "Saved",
+    "unsaved": "Unsaved changes",
+    "unreadable": "The file cannot be read: {message}",
+    "claudeTitle": "Global CLAUDE.md",
+    "codexTitle": "Global AGENTS.md (Codex)",
+    "claudeHint": "Instructions of dev for Claude Code sessions in this container that use ~/.claude. The worker policy in /etc/claude-code/CLAUDE.md applies too and is not editable here.",
+    "codexHint": "Instructions of dev for Codex sessions in this container that use ~/.codex. The worker policy (additional_developer_instructions of /etc/codex/requirements.toml) applies too and is not editable here.",
+    "changed": "The file changed in the container since it was read. Reload replaces the draft with the current version; Keep my draft lets you save it in its place.",
+    "reload": "Reload the file",
+    "keepDraft": "Keep my draft"
+  },
+  "updates": {
+    "agents": "Update agents",
+    "agentsHint": "claude update, codex update, Happier CLI update, then a restart of the Happier daemon and Remote Control when they run (deferred while an agent turn is in progress). Takes effect at the next session.",
+    "full": "Full update",
+    "fullHint": "Runs worker update project: system packages, CLIs, Node LTS, plugins. 40 minutes at most.",
+    "blocked": "Blocked while an agent session runs."
+  },
+  "delete": {
+    "title": "Delete <code>{name}</code>?",
+    "description": "Logs out of every account in the container, deletes it with all its data, then deletes its SigNoz data (logs, metrics, traces; it leaves the Hosts list). Its Langfuse traces are kept. Then remove the machine in the Tailscale console.",
+    "confirmLabel": "Type <code>{name}</code> to confirm",
+    "confirm": "Delete",
+    "cancel": "Cancel"
+  },
+  "jobs": {
+    "title": "Operations",
+    "state": {
+      "running": "Running",
+      "done": "Done",
+      "failed": "Failed",
+      "cancelled": "Cancelled"
+    },
+    "kind": {
+      "provision": "Setup",
+      "delete": "Deletion",
+      "claudeLogin": "Claude Code login",
+      "codexLogin": "Codex login",
+      "updateAgents": "Agent update",
+      "fullUpdate": "Full update",
+      "happierPair": "Happier pairing",
+      "remoteControlStart": "Remote Control activation",
+      "remoteControlStop": "Remote Control deactivation",
+      "browserOn": "Agent browser activation",
+      "browserOff": "Agent browser deactivation",
+      "browserReset": "Agent browser reset",
+      "vercelLogin": "Vercel login",
+      "supabaseLogin": "Supabase login",
+      "m365Login": "Microsoft 365 login",
+      "gwsLogin": "Google Workspace login",
+      "githubLogin": "GitHub token replacement",
+      "twgLogin": "TWG (Atlassian) login"
+    },
+    "step": {
+      "create": "Create from the template",
+      "start": "Start the container",
+      "waitTailscaled": "Wait for tailscaled",
+      "tailscale": "Join the tailnet",
+      "hostKey": "SSH host key",
+      "github": "Sign in to GitHub",
+      "clone": "Clone the repository",
+      "mark": "Mark as being deleted",
+      "stopJobs": "Stop running operations",
+      "logoutClaude": "Log out of Claude Code",
+      "logoutCodex": "Log out of Codex",
+      "logoutHappier": "Log out of Happier",
+      "logoutGithub": "Log out of the GitHub CLI",
+      "logoutVercel": "Log out of the Vercel CLI",
+      "logoutSupabase": "Log out of the Supabase CLI",
+      "logoutTwg": "Log out of TWG (Atlassian) and revoke its OAuth tokens",
+      "delete": "Delete the container",
+      "checkIdle": "No agent session running",
+      "updateAgents": "Update the agents",
+      "fullUpdate": "Run worker update project",
+      "login": "Login",
+      "verify": "Check the login",
+      "checkRelay": "Check the relay",
+      "pair": "Pair with the relay",
+      "verifyHappier": "Check the Happier daemon",
+      "purgeTelemetry": "Delete its SigNoz data",
+      "recordDeletion": "Record the deletion in SigNoz",
+      "checkClaudeAi": "Check the claude.ai login",
+      "configureRemoteControl": "Write the Remote Control unit",
+      "startRemoteControl": "Start Remote Control",
+      "stopRemoteControl": "Stop Remote Control",
+      "trustRepository": "Trust the repository and accept Remote Control for Claude Code",
+      "readTailscaleNode": "Read the Tailscale node",
+      "deleteTailscaleDevice": "Remove the device from the tailnet",
+      "startBrowser": "Start the agent browser (VNC and Chrome)",
+      "stopBrowser": "Stop and disable the agent browser",
+      "resetBrowser": "Stop Chrome, wipe its profile, restart it",
+      "recordRepoPath": "Record the repository folder for SSH logins",
+      "configureClient": "Write the installation's OAuth client"
+    },
+    "stepState": {
+      "pending": "Pending",
+      "running": "Running",
+      "done": "Done",
+      "failed": "Failed",
+      "skipped": "Skipped"
+    },
+    "error": {
+      "notFresh": "{name} is only sent to a container this operation created: delete the project and create it again",
+      "invalidHostKey": "No valid ed25519 host key",
+      "commandFailed": "Exit code {code}",
+      "agentRunning": "An agent is working ({agents}): {activity, select, active {turn in progress} background {background tasks still running after its turn} terminals {background terminals still running after its turn} other {still working}}",
+      "probeFailed": "Agent check failed with exit code {code}",
+      "instanceMissing": "The container does not exist",
+      "inputTimeout": "No code within 15 minutes",
+      "notLoggedIn": "Still logged out",
+      "cancelled": "Cancelled",
+      "updateLocked": "Another update kept the container locked for 10 minutes",
+      "pairingExpired": "Link expired after 15 minutes",
+      "happierNotReady": "Daemon not authenticated or not active",
+      "unexpected": "Unexpected error: {message}",
+      "wrongRelay": "Happier targets {url}, not the worker relay",
+      "processesNotStopped": "Processes of this operation may still run in the container: {message}",
+      "sliceNotStopped": "Processes of the operation may still run in the container: stopping them failed (exit code {code})",
+      "tailscaleNameMissing": "Tailscale gives this node no name",
+      "eventFailed": "Delivery of the deletion event to SigNoz not confirmed: {message}",
+      "purgeFailed": "SigNoz erasure incomplete: {message}",
+      "remoteControlNeedsClaudeAi": "Remote Control needs Claude Code signed in through claude.ai (current method: {method}); an API key or a setup-token is not accepted",
+      "repositoryMissing": "The repository is not cloned in {path}",
+      "remoteControlFailing": "Remote Control does not stay up: {log}",
+      "remoteControlShimsMissing": "The PATH drop-in of Remote Control ({path}) is missing: run a full update of the project first",
+      "claudeRunning": "A Claude process of dev is running and rewrites ~/.claude.json: the trust is written only before any Claude session",
+      "claudeConfigInvalid": "~/.claude.json of dev does not hold exactly one JSON object: Claude Code must be signed in and have written it",
+      "claudeConfigChanged": "~/.claude.json changed while it was being rewritten: nothing written, try again",
+      "remoteControlNotRemoved": "Remote Control could not be stopped and removed after the failure: {message}",
+      "agentTrackingBroken": "Agent turn tracking is broken in the container, never treated as idle: {message}",
+      "repositoryNotTrusted": "~/.claude.json of dev lacks the trust of {path} or the Remote Control consent, written when the project is created: recreate the project",
+      "tailscaleNodeUnknown": "No Tailscale node recorded for this container (user.tailscale-node-id): nothing deleted. Run “{setupRun}”, which starts the container and records its node, then delete again",
+      "tailscaleDeviceNotDeleted": "Tailscale device {node} not removed: {message}",
+      "workerMissing": "The worker command of the container does not answer: {message}",
+      "workerFailed": "worker failed (exit {code}): {message}",
+      "releasesUnresolved": "Latest releases not resolved in admin (worker releases): {message}",
+      "redirectInvalid": "Address refused: paste the full address of the failing localhost page, http://localhost:{port}/?…code=…",
+      "cliStatusFailed": "Check failed: {message}",
+      "redirectTimeout": "No address pasted within 15 minutes",
+      "tailscaleNodeChanged": "The container is Tailscale node {node}, not its recorded node {recorded} (user.tailscale-node-id): nothing changed. Check both nodes in the Tailscale admin console",
+      "tailscaleNameDrift": "Tailscale named this node {name} instead of {expected}, a name already taken in the tailnet: delete this project, remove the device holding {expected} in the Tailscale admin console, then create the project again"
+    },
+    "started": "Started {date}",
+    "openUrl": "Open login page",
+    "code": "Code",
+    "knownHosts": "known_hosts line",
+    "copy": "Copy {item}",
+    "copied": "Copied",
+    "input": "Code shown after login",
+    "send": "Send",
+    "output": "Output",
+    "cancel": "Cancel",
+    "cancelling": "Cancelling…",
+    "lost": "This operation is unknown to the server (restarted?).",
+    "pollError": "Progress unavailable: {message}. Retrying.",
+    "pairLink": "Scan the QR code with the Happier app on the phone",
+    "pairLinkItem": "Happier link",
+    "openInHappier": "Open in Happier",
+    "deleteReminder": "Logging out removes the credentials from the container only. The GitHub token stays valid: revoke it on GitHub if it was specific to this project. The Happier CLI cannot remove the machine from the account: remove it in the Happier app. Google Workspace and Microsoft 365 access granted to the project stays valid: remove it from the Google account (Security, Third-party apps) and from Microsoft (My Account, App permissions).",
+    "more": "Load more",
+    "openInHappierHint": "This button only works on a phone with the Happier app; on a computer, scan the QR code with the phone or follow the desktop app steps.",
+    "historyError": "This operation could not be recorded in the history and will disappear at the next restart: {message}",
+    "notices": "Notes from worker:\n{lines}",
+    "order": "most recent first",
+    "pairDesktop": {
+      "title": "From the Happier desktop app (Mac)",
+      "features": "Settings, Features, Web Features: turn on <code>Command Palette</code>.",
+      "palette": "Press <code>⌥ K</code>, choose <code>Scan QR to connect terminal</code>, then <code>Enter URL manually</code>.",
+      "paste": "Paste the link below (copy button) within {minutes} minutes."
+    },
+    "redirectHint": "After consent, the browser opens an http://localhost page that does not load: copy its full address and paste it here.",
+    "redirectPlaceholder": "http://localhost:…/?code=…",
+    "redirectInput": "Address of the localhost page",
+    "none": "No operation for this project."
+  },
+  "errorPage": {
+    "title": "Something went wrong",
+    "description": "The page could not be displayed. The Incus API may be unreachable.",
+    "retry": "Try again"
+  },
+  "notFound": {
+    "title": "Not found",
+    "description": "This page or project does not exist.",
+    "back": "Back to projects"
+  },
+  "happier": {
+    "title": "Happier",
+    "paired": "Paired",
+    "notPaired": "Not paired",
+    "daemonActive": "daemon active",
+    "daemonInactive": "daemon inactive",
+    "daemonMissing": "daemon not installed",
+    "error": "Check failed: {message}",
+    "pair": "Pair Happier",
+    "newLink": "New link",
+    "relayMismatch": "relay {actual} instead of {expected}",
+    "daemonRelayMismatch": "daemon not bound to {expected}",
+    "sessionDir": "In the Happier app, create the first session of this project in <code>{path}</code>: the app then proposes it by default for this machine (otherwise it starts in /home/dev, outside the repository).",
+    "repoUnreadable": "Repository folder unreadable ({path}: {message}): the folder where to create the first Happier session is unknown."
+  },
+  "remoteControl": {
+    "title": "Remote Control",
+    "claude": "Claude Code",
+    "codex": "Codex",
+    "off": "Off",
+    "active": "Active",
+    "failing": "Failing",
+    "starting": "Starting",
+    "error": "Check failed: {message}",
+    "turnOn": "Turn on",
+    "turnOff": "Turn off",
+    "detail": "Sessions in {path}, a git worktree each, from claude.ai/code or the Claude app.",
+    "codexNote": "Remote Control pairing of Codex is not available on Linux: connect Codex Desktop to this container over SSH instead.",
+    "log": "Last messages",
+    "registering": "Registering with Anthropic",
+    "stopping": "Stopping",
+    "broken": "Unit unreadable",
+    "failingNeedsClaudeAi": "Claude Code is not signed in with claude.ai ({method}): sign in again, then turn Remote Control on again",
+    "failingHint": "Remote Control fails to start and stays stopped after {burst} failed starts within 5 minutes: fix the cause (last messages below), then turn it on again",
+    "turnOnAgain": "Turn on again"
+  },
+  "browser": {
+    "title": "Agent browser",
+    "on": "Running",
+    "starting": "Starting",
+    "failing": "Enabled but not running",
+    "off": "Off",
+    "mismatch": "Its units are neither all enabled nor all disabled: updates fail until it is turned on or off",
+    "error": "Check failed: {message}",
+    "turnOn": "Turn on",
+    "turnOff": "Turn off",
+    "detail": "Chrome of the agents on a VNC screen, DevTools on 127.0.0.1:9222 in the container. Your logins there stay in its profile for the agents.",
+    "link": "Open the screen",
+    "showPassword": "Show the VNC password",
+    "hidePassword": "Hide",
+    "password": "VNC password",
+    "passwordError": "Password unreadable: {message}",
+    "stopping": "Disabled but still running",
+    "reset": "Reset",
+    "resetTitle": "Reset the agent browser?",
+    "resetDescription": "Chrome stops, its profile (cookies, storage, sign-ins) is erased, then it restarts clean. Refused while an agent turn is in progress. Cannot be undone.",
+    "resetConfirm": "Reset",
+    "cancel": "Cancel"
+  },
+  "tools": {
+    "open": "Installed tools",
+    "title": "Installed tools",
+    "missing": "Not generated yet: the list is written by worker update at its next run.",
+    "generated": "Generated {date}"
+  },
+  "backups": {
+    "nav": "Backups",
+    "title": "Backups",
+    "generated": "Summary of {date}",
+    "missing": "Backup summary {path} missing: no backup has reported to admin yet",
+    "unreadable": "Backup summary {path} unreadable: {detail}",
+    "modes": {
+      "nightly": "Nightly",
+      "weekly": "Weekly"
+    },
+    "outcome": {
+      "complete": "Complete",
+      "partial": "Partial",
+      "failed": "Failed"
+    },
+    "latest": "Last run",
+    "noRun": "No run yet",
+    "committedRun": "Last committed run: {date}",
+    "notCommitted": "not committed",
+    "failures": "Failures",
+    "state": {
+      "committed": "Saved",
+      "substitute": "Earlier copy",
+      "missing": "Missing",
+      "deleted": "Deleted",
+      "exported": "Exported",
+      "failed": "Failed"
+    },
+    "group": {
+      "system": "System",
+      "project": "Projects"
+    },
+    "kind": {
+      "instance": "container",
+      "volume": "volume",
+      "files": "files",
+      "incus-db": "Incus database"
+    },
+    "element": "Element",
+    "stateColumn": "State",
+    "copy": "Copy",
+    "transfer": "This run",
+    "copyOf": "{date}",
+    "lastGoodCopy": "last good copy from {date}",
+    "noCopy": "no copy",
+    "bytes": "{read} read · {added} added",
+    "noElements": "No element in this run",
+    "integrity": "Integrity checks",
+    "remoteHash": "Hashes on the Storage Box",
+    "neverChecked": "Not run yet",
+    "ok": "OK",
+    "checkFailed": "Failed",
+    "project": {
+      "title": "Backup",
+      "weekly": "Weekly",
+      "nightly": "Nightly",
+      "nightlyNa": "not applicable (system only)",
+      "none": "no committed weekly backup yet",
+      "absent": "not in the last committed weekly backup ({date})"
+    },
+    "structure": "Repository structure",
+    "restore": "Weekly restore of a file from the latest nightly",
+    "withDiagnostic": "{text}: <code>{diagnostic}</code>",
+    "unknownMessage": "unknown message {code} {args}",
+    "unknownRun": "an unknown run",
+    "message": {
+      "restic_backup_failed": "restic backup exited {exit}",
+      "last_success_not_recorded": "{run} committed but not recorded in {file}",
+      "summary_not_published": "summary of {run} not built or not copied to admin:{path}, see {log}",
+      "interrupted": "interrupted during {step}",
+      "unit_failed": "worker-backup@{mode}.service failed, was killed, timed out or never got the lock, see journalctl -u worker-backup@{mode}",
+      "never_finished": "{run} never finished nor reported (killed with its failure hook, or host stopped)",
+      "previous_manifest_unreadable": "cannot read the previous manifest {snapshot}, {run} not committed",
+      "nothing_new": "nothing new in {run}, not committed",
+      "manifest_not_built": "manifest of {run} not built (helper exit {exit}), not committed",
+      "retention_order": "committed runs {kept} sort after {run} (clock or forged run tag), nothing removed",
+      "retention_manifest_unreadable": "cannot read the manifest {snapshot} of {run}, nothing removed",
+      "retention_missing_snapshots": "manifest {snapshot} of {run} references snapshots absent from the repository: {missing}, nothing removed",
+      "forget_failed": "restic forget --prune failed",
+      "storagebox_low": "{used_bytes} used of {size_bytes}, {free_percent}% free, below {min_percent}%",
+      "storagebox_unreadable": "cannot read the Storage Box usage",
+      "incus_operations_unlisted": "cannot list the Incus operations of project {project}",
+      "incus_operations_unreadable": "cannot read the Incus operations of project {project}",
+      "backup_still_running": "backup operation on {url} still running after {seconds}",
+      "incus_backups_unlisted": "cannot list the backups of {url}",
+      "incus_backup_not_deleted": "cannot delete backup {name} of {url}",
+      "incus_dump_failed": "Incus database or preseed dump failed, see {log}",
+      "restic_self_update_failed": "restic self-update failed, nothing exported",
+      "incus_config_unreadable": "cannot read the Incus server configuration, nothing exported",
+      "incus_volumes_misconfigured": "storage.backups_volume “{staging}” and storage.images_volume “{images}” must be the existing volumes {backups_volume} and {images_volume}, nothing exported",
+      "incus_unlistable": "cannot list Incus instances, volumes or projects, nothing exported",
+      "structure_checked": "repository structure checked, every indexed pack present with its size",
+      "structure_check_failed": "restic check of the repository structure failed, see {log}",
+      "restore_no_manifest": "no committed nightly manifest to restore from",
+      "restore_identical": "{probe} restored from nightly snapshot {snapshot}, identical to the live file",
+      "restore_mismatch": "{probe} not restored from the last nightly manifest {manifest}, or different from the live file",
+      "restic_list_failed": "restic list {kind} failed",
+      "storagebox_ssh_failed": "ssh to the Storage Box failed",
+      "hashes_identical": "{files, plural, one {# file} other {# files}} hashed on the Storage Box, every SHA-256 equal to the file name, none missing from the restic listing",
+      "hashes_mismatch": "{files, plural, one {# file} other {# files}} hashed on the Storage Box, {differing} whose SHA-256 differs from their name ({differing_names}), {unhashed} listed by restic but not hashed ({unhashed_names})",
+      "run_dir_not_created": "cannot create an empty {dir}",
+      "helper_failed": "worker-backup-helper {command} exited {exit}, traceback in the run log",
+      "unlock_failed": "restic unlock (stale locks of killed runs) failed",
+      "volume_shared": "attached to several instances ({users}): one volume belongs to one instance, not exported",
+      "no_export": "no export in {run} ({causes}) nor in an earlier committed run",
+      "earlier_export_incomplete": "no export in {run} ({causes}), and the earlier export of {earlier} lacks one of its volumes",
+      "left_out_kept": "left out of {run} ({causes}), export of {earlier} kept",
+      "volume_left_out_with": "left out of {run} with {instance}, export of {earlier} kept",
+      "volume_exported_left_out_with": "exported in {run} but left out with {instance}, export of {earlier} kept",
+      "nightly_left_out_kept": "left out of {run}, snapshot of {earlier} kept",
+      "nightly_no_export": "not in {run} nor in an earlier committed run",
+      "export_failed": "export failed",
+      "volume_not_exported": "volume {volume} not exported",
+      "volume_also_attached": "volume {volume} also attached to {others}",
+      "restic_backup_rejected": "restic backup exited {exit} after {read_bytes} read, {added_bytes} stored in {seconds}, snapshot {snapshot}",
+      "manifest_snapshots_unlisted": "cannot list the snapshots of {mode}, {run} not committed",
+      "manifest_snapshot_list_unreadable": "cannot read the snapshot list of {mode}, {run} not committed",
+      "retention_snapshots_unlisted": "cannot list the snapshots of {mode}",
+      "not_exported": "{causes}, not exported"
+    },
+    "systemElement": {
+      "files": "Host files",
+      "incus-db": "Incus database"
+    },
+    "step": {
+      "summary": "Summary",
+      "manifest": "Manifest",
+      "retention": "Retention",
+      "storagebox": "Storage Box",
+      "restic": "restic backup",
+      "incus": "Incus export",
+      "incus-db": "Incus database",
+      "files": "Host files",
+      "check": "Repository structure",
+      "restore": "Restore check",
+      "remote-hash": "Hashes on the Storage Box",
+      "previous": "Previous run",
+      "unlock": "Repository locks"
+    }
+  },
+  "files": {
+    "path": "Path",
+    "reload": "Reload the folder",
+    "parent": "Parent folder",
+    "name": "Name",
+    "size": "Size",
+    "modified": "Modified",
+    "empty": "Empty folder.",
+    "loading": "Loading…",
+    "upload": "Upload files",
+    "uploadNote": "Uploaded files land in this folder, owned by dev, mode 644, never replacing an existing file: at most {size} GiB and {minutes} minutes of transfer per file.",
+    "uploading": "Uploading {name}: {loaded} of {total}",
+    "interrupted": "{name}: upload interrupted.",
+    "httpError": "{name}: request refused (HTTP status {status}).",
+    "download": "Download {name}",
+    "missingTarget": "missing target",
+    "repoMissing": "File {path} missing from the container: it gives the repository folder where the explorer opens. Run the setup again to recreate it.",
+    "repoUnreadable": "File {path} unreadable: {message}",
+    "timeout": "{name}: upload not finished within {minutes} minutes, nothing is kept.",
+    "linkCycle": "link loop"
+  },
+  "screen": {
+    "label": "Screen of the agents' browser",
+    "off": "The screen shows the agents' browser: turn it on to connect.",
+    "notOn": "The screen connects once the agents' browser is on.",
+    "noHost": "The container has no Tailscale name: the screen goes through Tailscale.",
+    "nameDrift": "The container reports a Tailscale name other than the expected one: the screen stays closed.",
+    "nameUnreadable": "The Tailscale name cannot be checked, the screen stays closed: {message}",
+    "connecting": "Connecting to the screen…",
+    "connected": "Connected: keyboard and mouse go to the agents' browser.",
+    "closed": "Disconnected.",
+    "failed": "Connection failed or lost.",
+    "denied": "VNC authentication refused.",
+    "blocked": "This page was loaded while the tailnet domain was unreadable: its security policy does not allow the screen. Reload the page.",
+    "reconnect": "Reconnect",
+    "client": "A VNC client still works: link and password in the Overview tab."
+  },
+  "token": {
+    "label": "GitHub token",
+    "help": "Fine-grained token recommended: one per project, limited to this repository only, {days}-day expiry. Repository permissions: Contents and Pull requests read and write (Metadata read, added automatically); optional: Workflows (editing .github/workflows, ticked in the link) and Issues (gh issue). Classic token accepted: scopes {scopes}, of which gh requires {required}.",
+    "createFineGrained": "Create a fine-grained token",
+    "createClassic": "Create a classic token",
+    "selectRepository": "On GitHub, choose “Only select repositories”, then <code>{repo}</code>: the repository cannot be prefilled.",
+    "needsRepo": "Enter the repository to get prefilled creation links and test the token.",
+    "test": "Test",
+    "testing": "Testing…",
+    "results": "Token test result",
+    "expires": "Expires on {date}",
+    "pullRequestsUnchecked": "The Pull requests permission cannot be checked before creation.",
+    "check": {
+      "kind": {
+        "ok": "Kind: {kind, select, fineGrained {fine-grained token} other {classic token}}",
+        "failed": "Unsupported token kind: expected github_pat_… (fine-grained) or ghp_… (classic)"
+      },
+      "identity": {
+        "ok": "Accepted by GitHub (account {login})",
+        "failed": "Refused by GitHub (HTTP {status})"
+      },
+      "scopes": {
+        "ok": "Scopes {scopes} present",
+        "failed": "Missing scopes: {missing}"
+      },
+      "repository": {
+        "ok": "Repository {repo} reachable",
+        "failed": "Repository {repo} not reachable with this token (HTTP {status})"
+      },
+      "push": {
+        "ok": "Push right on {repo}",
+        "failed": "No push right on {repo} (HTTP {status})"
+      }
+    },
+    "needsName": "Prefilled creation links appear once the project name is valid."
+  },
+  "automation": {
+    "title": "Automations",
+    "generated": "Report of {date}",
+    "missing": "Automation report {path} missing: worker-metrics has not copied it to admin yet",
+    "unreadableFile": "Automation report {path} unreadable: {detail}",
+    "group": {
+      "refresh": "Worker updates",
+      "backups": "Backups and snapshots",
+      "storage": "Storage",
+      "monitoring": "Monitoring and alerts",
+      "system": "System"
+    },
+    "verdict": {
+      "ok": "OK",
+      "attention": "Action needed",
+      "running": "Running",
+      "pending": "Pending",
+      "missed": "Missed",
+      "failed": "Failed",
+      "skipped": "Skipped",
+      "disabled": "Disabled",
+      "na": "Not applicable",
+      "unreadable": "Unreadable"
+    },
+    "reason": {
+      "package_lists": "The package lists refresh failed or did not happen: see apt-daily {place, select, projects {under each container concerned} other {below}}.",
+      "timer_inactive": "Timer inactive: the mechanism no longer fires.",
+      "expected_run_within_grace": "Due time passed, still within its grace period.",
+      "no_run_within_interval": "No run within the expected interval.",
+      "no_run_yet": "No run yet.",
+      "no_snapshot_for_due_expected_time": "A running container has no snapshot since the due time.",
+      "no_running_instance_to_snapshot": "No running container concerned.",
+      "no_run_within_grace_of_due_expected_time": "No run started within the grace period of the due time, even if caught up since.",
+      "due_expected_run_failed": "The run of the due time failed, even if a catch-up succeeded since.",
+      "no_project_container": "No project container running."
+    },
+    "outcome": {
+      "ok": "succeeded",
+      "attention": "action needed",
+      "failed": "failed",
+      "skipped": "skipped, condition not met",
+      "running": "running"
+    },
+    "expected": "Scheduled",
+    "due": "Due times",
+    "dueLast": "last {date}",
+    "dueNext": "next {date}",
+    "happened": "Last run",
+    "noRun": "No run",
+    "lastRetryReport": "Last retry",
+    "retryReport": "{outcome} on {date}",
+    "instances": "Containers",
+    "packageLists": "apt-daily (package lists)",
+    "noInstance": "none",
+    "note": {
+      "acts_only_when_projects_deferred": "Acts only when projects were deferred."
+    },
+    "statusLines": "Status lines",
+    "unreadable": "State unreadable: {message}",
+    "schedule": {
+      "everyDay": "Every day",
+      "weekdays": "Every {weekdays}",
+      "monthDays": "Every month, {days}",
+      "weekdaysInMonth": "Every month, on {weekdays} {days}",
+      "day": "day {day}",
+      "dayRange": "between day {from} and day {to}",
+      "at": "{when} at {times}",
+      "randomized": "{text}, random delay up to {delay}",
+      "everySeconds": "{count, plural, one {Every second} other {Every # seconds}}",
+      "everyMinutes": "{count, plural, one {Every minute} other {Every # minutes}}",
+      "everyHours": "{count, plural, one {Every hour} other {Every # hours}}",
+      "cron": "Cron expression {expression}",
+      "none": "No schedule: nothing to do for now",
+      "intervalUnknown": "Unknown interval",
+      "inZone": "{text} ({zone})",
+      "hourly": "Every hour, at minute {minute}",
+      "hourlyOn": "{when}, every hour, at minute {minute}",
+      "steps": "{count, plural, one {Every minute} other {Every # minutes}}{start, select, top {} other {, from minute {minute}}}",
+      "stepsOn": "{when}, {count, plural, one {every minute} other {every # minutes}}{start, select, top {} other {, from minute {minute}}}"
+    },
+    "mechanism": {
+      "worker-refresh": {
+        "title": "Worker refresh",
+        "description": "Updates the host, admin, the template image and the projects"
+      },
+      "worker-refresh-retry": {
+        "title": "Retry of deferred projects",
+        "description": "Updates the projects deferred because an agent was working"
+      },
+      "worker-refresh-integrity": {
+        "title": "Integrity check",
+        "description": "Host security digests, template image alias, project configuration"
+      },
+      "backup-weekly": {
+        "title": "Weekly backup",
+        "description": "System and projects to the Storage Box, with integrity checks"
+      },
+      "backup-nightly": {
+        "title": "Nightly backup",
+        "description": "System only, to the Storage Box"
+      },
+      "incus-snapshots": {
+        "title": "Incus snapshots",
+        "description": "Nightly snapshot of every running container, one kept"
+      },
+      "pool-scrub": {
+        "title": "Pool scrub",
+        "description": "Reads back and verifies all data of the encrypted pool"
+      },
+      "ssd-trim": {
+        "title": "SSD trim",
+        "description": "Releases unused NVMe blocks"
+      },
+      "metrics": {
+        "title": "Host metrics",
+        "description": "Collectors, volumes, mail queue, backup age and disk health to SigNoz"
+      },
+      "alert-mail-retries": {
+        "title": "Alert mail retries",
+        "description": "Retries the pending alert mails"
+      },
+      "network-watchdog": {
+        "title": "Network watchdog",
+        "description": "Restarts the network interface when the host loses connectivity"
+      },
+      "security-updates": {
+        "title": "Host security updates",
+        "description": "Installs the host's Debian security updates automatically"
+      },
+      "package-lists": {
+        "title": "Package lists",
+        "description": "Downloads the Debian package lists"
+      },
+      "alert-rules": {
+        "title": "Alert rules",
+        "description": "SigNoz production rules: present, enabled and evaluated"
+      },
+      "admin-security-updates": {
+        "title": "admin security updates",
+        "description": "Automatic Ubuntu security updates inside admin, package lists included"
+      },
+      "project-security-updates": {
+        "title": "Project security updates",
+        "description": "Automatic security updates inside each project container, package lists included"
+      },
+      "signoz-meter-purge": {
+        "title": "Late SigNoz meter purge",
+        "description": "Erases the SigNoz usage meter of deleted projects again"
+      }
+    },
+    "retryOutcome": {
+      "complete": "complete",
+      "action-needed": "action needed",
+      "failed": "failed",
+      "running": "running"
+    },
+    "stale": "Automation report {path} is stale: generated on {date}, {age} ago, while worker-metrics rewrites it every minute and it is no longer current beyond {bound} (interval and grace period of the metrics mechanism). Check worker-metrics.timer on the host and the copy to admin; no state is shown from a stale report.",
+    "freshnessUnknown": "Age of the automation report {path} cannot be checked: {detail}",
+    "unlabelledGroup": "Group {group} has no label in the interface",
+    "unlabelled": "Mechanism without a label in the interface: add {id} to the message catalog",
+    "absent": "Mechanism {id} absent from the automation report",
+    "volumes": "Volumes",
+    "diagnostic": "Diagnostic:",
+    "detailUnknown": "Detail code unknown to the interface: {code}",
+    "detail": {
+      "status_file": "Status lines in {file}",
+      "backup_run": "Run {run}: {outcome}",
+      "scrub": "Scrub finished (code {exit}): {errors} errors detected, {uncorrectable} uncorrectable, {corrected} corrected",
+      "condition_not_met": "Unit condition not met",
+      "systemd_result": "systemd result: {result}",
+      "run_unfinished": "Run unfinished while its unit is no longer running",
+      "metrics_delivered": "Metrics collected, delivered and stored in SigNoz",
+      "metrics_failed": "Metrics collection or delivery failed",
+      "snapshots_missing": "Scheduled snapshot missing for the due time",
+      "rules_evaluating": "Production rules evaluated by SigNoz",
+      "alerts_firing": "Alerts are firing",
+      "rules_unhealthy": "Rules missing, disabled or failing in SigNoz",
+      "journal_job": "systemd job from the journal: {result}"
+    },
+    "systemdResult": {
+      "success": "succeeded",
+      "exit-code": "non-zero exit code",
+      "signal": "killed by a signal",
+      "timeout": "timed out",
+      "core-dump": "crashed (core dump)",
+      "watchdog": "systemd watchdog",
+      "start-limit-hit": "start limit hit",
+      "resources": "resources unavailable",
+      "oom-kill": "out of memory",
+      "protocol": "protocol error",
+      "exec-condition": "ExecCondition not met"
+    },
+    "backupOutcome": {
+      "complete": "complete",
+      "partial": "partial",
+      "failed": "failed"
+    },
+    "list": {
+      "missing": "Missing",
+      "disabled": "Disabled",
+      "unhealthy": "Failing",
+      "firing": "Firing alerts"
+    },
+    "place": "Where",
+    "placeProjects": "Every running project container",
+    "journalResult": {
+      "done": "done",
+      "failed": "failed",
+      "skipped": "skipped, condition not met",
+      "canceled": "canceled",
+      "timeout": "timed out",
+      "dependency": "dependency failed",
+      "unknown": "no result in the journal",
+      "invalid": "invalid",
+      "assert": "assertion failed",
+      "unsupported": "unsupported",
+      "collected": "collected by systemd",
+      "once": "already activated once",
+      "frozen": "unit frozen",
+      "concurrency": "concurrency limit reached"
+    },
+    "entryPosition": "Entry #{position}",
+    "outOfContract": "Entry outside the contract, ignored: {message}",
+    "ungrouped": "Entries without a readable group"
+  },
+  "clis": {
+    "title": "Command-line tools",
+    "vercel": "Vercel",
+    "supabase": "Supabase",
+    "m365": "Microsoft 365",
+    "gws": "Google Workspace",
+    "error": "Check failed: {message}",
+    "configMissing": "Installation value missing or invalid: {keys}. Set it on the host: <code>ssh -t remoteworker worker-secret set {command}</code>",
+    "supabaseToken": "Supabase access token",
+    "supabaseHelp": "Personal token from the Supabase dashboard (Account, Access Tokens), sent to the container on standard input, never shown or kept by the interface.",
+    "send": "Send",
+    "cancel": "Cancel",
+    "checking": "Checking…",
+    "gh": "GitHub (gh)",
+    "replaceToken": "Replace the token",
+    "twg": "TWG (Atlassian)"
+  },
+  "zone": {
+    "unknown": "Installation time zone unknown ({detail}): every time is shown in UTC, in ISO format.",
+    "problem": {
+      "fileUnreadable": "{path} unreadable: {detail}",
+      "notJson": "{path} is not JSON: {detail}",
+      "unreadableOnHost": "{path} reports the host's time zone as unreadable",
+      "missing": "{path} carries no time zone",
+      "unknownZone": "{path} names an unknown time zone: {detail}"
+    }
+  },
+  "site": {
+    "servicesUnreadable": "Admin service names unreadable ({detail}): SigNoz and Langfuse links, the Happier relay and file uploads are unavailable. Fix /etc/worker/site.env on the host, then copy it again: ssh remoteworker worker-secret sync-site.",
+    "tailnetDomainUnreadable": "Tailnet domain unreadable ({detail}): SigNoz and Langfuse links, the Tailscale names of the projects (hence the screen and the VNC link of the agent browser), file uploads, project creation and rerunning the setup are unavailable."
+  },
+  "leave": {
+    "confirm": "An unsaved draft or a file upload in progress would be lost. Leave the page?"
+  },
+  "retained": {
+    "stale": "Last version read: it could not be read again. Actions are disabled until a read succeeds."
+  }
+}

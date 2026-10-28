@@ -1,0 +1,9 @@
+[Unit]
+Description=Deliver pending alert mails
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/worker-notify flush
+TimeoutStartSec=10min

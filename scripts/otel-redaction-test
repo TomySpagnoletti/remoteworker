@@ -1,0 +1,121 @@
+#!/usr/bin/env bash
+set -uo pipefail
+dir=${1:-$(dirname "$(readlink -f "$0")")}
+work=$(mktemp -d) || exit 1
+collector='' langfuse_stub=''
+stop() { local pid; for pid in $collector $langfuse_stub; do kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; done; rm -rf -- "${work:?}"; }
+trap stop EXIT
+fails=0
+check() {
+  local label=$1; shift
+  if "$@"; then echo "ok   $label"; else echo "FAIL $label"; fails=$((fails + 1)); fi
+}
+port() { python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'; }
+signoz_http=$(port); signoz_grpc=$(port); langfuse=$(port); host=$(port); health=$(port); langfuse_web=$(port)
+ADMIN_AUTHORIZATION="Basic $(printf 'pk-lf-admin:sk-lf-admin' | base64)"
+CLIENT_AUTHORIZATION="Basic $(printf 'pk-lf-client:sk-lf-client' | base64)"
+check "the ingress unit reads the Langfuse authorization from its root file" grep -qx "EnvironmentFile=/etc/otelcol-ingress/langfuse.env" "$dir/otelcol-ingress.service"
+check "the Langfuse exporter sets Authorization from LANGFUSE_AUTHORIZATION only" grep -qF 'headers: { Authorization: "${env:LANGFUSE_AUTHORIZATION}" }' "$dir/otelcol-ingress.yaml"
+check "no client Authorization is passed through" sh -c '! grep -qi "key: authorization" "$1"' _ "$dir/otelcol-ingress.yaml"
+python3 - "$langfuse_web" "$work/langfuse.jsonl" >"$work/langfuse.log" 2>&1 <<'PY' &
+import http.server, json, sys
+class Langfuse(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        with open(sys.argv[2], "a") as f:
+            f.write(json.dumps({"path": self.path, "authorization": self.headers.get_all("Authorization"), "version": self.headers.get("x-langfuse-ingestion-version")}) + "\n")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", "2")
+        self.end_headers()
+        self.wfile.write(b"{}")
+    def do_GET(self):
+        self.send_response(204)
+        self.end_headers()
+    def log_message(self, *args):
+        pass
+http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), Langfuse).serve_forever()
+PY
+langfuse_stub=$!
+timeout 30 sh -c "until curl -fs -o /dev/null http://127.0.0.1:$langfuse_web/; do sleep 1; done" || { cat "$work/langfuse.log"; exit 1; }
+cat >"$work/test.yaml" <<EOF
+exporters:
+  file/out: { path: $work/out.jsonl }
+service:
+  pipelines:
+    traces/langfuse: { exporters: [otlp_http/langfuse, file/out] }
+    traces/signoz: { exporters: [file/out] }
+    logs/signoz: { exporters: [file/out] }
+    metrics/signoz: { exporters: [file/out] }
+    logs/host: { exporters: [file/out] }
+    metrics/host: { exporters: [file/out] }
+EOF
+LANGFUSE_AUTHORIZATION=$ADMIN_AUTHORIZATION otelcol-contrib --feature-gates=ottl.functions.enableLambda --config="$dir/otelcol-ingress.yaml" --config="$dir/otel-redaction.yaml" --config="$work/test.yaml" \
+  --set=receivers::otlp/signoz::protocols::http::endpoint=127.0.0.1:$signoz_http --set=receivers::otlp/signoz::protocols::grpc::endpoint=127.0.0.1:$signoz_grpc \
+  --set=receivers::otlp/langfuse::protocols::http::endpoint=127.0.0.1:$langfuse --set=receivers::otlp/host::protocols::http::endpoint=127.0.0.1:$host \
+  --set=extensions::health_check::endpoint=127.0.0.1:$health --set=exporters::otlp_http/langfuse::endpoint=http://127.0.0.1:$langfuse_web/api/public/otel >"$work/collector.log" 2>&1 &
+collector=$!
+timeout 30 sh -c "until curl -fs -o /dev/null http://127.0.0.1:$health/; do sleep 1; done" || { cat "$work/collector.log"; exit 1; }
+
+now=$(date +%s%N)
+str() { python3 -c 'import json, sys; print(json.dumps({"key": sys.argv[1], "value": {"stringValue": sys.argv[2]}}))' "$1" "$2"; }
+nested='{"credentials":{"primary":{"value":"CANARY_NESTED_1"}}}'
+escaped=$(python3 -c 'import json; print(json.dumps({"input": json.dumps({"password": {"v": "CANARY_ESCAPED_2"}})}))')
+array='{"api_key": [["CANARY_ARRAY_3"]]}'
+single="{'secret': {'a': 'CANARY_SINGLE_4'}}"
+pretty=$'{\n  "private_key": {\n    "pem": "CANARY_PRETTY_5"\n  }\n}'
+flat='{"password":"CANARY_FLAT_6"}'
+keep='{"usage":{"input_tokens":5,"output":{"text":"KEEP_TEXT_1"}},"cost_per_token":{"input":0.000002}}'
+prefixes=(GOCSPX- ya29. 1//0 ATATT AGE-SECRET-KEY-1 glpat- hf_)
+suffixes=(CanaryGoogleClientValue0001 CanaryGoogleAccessValue_0002 CanaryGoogleRefreshValue0003abcdefghij 3xFfGF0CanaryAtlassian0004A1B2C3D4 QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7LQPZRY9X8GF2TVDW0S3JN54KHCE CanaryGitLab0006abcdefgh CanaryHuggingFaceValueabcdefghijkl)
+tokens=()
+for i in "${!prefixes[@]}"; do tokens+=("${prefixes[$i]}${suffixes[$i]}"); done
+near='hf_hub_download glpat-short ya29.x 1//0abc ATATT AGE-SECRET-KEY-1 GOCSPX-x'
+token_attrs=$(for i in "${!tokens[@]}"; do printf '%s,' "$(str "t.token$i" "seen in the output: ${tokens[$i]} then more text")"; done)
+attrs=$token_attrs$(printf '%s,' "$(str t.near "$near")" "$(str langfuse.observation.input "$nested")" "$(str t.escaped "$escaped")" "$(str t.array "$array")" "$(str t.single "$single")" "$(str t.pretty "$pretty")" "$(str t.flat "$flat")" "$(str t.keep "$keep")")
+map='{"key":"t.map","value":{"kvlistValue":{"values":[{"key":"auth","value":{"kvlistValue":{"values":[{"key":"secret","value":{"kvlistValue":{"values":[{"key":"x","value":{"stringValue":"CANARY_MAP_7"}}]}}}]}}}]}}}'
+span="{\"resourceSpans\":[{\"resource\":{\"attributes\":[]},\"scopeSpans\":[{\"spans\":[{\"traceId\":\"55555555555555555555555555555555\",\"spanId\":\"5555555555555555\",\"name\":\"canary\",\"kind\":1,\"startTimeUnixNano\":\"$now\",\"endTimeUnixNano\":\"$now\",\"attributes\":[${attrs}$map]}]}]}]}"
+body=$(python3 -c 'import json, sys; print(json.dumps(sys.argv[1]))' "tool output: $nested")
+bodymap='{"kvlistValue":{"values":[{"key":"credentials","value":{"kvlistValue":{"values":[{"key":"primary","value":{"kvlistValue":{"values":[{"key":"value","value":{"stringValue":"CANARY_BODYMAP_8"}}]}}}]}}}]}}'
+tokenbody=$(python3 -c 'import json, sys; print(json.dumps(sys.argv[1]))' "agent read: ${tokens[*]}")
+logs="{\"resourceLogs\":[{\"resource\":{\"attributes\":[]},\"scopeLogs\":[{\"logRecords\":[{\"timeUnixNano\":\"$now\",\"body\":{\"stringValue\":$body}},{\"timeUnixNano\":\"$now\",\"body\":$bodymap},{\"timeUnixNano\":\"$now\",\"body\":{\"stringValue\":$tokenbody}}]}]}]}"
+check "langfuse trace with a client Authorization accepted" curl -fsS -o /dev/null -H "Content-Type: application/json" -H "Authorization: $CLIENT_AUTHORIZATION" -H "x-langfuse-ingestion-version: 4" -d "$span" "http://127.0.0.1:$langfuse/api/public/otel/v1/traces"
+check "signoz trace accepted" curl -fsS -o /dev/null -H "Content-Type: application/json" -d "$span" "http://127.0.0.1:$signoz_http/v1/traces"
+check "signoz logs accepted" curl -fsS -o /dev/null -H "Content-Type: application/json" -d "$logs" "http://127.0.0.1:$signoz_http/v1/logs"
+timeout 30 sh -c "until [ \$(cat '$work/out.jsonl' 2>/dev/null | grep -c .) -ge 3 ]; do sleep 1; done"
+
+out=$(cat "$work/out.jsonl" 2>/dev/null)
+check "Langfuse receives the trace with the admin Authorization alone, the client's ignored, ingestion version kept" python3 -c '
+import json, sys
+calls = [json.loads(line) for line in open(sys.argv[1])]
+assert [(c["path"], c["authorization"], c["version"]) for c in calls] == [("/api/public/otel/v1/traces", [sys.argv[2]], "4")], calls' "$work/langfuse.jsonl" "$ADMIN_AUTHORIZATION"
+check "three exports written" test "$(grep -c . <<<"$out")" -ge 3
+for token in "${tokens[@]}"; do
+  check "token ${token:0:12}... masked in attributes and log bodies" sh -c '! grep -qF "$1" "$2"' _ "$token" "$work/out.jsonl"
+done
+check "near-miss token prefixes kept intact" python3 -c '
+import json, sys
+found = [a["value"]["stringValue"] for line in sys.stdin for rs in json.loads(line).get("resourceSpans", []) for ss in rs["scopeSpans"] for span in ss["spans"] for a in span["attributes"] if a["key"] == "t.near"]
+assert found and all(v == sys.argv[1] for v in found), found' "$near" <<<"$out"
+for canary in CANARY_NESTED_1 CANARY_ESCAPED_2 CANARY_ARRAY_3 CANARY_SINGLE_4 CANARY_PRETTY_5 CANARY_FLAT_6 CANARY_MAP_7 CANARY_BODYMAP_8; do
+  check "$canary masked" sh -c '! grep -q "$1" "$2"' _ "$canary" "$work/out.jsonl"
+done
+check "non-sensitive JSON intact and valid" python3 -c '
+import json, sys
+for line in sys.stdin:
+    for rs in json.loads(line).get("resourceSpans", []):
+        for ss in rs["scopeSpans"]:
+            for span in ss["spans"]:
+                for a in span["attributes"]:
+                    if a["key"] == "t.keep":
+                        assert json.loads(a["value"]["stringValue"]) == json.loads(sys.argv[1]), a
+                        sys.exit(0)
+sys.exit(1)' "$keep" <<<"$out"
+check "nested JSON attribute replaced by marker" grep -q '"key":"langfuse.observation.input","value":{"stringValue":"\[REDACTED\]"}' <<<"$out"
+
+if [ "$fails" -gt 0 ]; then
+  tail -n 20 "$work/collector.log"
+  echo "$fails check(s) failed"
+  exit 1
+fi
+echo "all checks passed"

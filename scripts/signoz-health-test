@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+import html, importlib.machinery, importlib.util, json, os, subprocess, sys, types, unittest
+from unittest import mock
+
+sys.dont_write_bytecode = True
+sys.modules["signoz_api"] = types.SimpleNamespace(ApiError=Exception, Client=None)
+path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "signoz-health")
+spec = importlib.util.spec_from_loader("signoz_health", importlib.machinery.SourceFileLoader("signoz_health", path))
+health = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(health)
+
+RULE = {"alert": "R", "evalWindow": "5m0s", "condition": {"compositeQuery": {"queries": [{"type": "clickhouse_sql", "spec": {"name": "A", "query": "SELECT 1"}}]}, "target": 0}}
+
+
+class Client:
+    def __init__(self, stored, state="inactive", disabled=False):
+        self.stored, self.state, self.disabled = stored, state, disabled
+
+    def call(self, path, data=None, method=None):
+        if path == "/api/v1/rules":
+            return {"data": {"rules": [{"alert": self.stored["alert"], "id": "1", "state": self.state, "disabled": self.disabled}]}}
+        return {"data": self.stored}
+
+
+def run(stored, query_ok=True, **kwargs):
+    def fake(argv, **kw):
+        if argv[0].endswith("alerts.sh"):
+            return types.SimpleNamespace(stdout=json.dumps({"R": RULE}), returncode=0)
+        return types.SimpleNamespace(returncode=0 if query_ok else 1, stderr="boom")
+    with mock.patch.object(health.subprocess, "run", side_effect=fake):
+        return health.rules(Client(stored, **kwargs))
+
+
+def stored(**changes):
+    rule = json.loads(json.dumps(RULE))
+    rule.update(id="1", createAt="t", state="inactive")
+    for key, value in changes.items():
+        rule["condition"][key] = value
+    return rule
+
+
+class Rules(unittest.TestCase):
+    def test_identical_rule_passes(self):
+        self.assertEqual(run(stored()), [])
+
+    def test_server_defaults_left_empty_pass(self):
+        self.assertEqual(run(stored(recoveryTarget=None, targetUnit="")), [])
+
+    def test_changed_threshold_is_named(self):
+        self.assertEqual(run(stored(target=5)), ["rule 'R' stored in SigNoz differs from alerts.sh on ['condition']"])
+
+    def test_extra_setting_is_named(self):
+        self.assertEqual(run(stored(recoveryTarget=3)), ["rule 'R' stored in SigNoz differs from alerts.sh on ['condition']"])
+
+    def test_stored_query_failure_is_named(self):
+        self.assertEqual(run(stored(), query_ok=False), ["stored query of rule 'R' fails: boom"])
+
+    def test_disabled_and_error_states_are_named(self):
+        self.assertEqual(run(stored(), disabled=True), ["rule 'R' disabled"])
+        self.assertEqual(run(stored(), state="nodata"), ["rule 'R' in state 'nodata'"])
+
+
+EMAIL_CONFIGS = [{"send_resolved": True, "to": "admin@example.test"}]
+
+
+class Channels:
+    def __init__(self, count, receiver=None):
+        self.calls = []
+        receiver = {"name": "email", "email_configs": EMAIL_CONFIGS} if receiver is None else receiver
+        self.channels = [{"id": str(i), "name": "email", "data": json.dumps(receiver)} for i in range(count)]
+
+    def call(self, path, data=None, method=None):
+        self.calls.append((method or ("POST" if data is not None else "GET"), path, data))
+        return {"data": self.channels} if path == "/api/v1/channels" else {}
+
+
+class ChannelTest(unittest.TestCase):
+    def test_posts_stored_receiver_with_test_only_subject_and_body(self):
+        client = Channels(1)
+        self.assertEqual(health.channel_test(client), [])
+        self.assertEqual([call[:2] for call in client.calls], [("GET", "/api/v1/channels"), ("POST", "/api/v1/channels/test")])
+        sent = client.calls[1][2]
+        self.assertEqual(sent["name"], "email")
+        self.assertEqual(sent["email_configs"], [{
+            "send_resolved": True,
+            "to": "admin@example.test",
+            "headers": {"Subject": health.TEST_SUBJECT},
+            "text": health.TEST_BODY,
+            "html": f"<p>{html.escape(health.TEST_BODY)}</p>",
+        }])
+        self.assertNotIn("{{", json.dumps(sent))
+        self.assertNotIn("http", sent["email_configs"][0]["text"] + sent["email_configs"][0]["html"])
+
+    def test_zero_or_two_email_channels_are_named(self):
+        for count in (0, 2):
+            client = Channels(count)
+            self.assertEqual(health.channel_test(client), [f"{count} SigNoz channels named email, expected 1"])
+            self.assertEqual(client.calls, [("GET", "/api/v1/channels", None)])
+
+    def test_channel_without_a_single_email_config_is_named(self):
+        for receiver in ({"name": "email"}, {"name": "email", "email_configs": []}, {"name": "email", "email_configs": EMAIL_CONFIGS * 2}, {"name": "email", "email_configs": {"to": "admin@example.test"}}, {"name": "email", "email_configs": ["admin@example.test"]}):
+            client = Channels(1, receiver)
+            self.assertEqual(health.channel_test(client), ["SigNoz channel email holds no single email config"])
+            self.assertEqual(client.calls, [("GET", "/api/v1/channels", None)])
+
+
+unittest.main()

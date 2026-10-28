@@ -1,0 +1,469 @@
+#!/usr/bin/env bash
+set -uo pipefail
+
+if [ "${1:-}" != inside ]; then
+  [ $# -eq 0 ] || { echo "usage: worker-backup-test (on the host, from a directory holding worker-backup, worker-backup-helper and worker-backup-test)" >&2; exit 2; }
+  dir=$(cd "$(dirname "$0")" && pwd)
+  name=$(/usr/local/sbin/worker-throwaway launch t-backup $$ --memory 2GiB) || exit 1
+  trap '/usr/local/sbin/worker-throwaway drop "$name" || { echo "FAIL: $name not deleted or its SigNoz or Langfuse data not purged" >&2; exit 1; }' EXIT
+  timeout 120 incus --project projects exec "$name" -- sh -c 'until systemctl is-active --quiet ssh 2>/dev/null && ip -4 route show default | grep -q .; do sleep 1; done' || exit 1
+  incus --project projects exec "$name" -- mkdir -p /usr/local/lib/worker /root/test || exit 1
+  incus --project projects file push --quiet --mode 0755 /usr/local/bin/restic "$name/usr/local/bin/restic" &&
+    incus --project projects file push --quiet --mode 0755 "$dir/worker-backup" "$name/usr/local/sbin/worker-backup" &&
+    incus --project projects file push --quiet --mode 0755 "$dir/worker-backup-helper" "$name/usr/local/lib/worker/worker-backup-helper" &&
+    incus --project projects file push --quiet --mode 0755 "$dir/worker-backup-test" "$name/root/test/worker-backup-test" || exit 1
+  incus --project projects exec "$name" -- /root/test/worker-backup-test inside
+  status=$?
+  exit "$status"
+fi
+
+F=/root/fake
+S=/var/lib/worker-backup/status
+export RESTIC_REPOSITORY=sftp:storagebox:restic RESTIC_PASSWORD_FILE=/mnt/incus/worker/restic-password RESTIC_CACHE_DIR=/var/cache/restic
+passed=0
+failed=0
+ok() { if "$@"; then passed=$((passed + 1)); else failed=$((failed + 1)); echo "FAIL: $*" >&2; fi; }
+has() { grep -Eq -- "$1" "$2"; }
+lacks() { ! grep -Eq -- "$1" "$2"; }
+count() { restic snapshots --json --tag "$1" | python3 -c 'import json, sys; print(len(json.load(sys.stdin)))'; }
+committed() { restic snapshots --json --tag "$1,manifest" | python3 -c 'import json, sys; print(" ".join(sorted(t for s in json.load(sys.stdin) for t in s["tags"] if t.startswith("run-"))))'; }
+run() { /usr/local/sbin/worker-backup "$1" >/dev/null 2>&1; }
+manifest() { restic dump latest --tag "$1,manifest" /manifest.json; }
+msnap() { manifest "$1" | python3 -c 'import json, sys; m = json.load(sys.stdin); key = sys.argv[1]; print(m[key]["snapshot"] if key in m else next(e["snapshot"] for k in ("volumes", "instances") for e in m[k] if e["path"] == key))' "$2"; }
+exists() { restic snapshots --json "$1" 2>/dev/null | python3 -c 'import json, sys; sys.exit(0 if len(json.load(sys.stdin)) == 1 else 1)'; }
+gone() { ! exists "$1"; }
+subjects() { grep -c '^SUBJECT ' $F/notify.log; }
+
+mkdir -p $F/backups /mnt/incus/worker /var/lib/incus/database /var/lib/incus/storage-pools/incus /var/lib/worker-refresh /root/.ssh
+echo cert >/var/lib/incus/server.crt
+echo pool-uuid-of-the-test >/etc/worker-pool.uuid
+echo raw >/var/lib/incus/database/global.bin
+echo pool >/var/lib/incus/storage-pools/incus/data
+echo record >/var/lib/worker-refresh/template-image
+openssl rand -hex 32 >/mnt/incus/worker/restic-password
+ssh-keygen -q -t ed25519 -N '' -f /mnt/incus/worker/storagebox_ed25519
+mv /mnt/incus/worker/storagebox_ed25519.pub /root/.ssh/
+install -d -m 700 -o dev -g dev /home/dev/.ssh
+cat /root/.ssh/storagebox_ed25519.pub >>/home/dev/.ssh/authorized_keys
+touch /root/.ssh/authorized_keys
+ssh-keyscan -t ed25519 127.0.0.1 2>/dev/null >/root/.ssh/known_hosts
+printf '%s\n' 'Host storagebox' '  HostName 127.0.0.1' '  User dev' '  IdentityFile /mnt/incus/worker/storagebox_ed25519' '  IdentitiesOnly yes' '  StrictHostKeyChecking yes' >/root/.ssh/config
+restic init >/dev/null || { echo "restic init failed" >&2; exit 1; }
+
+cat >/usr/local/sbin/worker-notify <<'EOF'
+#!/bin/sh
+code=$(cat /root/fake/notify.exit 2>/dev/null || echo 0)
+[ "$code" = 1 ] && exit 1
+{ echo "SUBJECT $1"; cat; } >>/root/fake/notify.log
+exit "$code"
+EOF
+chmod 755 /usr/local/sbin/worker-notify
+
+cat >/usr/local/bin/incus <<'EOF'
+#!/usr/bin/env python3
+import json, os, sys, time
+F = "/root/fake"
+args = sys.argv[1:]
+project = "default"
+if args[:1] == ["--project"]:
+    project, args = args[1], args[2:]
+def read(name, default):
+    path = os.path.join(F, name)
+    return open(path).read() if os.path.exists(path) else default
+def payload(key, out):
+    if os.path.exists(os.path.join(F, "fail-export-" + key)) or os.path.exists(os.path.join(F, "vanish-" + key)):
+        sys.exit(1)
+    seed = (key + read("generation", "0")).encode()
+    out.write(seed * 20000)
+    out.flush()
+if args[:3] == ["admin", "sql", "local"] or args[:3] == ["admin", "sql", "global"]:
+    if args[2] == "global" and os.path.exists(os.path.join(F, "fail-dump")):
+        sys.exit("Error: database dump failed")
+    print("-- dump", args[2], read("generation", "0"))
+elif args[:3] == ["admin", "init", "--dump"]:
+    print("config: {}")
+elif args[:2] == ["config", "get"]:
+    print(read(args[2], {"storage.backups_volume": "incus/backups", "storage.images_volume": "incus/images"}[args[2]]).strip())
+elif args[:3] == ["storage", "volume", "show"]:
+    sys.exit(0 if args[4] in ("backups", "images") else 1)
+elif args[:1] == ["export"]:
+    payload(project + "-" + args[1], sys.stdout.buffer)
+elif args[:3] == ["storage", "volume", "export"]:
+    with open(args[5], "wb") as out:
+        payload(project + "-volume-" + args[4], out)
+elif args[:1] == ["query"]:
+    if args[1] == "-X":
+        method, url = args[2], args[3]
+        backups = json.loads(read("backups.json", "[]"))
+        target = url.split("?")[0]
+        json.dump([b for b in backups if b != target], open(os.path.join(F, "backups.json"), "w"))
+        open(os.path.join(F, "deleted.log"), "a").write("%s %d\n" % (target, time.time()))
+        sys.exit(0)
+    url = args[1]
+    path = url.split("?")[0]
+    if path == "/1.0/instances" and "recursion" not in url:
+        names = [i["name"] for i in json.loads(read("instances.json", "[]")) if i["project"] == url.split("project=")[1] and not os.path.exists(os.path.join(F, "vanish-%s-%s" % (i["project"], i["name"])))]
+        print(json.dumps(["/1.0/instances/%s?project=%s" % (n, url.split("project=")[1]) for n in names]))
+    elif path == "/1.0/instances":
+        print(read("instances.json", "[]"))
+    elif path.endswith("/volumes"):
+        print(read("volumes.json", "[]"))
+    elif path == "/1.0/projects":
+        print(read("projects.json", "[]"))
+    elif path == "/1.0/operations":
+        if time.time() < float(read("busy-until", "0")):
+            print(json.dumps({"running": [{"resources": {"instances": ["/1.0/instances/admin"], "backups": ["/1.0/instances/admin/backups/backup0"]}}]}))
+    elif path.endswith("/backups"):
+        base = path[: -len("/backups")]
+        print(json.dumps([b for b in json.loads(read("backups.json", "[]")) if b.startswith(base + "/backups/")]))
+    else:
+        sys.exit("unexpected query " + url)
+elif args[:5] == ["exec", "admin", "--", "sh", "-c"] and project == "default":
+    if os.path.exists(os.path.join(F, "admin-down")):
+        sys.exit("Error: Instance is not running")
+    script = args[5].replace("-o root -g adminui ", "").replace('chown root:adminui "$t"; ', "")
+    import subprocess
+    sys.exit(subprocess.run(["sh", "-c", script, "_", os.path.join(F, "admin")]).returncode)
+else:
+    sys.exit("unexpected incus call " + " ".join(sys.argv[1:]))
+EOF
+chmod 755 /usr/local/bin/incus
+
+python3 - "$F" <<'FIXTURES'
+import json, os, sys
+F = sys.argv[1]
+def inst(project, name, volume=None):
+    devices = {"root": {"type": "disk", "pool": "incus", "path": "/"}}
+    if volume:
+        devices["data"] = {"type": "disk", "pool": "incus", "source": volume, "path": "/data"}
+    return {"project": project, "name": name, "expanded_devices": devices}
+def vol(project, name):
+    return {"type": "custom", "project": project, "name": name}
+def save(name, value):
+    json.dump(value, open(os.path.join(F, name), "w"))
+save("instances.json", [inst("default", "admin", "admin-docker"), inst("default", "template"), inst("projects", "admin"), inst("projects", "p1", "d1"), dict(inst("projects", "t-tmp-1"), config={"user.worker-throwaway": "boot:1:2:3"})])
+save("volumes.json", [vol("default", "admin-docker"), vol("default", "admin-docker/nightly-x"), vol("default", "backups"), vol("default", "images"), vol("projects", "d1")])
+save("instances-shared.json", [inst("default", "admin", "admin-docker"), inst("default", "template"), inst("projects", "admin"), inst("projects", "p1", "d1"), inst("projects", "p3", "d1")])
+save("volumes-without-d1.json", [vol("default", "admin-docker"), vol("default", "backups"), vol("default", "images")])
+save("projects.json", [{"name": "default", "config": {"features.storage.volumes": "true"}}, {"name": "projects", "config": {"features.storage.volumes": "true"}}])
+FIXTURES
+ITEMS=6
+
+echo "== lock held: exit 75, nothing written"
+flock /run/lock/worker-refresh.lock sleep 5 &
+sleep 1
+/usr/local/sbin/worker-backup nightly 2>/dev/null
+ok [ $? -eq 75 ]
+ok [ ! -e $S ]
+wait
+
+echo "== nightly x3: two committed runs kept, dumps apart from the files"
+for g in 1 2 3; do echo "n$g" >$F/generation; run nightly; ok [ $? -eq 0 ]; sleep 1; done
+ok has "nightly +COMPLETE" $S
+ok [ "$(count nightly)" -eq 6 ]
+ok [ "$(committed nightly | wc -w)" -eq 2 ]
+ok [ -s /var/lib/worker-backup/last-success-nightly ]
+restic ls "$(msnap nightly files)" >$F/ls.txt
+ok has /var/lib/incus/server.crt $F/ls.txt
+ok lacks /var/lib/incus/database $F/ls.txt
+ok lacks /var/lib/incus/storage-pools $F/ls.txt
+ok lacks storagebox_ed25519$ $F/ls.txt
+ok lacks /run/worker-backup $F/ls.txt
+restic ls "$(msnap nightly incus-db)" >$F/ls.txt
+ok has "^/run/worker-backup/incus/global.sql$" $F/ls.txt
+ok has "^/run/worker-backup/incus/preseed.yaml$" $F/ls.txt
+
+echo "== nightly with a failing Incus dump: rest committed, last good dump kept, mail naming the dump"
+dump=$(msnap nightly incus-db)
+before=$(cat /var/lib/worker-backup/last-success-nightly)
+touch $F/fail-dump
+: >$F/notify.log
+for g in 4 5 6; do echo "n$g" >$F/generation; run nightly; ok [ $? -eq 3 ]; sleep 1; done
+ok has "nightly:incus-db +FAILED: Incus database or preseed dump failed, see /var/lib/worker-backup/last-nightly.log: Error: database dump failed$" $S
+ok python3 -c 'import json, sys; e = {x["element"]: x for x in json.load(open(sys.argv[1]))["modes"]["nightly"]["latest"]["elements"]}; r = e["incus-db"]["reasons"][0]; assert (r["code"], r["args"], r["diagnostic"]) == ("incus_dump_failed", {"log": "/var/lib/worker-backup/last-nightly.log"}, "Error: database dump failed"), r' $F/admin/summary.json
+ok has "nightly:incus-db +FAILED: left out of run-[0-9TZ]+, snapshot of run-[0-9TZ]+ kept" $S
+ok has "nightly +FAILED, run-[0-9TZ]+ committed without" $S
+ok lacks "nightly:files +FAILED" $S
+ok [ "$(subjects)" -eq 3 ]
+ok [ "$(grep '^SUBJECT ' $F/notify.log | sort -u)" = "SUBJECT backup nightly FAILED: incus-db" ]
+ok [ "$(msnap nightly incus-db)" = "$dump" ]
+ok exists "$dump"
+ok [ "$(committed nightly | wc -w)" -eq 2 ]
+ok [ "$(cat /var/lib/worker-backup/last-success-nightly)" != "$before" ]
+rm $F/fail-dump
+run nightly
+ok [ $? -eq 0 ]
+ok exists "$dump"
+sleep 1
+run nightly
+ok [ $? -eq 0 ]
+ok gone "$dump"
+
+echo "== weekly x3: manifest pairs instances with volumes, two committed runs kept"
+for g in 1 2 3; do echo "$g" >$F/generation; run weekly; ok [ $? -eq 0 ]; sleep 1; done
+ok has "weekly +COMPLETE" $S
+ok has "weekly:check +ok, repository structure" $S
+ok has "weekly:remote-hash +ok, [0-9]+ files hashed on the Storage Box, every SHA-256 equal to the file name" $S
+ok [ ! -e /var/lib/worker-backup/check-slice ]
+ok python3 -c 'import json, sys; i = json.load(open(sys.argv[1])); assert sorted(i) == ["remote_hash", "restore", "structure"] and i["structure"]["ok"] and i["remote_hash"]["ok"] and i["restore"]["ok"] and i["remote_hash"]["code"] == "hashes_identical" and i["remote_hash"]["args"]["files"] > 10, i' /var/lib/worker-backup/integrity.json
+ok python3 -c '
+import json, sys
+s = json.load(open(sys.argv[1]))
+w, n = s["modes"]["weekly"], s["modes"]["nightly"]
+assert w["latest"] == w["committed"] and w["latest"]["outcome"] == "complete", w["latest"]["outcome"]
+e = {x["element"]: x for x in w["latest"]["elements"]}
+assert e["projects/p1.tar"]["state"] == "committed" and e["projects/p1.tar"]["group"] == "project" and e["projects/volumes/d1.tar"]["project"] == "p1", e
+assert e["default/admin.tar"]["group"] == "system" and e["default/admin.tar"]["read_bytes"] > 0
+assert "projects/t-tmp-1.tar" not in e
+assert [x["label"] for x in n["committed"]["elements"]] == ["incus-db", "files"]
+assert s["integrity"]["structure"]["ok"] and "slice" not in s["integrity"]
+' $F/admin/summary.json
+ok [ "$(count weekly)" -eq $((2 * (ITEMS + 1))) ]
+manifest weekly >$F/manifest.json
+ok python3 -c 'import json, sys; m = json.load(open(sys.argv[1])); i = {(x["project"], x["name"]): [v["name"] for v in x["volumes"]] for x in m["instances"]}; assert i == {("default", "admin"): ["admin-docker"], ("default", "template"): [], ("projects", "admin"): [], ("projects", "p1"): ["d1"]}, i; assert sorted((v["project"], v["name"]) for v in m["volumes"]) == [("default", "admin-docker"), ("projects", "d1")]' $F/manifest.json
+ok python3 -c 'import json, subprocess, sys; m = json.load(open(sys.argv[1])); [subprocess.run(["restic", "snapshots", "--json", e["snapshot"]], check=True, capture_output=True) for k in ("volumes", "instances") for e in m[k]]' $F/manifest.json
+grep '^== ' /var/lib/worker-backup/last-weekly.log | awk '{print $3}' | grep -E '^weekly:(default|projects)/' >$F/order.txt
+ok [ "$(sed -n 1,2p $F/order.txt | tr '\n' ' ')" = "weekly:default/volumes/admin-docker.tar weekly:default/admin.tar " ]
+ok [ -s /var/lib/worker-backup/last-success-weekly ]
+
+echo "== live probe file differs from the last nightly: restore check fails, retention skipped"
+ok has "weekly:restore +ok, /etc/worker-pool.uuid restored from nightly snapshot" $S
+cp -p /etc/worker-pool.uuid $F/uuid.saved
+echo changed >/etc/worker-pool.uuid
+sleep 1
+run weekly
+ok [ $? -eq 3 ]
+cp -p $F/uuid.saved /etc/worker-pool.uuid
+ok has "weekly:restore +FAILED: /etc/worker-pool.uuid not restored from the last nightly manifest" $S
+ok has "weekly:retention +skipped, the repository is not verified" $S
+ok python3 -c 'import json, sys; s = json.load(open(sys.argv[1])); r = s["integrity"]["restore"]; assert r["ok"] is False and r["at"] and (r["code"], r["args"]["probe"]) == ("restore_mismatch", "/etc/worker-pool.uuid"), r' $F/admin/summary.json
+
+echo "== Storage Box file altered in place, same size: structure still fine, remote hash fails, retention skipped"
+pack=$(ls /home/dev/restic/data/*/* | head -1)
+cp -p "$pack" $F/pack.saved
+chmod u+w "$pack" && python3 -c 'import sys; f = open(sys.argv[1], "r+b"); f.seek(-1, 2); b = f.read(1); f.seek(-1, 2); f.write(bytes([b[0] ^ 1]))' "$pack"
+sleep 1
+run weekly
+ok [ $? -eq 3 ]
+cp -p $F/pack.saved "$pack"
+ok has "weekly:remote-hash +FAILED: [0-9]+ files hashed on the Storage Box, 1 whose SHA-256 differs" $S
+ok has "weekly:retention +skipped, the repository is not verified" $S
+ok has "weekly:check +ok, repository structure" $S
+ok python3 -c 'import json, sys; i = json.load(open(sys.argv[1])); assert not i["remote_hash"]["ok"], i' /var/lib/worker-backup/integrity.json
+ok python3 -c 'import json, sys; s = json.load(open(sys.argv[1])); assert s["modes"]["weekly"]["latest"]["outcome"] == "partial" and s["integrity"]["remote_hash"]["ok"] is False' $F/admin/summary.json
+
+echo "== admin unreachable: summary not copied, run failed and mailed"
+touch $F/admin-down
+: >$F/notify.log
+sleep 1
+run nightly
+ok [ $? -eq 3 ]
+rm $F/admin-down
+ok has "nightly:summary +FAILED: summary of run-[0-9TZ]+ not built or not copied to admin:/var/lib/worker-backup/summary.json" $S
+ok has "^SUBJECT backup nightly FAILED: summary$" $F/notify.log
+
+echo "== weekly with a failed export: the rest committed, last good pair of p1 kept across runs, mail naming p1"
+p1=$(msnap weekly /projects/p1.tar)
+d1=$(msnap weekly /projects/volumes/d1.tar)
+admin=$(msnap weekly /default/admin.tar)
+before=$(cat /var/lib/worker-backup/last-success-weekly)
+touch $F/fail-export-projects-p1
+: >$F/notify.log
+for g in 4 5 6; do echo "$g" >$F/generation; run weekly; ok [ $? -eq 3 ]; sleep 1; done
+rm $F/fail-export-projects-p1
+ok has "weekly:projects/p1.tar +FAILED: restic backup exited" $S
+ok has "weekly:projects/p1.tar +FAILED: left out of run-[0-9TZ]+ \(export failed\), export of run-[0-9TZ]+ kept" $S
+ok has "weekly:projects/volumes/d1.tar +FAILED: exported in run-[0-9TZ]+ but left out with projects/p1.tar, export of run-[0-9TZ]+ kept" $S
+ok has "weekly +FAILED, run-[0-9TZ]+ committed without" $S
+ok [ "$(grep '^SUBJECT ' $F/notify.log | sort -u)" = "SUBJECT backup weekly FAILED: projects/p1.tar, projects/volumes/d1.tar" ]
+ok python3 -c '
+import json, sys
+e = {x["element"]: x for x in json.load(open(sys.argv[1]))["modes"]["weekly"]["latest"]["elements"]}
+p1, d1 = e["projects/p1.tar"]["reasons"], e["projects/volumes/d1.tar"]["reasons"]
+assert [r["code"] for r in p1] == ["restic_backup_failed", "left_out_kept"], p1
+assert p1[1]["args"]["causes"] == [{"code": "export_failed", "args": {}, "diagnostic": None}] and p1[1]["args"]["earlier"][0].startswith("run-"), p1
+assert [(r["code"], r["args"]["instance"]) for r in d1] == [("volume_exported_left_out_with", "projects/p1.tar")], d1
+' $F/admin/summary.json
+ok [ "$(msnap weekly /projects/p1.tar)" = "$p1" ]
+ok [ "$(msnap weekly /projects/volumes/d1.tar)" = "$d1" ]
+ok [ "$(msnap weekly /default/admin.tar)" != "$admin" ]
+ok exists "$p1"
+ok exists "$d1"
+ok gone "$admin"
+ok [ "$(committed weekly | wc -w)" -eq 2 ]
+ok [ "$(cat /var/lib/worker-backup/last-success-weekly)" != "$before" ]
+echo 7 >$F/generation
+run weekly
+ok [ $? -eq 0 ]
+ok [ "$(msnap weekly /projects/p1.tar)" != "$p1" ]
+sleep 1
+run weekly
+ok [ $? -eq 0 ]
+ok gone "$p1"
+
+echo "== weekly with a volume dependency missing from the exports: instance kept from the last run"
+p1=$(msnap weekly /projects/p1.tar)
+cp $F/volumes.json $F/volumes.saved
+cp $F/volumes-without-d1.json $F/volumes.json
+sleep 1
+run weekly
+ok [ $? -eq 3 ]
+mv $F/volumes.saved $F/volumes.json
+ok has "weekly:projects/p1.tar +FAILED: left out of run-[0-9TZ]+ \(volume incus/projects/d1 not exported\), export of run-[0-9TZ]+ kept" $S
+ok [ "$(msnap weekly /projects/p1.tar)" = "$p1" ]
+
+echo "== volume attached to two instances: explicit error, last pair of p1 kept, mail naming them"
+p1=$(msnap weekly /projects/p1.tar)
+cp $F/instances.json $F/instances.saved
+cp $F/instances-shared.json $F/instances.json
+: >$F/notify.log
+sleep 1
+run weekly
+ok [ $? -eq 3 ]
+mv $F/instances.saved $F/instances.json
+ok has "weekly:projects/volumes/d1.tar +FAILED: attached to several instances \(projects/p1, projects/p3\)" $S
+ok has "weekly:projects/p1.tar +FAILED: left out of run-[0-9TZ]+ \(volume projects/d1 also attached to projects/p3\), export of run-[0-9TZ]+ kept" $S
+ok lacks "weekly:projects/p3.tar +ok" $S
+ok [ "$(msnap weekly /projects/p1.tar)" = "$p1" ]
+ok has "^SUBJECT backup weekly FAILED: projects/p1.tar, projects/p3.tar, projects/volumes/d1.tar$" $F/notify.log
+
+echo "== instance deleted during the run: left out without failure nor mail"
+touch $F/vanish-projects-p1
+: >$F/notify.log
+sleep 1
+run weekly
+ok [ $? -eq 0 ]
+rm $F/vanish-projects-p1
+ok has "weekly:projects/p1.tar +deleted during run-[0-9TZ]+, left out" $S
+ok has "weekly +COMPLETE" $S
+ok [ "$(subjects)" -eq 0 ]
+manifest weekly >$F/manifest.json
+ok python3 -c 'import json, sys; m = json.load(open(sys.argv[1])); assert "p1" not in [i["name"] for i in m["instances"]]; assert "d1" in [v["name"] for v in m["volumes"]]' $F/manifest.json
+
+echo "== unexpected staging volume: nothing exported, nothing committed, refused mail noted"
+kept=$(committed weekly)
+echo incus/other >$F/storage.backups_volume
+echo 4 >$F/notify.exit
+: >$F/notify.log
+sleep 1
+run weekly
+ok [ $? -eq 3 ]
+rm $F/storage.backups_volume $F/notify.exit
+ok has "weekly:incus +FAILED: storage.backups_volume .incus/other." $S
+ok lacks "weekly:default/admin.tar" $S
+ok lacks "weekly:retention" $S
+ok has "weekly:mail +FAILED: Resend refused the failure mail" $S
+ok has "^SUBJECT backup weekly FAILED: incus$" $F/notify.log
+ok [ "$(committed weekly)" = "$kept" ]
+
+echo "== self-update impossible: nothing exported, mail impossible to queue makes the run fail"
+echo 1 >$F/notify.exit
+sleep 1
+HTTPS_PROXY=http://127.0.0.1:9 /usr/local/sbin/worker-backup weekly >/dev/null 2>&1
+ok [ $? -eq 1 ]
+rm $F/notify.exit
+ok has "weekly:restic +FAILED: self-update failed" $S
+ok has "weekly:mail +FAILED: worker-notify could not queue the failure mail \(exit 1\)" $S
+ok lacks "weekly:default/admin.tar" $S
+ok [ -n "$(ls /var/lib/worker-backup/mail)" ]
+
+echo "== failure mail still impossible to queue while the next run completes: kept with its own content"
+echo 1 >$F/notify.exit
+sleep 1
+run weekly
+ok [ $? -eq 0 ]
+rm $F/notify.exit
+ok has "weekly:previous +weekly failure mail of the last run still not queued" $S
+ok has "weekly +COMPLETE" $S
+ok [ -n "$(ls /var/lib/worker-backup/mail)" ]
+
+echo "== leftover backup: operation awaited, archive deleted; failure mail still due handed over first; stale run dir ignored"
+echo '["/1.0/instances/admin/backups/backup0"]' >$F/backups.json
+until=$(( $(date +%s) + 15 ))
+echo "$until" >$F/busy-until
+: >$F/deleted.log
+: >$F/notify.log
+mkdir -p /run/worker-backup && echo projects/p1.tar >/run/worker-backup/deleted
+sleep 1
+run weekly
+ok [ $? -eq 0 ]
+ok has "^SUBJECT backup weekly FAILED: restic$" $F/notify.log
+ok has "weekly:restic +FAILED: self-update failed" $F/notify.log
+ok lacks "weekly +COMPLETE" $F/notify.log
+ok [ -z "$(ls /var/lib/worker-backup/mail)" ]
+ok has "weekly:previous +weekly failure mail of the last run handed to worker-notify late" $S
+ok has "weekly:projects/p1.tar +ok" $S
+ok lacks "t-tmp-1" $S
+ok has "deleted leftover backup backup0 of /1.0/instances/admin" /var/lib/worker-backup/last-weekly.log
+ok has "^/1.0/instances/admin/backups/backup0 " $F/deleted.log
+ok [ "$(awk '{print $2}' $F/deleted.log)" -ge "$until" ]
+
+echo "== committed runs sorting after this run: nothing removed"
+for t in run-20990101T000000Z run-20990102T000000Z; do echo "future" | restic backup --quiet --tag "weekly,$t,manifest" --stdin --stdin-filename manifest.json >/dev/null; done
+n=$(count weekly)
+sleep 1
+run weekly
+ok [ $? -eq 3 ]
+ok has "weekly:retention +FAILED: committed runs 'run-20990101T000000Z run-20990102T000000Z' sort after run-[0-9TZ]+ " $S
+ok python3 -c 'import json, sys; f = json.load(open(sys.argv[1]))["modes"]["weekly"]["latest"]["failures"]; assert [(x["step"], x["code"], x["args"]["kept"]) for x in f] == [("weekly:retention", "retention_order", ["run-20990101T000000Z", "run-20990102T000000Z"])], f' $F/admin/summary.json
+ok [ "$(count weekly)" -eq $((n + ITEMS + 1)) ]
+for t in run-20990101T000000Z run-20990102T000000Z; do restic forget --tag "weekly,$t" --unsafe-allow-remove-all --keep-last 0 >/dev/null; done
+
+echo "== run interrupted by SIGTERM: lines left unpublished for its failure unit or the next run, no mail of its own"
+: >$F/notify.log
+/usr/local/sbin/worker-backup weekly >/dev/null 2>&1 &
+pid=$!
+for _ in $(seq 100); do pgrep -x restic >/dev/null && break; sleep 0.1; done
+kill -TERM "$pid"
+wait "$pid"
+ok [ $? -eq 1 ]
+ok has "weekly +FAILED: interrupted during" /var/lib/worker-backup/weekly.tmp
+ok [ "$(subjects)" -eq 0 ]
+interrupted=$(awk 'NR == 1 {print $NF}' /var/lib/worker-backup/weekly.tmp)
+ok python3 -c 'import json, sys; w = json.load(open(sys.argv[1]))["modes"]["weekly"]["latest"]; assert (w["run"], w["outcome"]) == (sys.argv[2], "failed"), w' $F/admin/summary.json "$interrupted"
+/usr/local/sbin/worker-backup report-failure weekly >/dev/null 2>&1
+ok [ $? -eq 0 ]
+ok python3 -c 'import json, sys; w = json.load(open(sys.argv[1]))["modes"]["weekly"]["latest"]; c = [(f["step"], f["code"], f["args"]) for f in w["failures"]]; assert w["run"] == sys.argv[2] and ("weekly", "unit_failed", {"mode": "weekly"}) in c and any(x[1] == "interrupted" for x in c), w' $F/admin/summary.json "$interrupted"
+ok [ ! -f /var/lib/worker-backup/weekly.tmp ]
+ok has "weekly +FAILED: interrupted during" $S
+ok [ "$(subjects)" -eq 1 ]
+
+echo "== run killed without its hook: reported by the next run of either mode"
+: >$F/notify.log
+setsid /usr/local/sbin/worker-backup weekly >/dev/null 2>&1 &
+pid=$!
+for _ in $(seq 100); do pgrep -x restic >/dev/null && break; sleep 0.1; done
+kill -9 -- -"$pid" 2>/dev/null
+wait "$pid" 2>/dev/null
+ok [ -f /var/lib/worker-backup/weekly.tmp ]
+sleep 1
+run nightly
+ok [ $? -eq 0 ]
+ok [ ! -f /var/lib/worker-backup/weekly.tmp ]
+ok has "nightly:previous +weekly run-" $S
+ok has "never finished nor reported" $S
+ok has "^SUBJECT backup weekly FAILED$" $F/notify.log
+ok [ -f /var/lib/worker-backup/last-weekly.failed.log ]
+
+echo "== report-failure: status line and mail"
+: >$F/notify.log
+/usr/local/sbin/worker-backup report-failure nightly
+ok [ $? -eq 0 ]
+ok has "nightly +FAILED: worker-backup@nightly.service failed" $S
+ok has "^SUBJECT backup nightly FAILED$" $F/notify.log
+
+echo "== publish-summary: summary rebuilt from the state files and copied to admin"
+generated=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["generated"])' $F/admin/summary.json)
+sleep 1
+flock /run/lock/worker-backup-summary.lock sleep 3 &
+holder=$!
+sleep 0.5
+start=$(date +%s)
+/usr/local/sbin/worker-backup publish-summary
+ok [ $? -eq 0 ]
+ok [ $(($(date +%s) - start)) -ge 2 ]
+wait "$holder"
+ok python3 -c 'import json, sys; s = json.load(open(sys.argv[1])); assert s["generated"] != sys.argv[2] and s["modes"]["weekly"]["latest"], s["generated"]' $F/admin/summary.json "$generated"
+
+echo "passed $passed, failed $failed"
+[ "$failed" -eq 0 ] || { cat $S; tail -n 20 /var/lib/worker-backup/last-*.log; exit 1; }

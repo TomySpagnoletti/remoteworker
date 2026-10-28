@@ -1,0 +1,30 @@
+services:
+  relay:
+    image: happierdev/relay-server:preview
+    restart: unless-stopped
+    mem_limit: 512m
+    ports: ["127.0.0.1:3005:3005"]
+    env_file: [/etc/worker/site/happier-urls.env]
+    environment:
+      PORT: "3005"
+      HANDY_MASTER_SECRET: ${HANDY_MASTER_SECRET:?HANDY_MASTER_SECRET required}
+      HAPPIER_DB_PROVIDER: sqlite
+      HAPPIER_FILES_BACKEND: local
+      HAPPIER_SERVER_LIGHT_DATA_DIR: /data
+      HAPPIER_SERVER_TRUST_PROXY: &docker-proxy 172.16.0.1
+      HAPPIER_SERVER_UI_DIR: /ui
+      AUTH_ANONYMOUS_SIGNUP_ENABLED: "0"
+      HAPPIER_FEATURE_BUG_REPORTS__ENABLED: "0"
+      HAPPIER_FEATURE_ENCRYPTION__STORAGE_POLICY: required_e2ee
+      HAPPIER_FEATURE_ENCRYPTION__ALLOW_ACCOUNT_OPTOUT: "0"
+      HAPPIER_FEATURE_CONNECTED_SERVICES__ENABLED: "1"
+      HAPPIER_FEATURE_CONNECTED_SERVICES_QUOTAS__ENABLED: "1"
+      HAPPIER_FEATURE_CONNECTED_SERVICES_ACCOUNT_GROUPS__ENABLED: "1"
+      HAPPIER_FEATURE_CONNECTED_SERVICES_ACCOUNT_FALLBACK__ENABLED: "1"
+    volumes: [happier_relay_data:/data, ./ui:/ui:ro]
+networks:
+  default:
+    ipam:
+      config: [{subnet: 172.16.0.0/28, gateway: *docker-proxy}]
+volumes:
+  happier_relay_data:

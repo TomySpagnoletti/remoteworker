@@ -1,0 +1,188 @@
+#!/usr/bin/env bash
+set -uo pipefail
+umask 077
+
+SECRET_TOOL=/usr/local/sbin/worker-secret
+BOUNCE_AFTER=1200
+RELOAD_AFTER=300
+RETRY_AFTER=3600
+ACTION_TIMEOUT=60
+NOTIFY=/usr/local/sbin/worker-notify
+if [ $# -eq 0 ]; then
+  TARGETS="https://controlplane.tailscale.com icmp:1.1.1.1 icmp:9.9.9.9 gateway"
+  STATE_DIR=/var/lib/net-watchdog
+  DRY_RUN=0
+elif [ "$1" = --simulate ] && [ $# -ge 3 ]; then
+  STATE_DIR=$2
+  TARGETS=${*:3}
+  DRY_RUN=1
+else
+  echo "usage: net-watchdog | net-watchdog --simulate <state-dir> <target>..." >&2
+  exit 2
+fi
+SITE_ENV=$(sed -n 's/^SITE_ENV=//p' "$SECRET_TOOL" 2>/dev/null)
+[ -n "$SITE_ENV" ] || { echo "net-watchdog: no SITE_ENV in $SECRET_TOOL" >&2; exit 1; }
+site() {
+  local lines
+  lines=$(grep -E "^$1=" "$SITE_ENV")
+  [ "$(grep -c . <<<"$lines")" = 1 ] && [ -n "${lines#*=}" ] || { echo "net-watchdog: $1 missing, empty or set more than once in $SITE_ENV" >&2; exit 1; }
+  printf '%s' "${lines#*=}"
+}
+IFACE=$(site NET_IFACE) || exit 1
+DRIVER=$(site NET_DRIVER) || exit 1
+STATE=$STATE_DIR/state
+ACTIONS=$STATE_DIR/actions.log
+OUTAGE_LOG=$STATE_DIR/outage.log
+
+log() {
+  logger -t net-watchdog -- "$*"
+  printf '%s %s\n' "$(date -Is)" "$*" >>"$ACTIONS"
+  [ -z "$failing_since" ] || { printf '%s %s\n' "$(date -Is)" "$*" >>"$OUTAGE_LOG" && sync "$OUTAGE_LOG"; }
+  tail -n 500 "$ACTIONS" >"$ACTIONS.tmp" && mv "$ACTIONS.tmp" "$ACTIONS"
+}
+
+duration() {
+  local s=$1
+  if [ "$s" -ge 3600 ]; then printf '%d h %02d min' $((s / 3600)) $((s % 3600 / 60)); else printf '%d min %02d s' $((s / 60)) $((s % 60)); fi
+}
+
+incident() {
+  local name=$1 subject="net-watchdog: $2" tmp
+  [ "$DRY_RUN" = 0 ] || subject="$subject (simulation)"
+  tmp=$(mktemp "$STATE_DIR/.incident.XXXXXX") || return 1
+  if { printf '%s\n' "$subject" && cat "$OUTAGE_LOG"; } >"$tmp" && sync "$tmp" && mv "$tmp" "$STATE_DIR/incident.$failing_since.$name"; then
+    return 0
+  fi
+  rm -f "$tmp"
+  return 1
+}
+
+close_outage() {
+  local end=$1 restarts
+  if [ "$failures" -ge 2 ]; then
+    if [ "$end" = reboot ]; then
+      incident outage "network outage of at least $(duration $((last_failing - failing_since))) from $(date -d "@$failing_since" +%H:%M), host restarted before the network came back" || return 1
+    else
+      incident outage "network outage of $(duration $((now - failing_since))), back at $(date -d "@$now" +%H:%M)" || return 1
+    fi
+  fi
+  if [ -n "$bounced_at" ]; then
+    restarts="link $IFACE bounced at $(date -d "@$bounced_at" +%H:%M)"
+    [ "$reloads" -eq 0 ] || restarts="$restarts, driver $DRIVER reloaded $reloads time(s), last at $(date -d "@$reloaded_at" +%H:%M)"
+    incident restart "interface $IFACE restarted during the outage: $restarts" || return 1
+  fi
+  sync "$STATE_DIR"
+  rm -f "$STATE" "$OUTAGE_LOG"
+  failing_since='' last_failing='' failures=0 bounced_at='' reloaded_at='' reloads=0
+}
+
+hand_over() {
+  local incident out status
+  for incident in "$STATE_DIR"/incident.*; do
+    [ -e "$incident" ] || continue
+    out=$(tail -n +2 "$incident" | timeout -k 5 150 "$NOTIFY" "$(head -n 1 "$incident")" 2>&1)
+    status=$?
+    case $status in
+      0) log "mail '$(head -n 1 "$incident")' accepted by Resend: $out"; rm -f "$incident" ;;
+      3) log "mail '$(head -n 1 "$incident")' not yet accepted by Resend, worker-notify makes its remaining attempts: $out"; rm -f "$incident" ;;
+      4) log "mail '$(head -n 1 "$incident")' refused by Resend, kept by worker-notify (worker-notify failed): $out"; rm -f "$incident" ;;
+      *) log "mail '$(head -n 1 "$incident")' not queued (exit $status), kept in $incident and handed over again at the next check with the network up: $(printf '%s' "$out" | tr '\n' ' ' | head -c 200)" ;;
+    esac
+  done
+}
+
+act() {
+  if [ "$DRY_RUN" = 1 ]; then
+    log "dry run, not executed: $*"
+    return 0
+  fi
+  timeout -k 5 "$ACTION_TIMEOUT" "$@"
+  local status=$?
+  log "exit $status: $*"
+  if [ "$status" -ge 124 ]; then
+    log "command killed after ${ACTION_TIMEOUT}s, bringing $IFACE back up"
+    timeout -k 5 "$ACTION_TIMEOUT" ip link set "$IFACE" up
+    timeout -k 5 "$ACTION_TIMEOUT" ifup --force "$IFACE"
+  fi
+  return "$status"
+}
+
+reachable() {
+  local target gateway
+  for target in $TARGETS; do
+    case $target in
+      https://*) [ "$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$target")" != 000 ] && return 0 ;;
+      icmp:*) ping -n -c 1 -W 3 "${target#icmp:}" >/dev/null 2>&1 && return 0 ;;
+      gateway)
+        gateway=$(ip -4 route show default dev "$IFACE" | awk '{print $3; exit}')
+        [ -n "$gateway" ] && ping -n -c 1 -W 3 "$gateway" >/dev/null 2>&1 && return 0 ;;
+    esac
+  done
+  return 1
+}
+
+save() { printf 'boot_id=%s\nfailing_since=%s\nlast_failing=%s\nfailures=%s\nbounced_at=%s\nreloaded_at=%s\nreloads=%s\n' "$1" "$failing_since" "$last_failing" "$failures" "$bounced_at" "$reloaded_at" "$reloads" >"$STATE.tmp" && sync "$STATE.tmp" && mv "$STATE.tmp" "$STATE"; }
+
+reload_driver() {
+  act ifdown --force "$IFACE"
+  act modprobe -r "$DRIVER"
+  sleep 2
+  act modprobe "$DRIVER"
+  act udevadm settle --timeout=30
+  act ifup --force "$IFACE"
+}
+
+mkdir -p "$STATE_DIR" || exit 1
+exec 9>"$STATE_DIR/lock"
+flock -n 9 || exit 0
+
+boot_id=$(cat /proc/sys/kernel/random/boot_id)
+saved_boot='' failing_since='' last_failing='' failures=0 bounced_at='' reloaded_at='' reloads=0
+if [ -r "$STATE" ]; then
+  while IFS='=' read -r key value; do
+    case $key in
+      boot_id) [[ $value =~ ^[0-9a-f-]+$ ]] && saved_boot=$value ;;
+      failing_since | last_failing | bounced_at | reloaded_at) [[ $value =~ ^[0-9]*$ ]] && printf -v "$key" '%s' "$value" ;;
+      failures | reloads) [[ $value =~ ^[0-9]+$ ]] && printf -v "$key" '%s' "$value" ;;
+    esac
+  done <"$STATE"
+fi
+now=$(date +%s)
+if [ -n "$failing_since" ] && [ "$saved_boot" != "$boot_id" ]; then
+  log "host restarted during the outage, outage closed"
+  close_outage reboot || { log "outage report not written, outage kept open in $STATE"; save "$saved_boot"; exit 1; }
+fi
+
+if reachable; then
+  if [ -n "$failing_since" ]; then
+    log "network reachable again after $(duration $((now - failing_since))) of outage"
+    close_outage recovered || { log "outage report not written, outage kept open in $STATE"; save "$saved_boot"; exit 1; }
+  fi
+  rm -f "$STATE"
+  hand_over
+  exit 0
+fi
+
+if [ -z "$failing_since" ]; then
+  failing_since=$now
+  log "all targets unreachable ($TARGETS), link bounce after $((BOUNCE_AFTER / 60)) min"
+fi
+last_failing=$now
+failures=$((failures + 1))
+if [ -z "$bounced_at" ] && [ $((now - failing_since)) -ge "$BOUNCE_AFTER" ]; then
+  bounced_at=$now
+  save "$boot_id" || { log "state not written to $STATE, link bounce skipped"; exit 1; }
+  log "unreachable for $(( (now - failing_since) / 60 )) min: bouncing $IFACE"
+  act ifdown --force "$IFACE"
+  act ip link set "$IFACE" down
+  sleep 2
+  act ip link set "$IFACE" up
+  act ifup --force "$IFACE"
+elif [ -n "$bounced_at" ] && { { [ "$reloads" -eq 0 ] && [ $((now - bounced_at)) -ge "$RELOAD_AFTER" ]; } || { [ "$reloads" -gt 0 ] && [ $((now - reloaded_at)) -ge "$RETRY_AFTER" ]; }; }; then
+  reloaded_at=$now
+  reloads=$((reloads + 1))
+  save "$boot_id" || { log "state not written to $STATE, driver reload skipped"; exit 1; }
+  log "still unreachable $(( (now - failing_since) / 60 )) min into the outage: reloading driver $DRIVER (reload $reloads, then every $((RETRY_AFTER / 60)) min)"
+  reload_driver
+fi
+save "$boot_id" || { log "state not written to $STATE"; exit 1; }

@@ -1,0 +1,24 @@
+[Unit]
+Description=Worker admin UI
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=adminui
+Group=adminui
+WorkingDirectory=/home/adminui/admin-ui
+Environment=NODE_ENV=production PORT=3100 NEXT_TELEMETRY_DISABLED=1
+ExecStart=/usr/local/bin/node server.mjs
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/home/adminui/history
+ProtectControlGroups=yes
+ProtectKernelTunables=yes
+RestrictSUIDSGID=yes
+
+[Install]
+WantedBy=multi-user.target

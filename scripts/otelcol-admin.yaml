@@ -1,0 +1,26 @@
+receivers:
+  host_metrics:
+    collection_interval: 30s
+    scrapers: { cpu: {}, load: {}, memory: {}, disk: {}, filesystem: {}, network: {}, processes: {} }
+  journald:
+    priority: warning
+processors:
+  resource_detection:
+    detectors: [system]
+    system: { hostname_sources: [os] }
+  transform/container:
+    error_mode: ignore
+    metric_statements: &container
+      - context: resource
+        statements:
+          - set(attributes["service.name"], Concat(["container", attributes["host.name"]], ":"))
+    log_statements: *container
+  batch: {}
+exporters:
+  otlp_grpc:
+    endpoint: 10.10.0.10:4317
+    tls: { insecure: true }
+service:
+  pipelines:
+    metrics: { receivers: [host_metrics], processors: [resource_detection, transform/container, batch], exporters: [otlp_grpc] }
+    logs: { receivers: [journald], processors: [resource_detection, transform/container, batch], exporters: [otlp_grpc] }

@@ -1,0 +1,923 @@
+#!/usr/bin/env python3
+import concurrent.futures
+import datetime
+import fcntl
+import glob
+import json
+import os
+import re
+import selectors
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import unicodedata
+import urllib.request
+
+ENDPOINT = "http://10.10.0.10:4319/v1/metrics"
+POOL = "/mnt/incus"
+VOLUME = "admin-docker"
+NOTIFY = "/usr/local/sbin/worker-notify"
+NOTIFY_SPOOL = "/var/lib/worker-notify"
+BACKUP_DIR = "/var/lib/worker-backup"
+REFRESH_SUCCESS = "/var/lib/worker-refresh/last-success-refresh"
+REFRESH_DIR = "/var/lib/worker-refresh"
+REFRESH_REPORTS = {"status": True, "integrity-status": True, "retry-status": False}
+SCRUB_RESULT = "/var/lib/worker-scrub/last.json"
+STATE_DIR = "/var/lib/worker-metrics"
+NVME_SYS = "/sys/class/nvme"
+ADMIN_AUTOMATION_DIR = "/var/lib/worker-automation"
+CALENDAR_LOOKBACK = 40 * 86400
+ELAPSE_PAGE = 1100
+SNAPSHOT_EARLY_S = 3600
+SNAPSHOT_VOLUMES = (("incus", "default", "admin-docker"),)
+# every instance of these projects, and these named instances, must take nightly snapshots (docs/admin.md section 1, docs/host.md section 5)
+SNAPSHOT_PROJECTS = ("projects",)
+SNAPSHOT_INSTANCES = (("default", "admin"), ("default", "template"))
+HISTORY_GAP_S = 180
+REPORT_SKEW_S = 1
+TIMER_BOOT_S = 300
+OUTCOMES = ("ok", "attention", "failed", "skipped", "running", None)
+MECHANISMS = (
+    {"id": "worker-refresh", "group": "refresh", "timer": "worker-refresh.timer", "service": "worker-refresh.service", "grace_s": 3 * 3600, "report": "status"},
+    {"id": "worker-refresh-retry", "group": "refresh", "timer": "worker-refresh-retry.timer", "service": "worker-refresh-retry.service", "grace_s": 2 * 3600, "notes": ["acts_only_when_projects_deferred"]},
+    {"id": "worker-refresh-integrity", "group": "refresh", "timer": "worker-refresh-integrity.timer", "service": "worker-refresh-integrity.service", "grace_s": 3600, "report": "integrity-status"},
+    {"id": "backup-nightly", "group": "backups", "timer": "worker-backup-nightly.timer", "service": "worker-backup@nightly.service", "grace_s": 7 * 3600, "backup": "nightly"},
+    {"id": "backup-weekly", "group": "backups", "timer": "worker-backup-weekly.timer", "service": "worker-backup@weekly.service", "grace_s": 7 * 3600, "backup": "weekly"},
+    {"id": "pool-scrub", "group": "storage", "timer": "worker-scrub.timer", "service": "worker-scrub.service", "grace_s": 2 * 3600, "scrub": True},
+    {"id": "incus-snapshots", "group": "backups", "incus_snapshots": True, "grace_s": 1800},
+    {"id": "metrics", "group": "monitoring", "timer": "worker-metrics.timer", "service": "worker-metrics.service", "grace_s": 840, "self": True},
+    {"id": "alert-mail-retries", "group": "monitoring", "timer": "worker-notify-flush.timer", "service": "worker-notify-flush.service", "grace_s": 600},
+    {"id": "network-watchdog", "group": "monitoring", "timer": "net-watchdog.timer", "service": "net-watchdog.service", "grace_s": 300},
+    {"id": "admin-security-updates", "group": "system", "timer": "apt-daily-upgrade.timer", "service": "apt-daily-upgrade.service", "grace_s": 3600, "where": ("default", "admin"), "lists": {"timer": "apt-daily.timer", "service": "apt-daily.service", "grace_s": 3600}},
+    {"id": "project-security-updates", "group": "system", "timer": "apt-daily-upgrade.timer", "service": "apt-daily-upgrade.service", "grace_s": 3600, "where": "projects", "lists": {"timer": "apt-daily.timer", "service": "apt-daily.service", "grace_s": 3600}},
+    {"id": "alert-rules", "group": "monitoring", "signoz_rules": True, "grace_s": 300},
+    {"id": "signoz-meter-purge", "group": "monitoring", "timer": "signoz-purge-late.timer", "service": "signoz-purge-late.service", "grace_s": 600, "where": ("default", "admin")},
+    {"id": "package-lists", "group": "system", "timer": "apt-daily.timer", "service": "apt-daily.service", "grace_s": 3600},
+    {"id": "security-updates", "group": "system", "timer": "apt-daily-upgrade.timer", "service": "apt-daily-upgrade.service", "grace_s": 3600},
+    {"id": "ssd-trim", "group": "storage", "timer": "fstrim.timer", "service": "fstrim.service", "grace_s": 3600},
+)
+POST_FAILURES_ALERT = 10
+STORED_MAX_AGE = 180
+STORED_WINDOW = 900
+OUTPUT_LIMIT = 4 << 20
+PROBE_OUTPUT_LIMIT = 4096
+
+
+# guest output is untrusted: bounded per stream
+def run(cmd, timeout=30, limit=OUTPUT_LIMIT, stdin=subprocess.DEVNULL):
+    deadline = time.monotonic() + timeout
+    with subprocess.Popen(cmd, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+        out, err = process.stdout.fileno(), process.stderr.fileno()
+        read = {out: bytearray(), err: bytearray()}
+        try:
+            with selectors.DefaultSelector() as selector:
+                for fd in read:
+                    selector.register(fd, selectors.EVENT_READ)
+                while selector.get_map():
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        raise subprocess.TimeoutExpired(cmd, timeout)
+                    for key, _ in selector.select(left):
+                        chunk = os.read(key.fd, 65536)
+                        if not chunk:
+                            selector.unregister(key.fd)
+                        elif len(read[key.fd]) + len(chunk) > limit:
+                            raise RuntimeError("%s wrote more than %d bytes on one stream" % (" ".join(cmd)[:200], limit))
+                        else:
+                            read[key.fd] += chunk
+            process.wait(max(deadline - time.monotonic(), 0))
+        except BaseException:
+            process.kill()
+            process.wait()
+            raise
+    return subprocess.CompletedProcess(cmd, process.returncode, read[out].decode(errors="replace"), read[err].decode(errors="replace"))
+
+
+def output(cmd, timeout=30):
+    result = run(cmd, timeout)
+    if result.returncode != 0:
+        raise RuntimeError("%s exited %d: %s" % (" ".join(cmd)[:120], result.returncode, clean(result.stderr.strip(), 200)))
+    return result.stdout
+
+
+class Points:
+    def __init__(self):
+        self.now = str(time.time_ns())
+        self.metrics = {}
+
+    def add(self, name, unit, value, **attrs):
+        key = "asInt" if isinstance(value, int) else "asDouble"
+        point = {"timeUnixNano": self.now, key: str(value) if key == "asInt" else float(value), "attributes": [{"key": k, "value": {"stringValue": str(v)}} for k, v in attrs.items()]}
+        self.metrics.setdefault(name, {"name": name, "unit": unit, "gauge": {"dataPoints": []}})["gauge"]["dataPoints"].append(point)
+
+    def payload(self):
+        resource = {"attributes": [{"key": "service.name", "value": {"stringValue": "worker-metrics"}}, {"key": "host.name", "value": {"stringValue": socket.gethostname()}}]}
+        return {"resourceMetrics": [{"resource": resource, "scopeMetrics": [{"scope": {"name": "worker-metrics"}, "metrics": list(self.metrics.values())}]}]}
+
+
+def probe(project, name):
+    try:
+        state = run(["incus", "--project", project, "exec", name, "--", "systemctl", "is-active", "otelcol-contrib"], 10, PROBE_OUTPUT_LIMIT).stdout.strip()
+    except (subprocess.TimeoutExpired, RuntimeError):
+        state = ""
+    return project, name, state if state in ("active", "inactive", "failed", "activating", "deactivating", "reloading") else "probe-error"
+
+
+def collectors(points):
+    running = [(i["project"], i["name"]) for i in json.loads(output(["incus", "query", "/1.0/instances?all-projects=true&recursion=1"])) if i["status"] == "Running"]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
+        for project, name, state in pool.map(lambda pn: probe(*pn), running):
+            points.add("worker.collector.active", "1", 1 if state == "active" else 0, project=project, instance=name, state=state)
+
+
+def volume(points):
+    path = os.path.join(POOL, "custom", "default_" + VOLUME)
+    rows = [line.split() for line in output(["btrfs", "qgroup", "show", "-rf", "--raw", path]).splitlines()]
+    used, size = next(((r[1], r[3]) for r in rows if r and r[-1] == "custom/default_" + VOLUME), (None, None))
+    if not (used and used.isdigit() and size and size.isdigit() and int(size) > 0):
+        raise RuntimeError("cannot read the btrfs quota of " + VOLUME)
+    points.add("worker.volume.utilization", "1", int(used) / int(size), volume=VOLUME)
+
+
+def notify_queue(points):
+    for state, name in (("outbox", "worker.notify.pending"), ("failed", "worker.notify.failed")):
+        points.add(name, "1", len(glob.glob(os.path.join(NOTIFY_SPOOL, state, "*.json"))))
+
+
+def epoch_file(path):
+    raw = open(path).read().strip()
+    if not re.fullmatch(r"[0-9]+", raw):
+        raise RuntimeError("%s must hold epoch seconds only, found %r" % (path, raw[:80]))
+    return int(raw)
+
+
+def ages(points):
+    problems = []
+    for path in sorted(glob.glob(os.path.join(BACKUP_DIR, "last-success-*"))) + [REFRESH_SUCCESS]:
+        try:
+            age = time.time() - epoch_file(path)
+        except (OSError, RuntimeError) as error:
+            problems.append(str(error))
+            continue
+        if path == REFRESH_SUCCESS:
+            points.add("worker.refresh.last_success_age", "s", age)
+        else:
+            points.add("worker.backup.last_success_age", "s", age, job=os.path.basename(path)[len("last-success-"):])
+    if problems:
+        raise RuntimeError("; ".join(problems))
+
+
+def nvme(points):
+    controllers = sorted(os.listdir(NVME_SYS))
+    if not controllers:
+        raise RuntimeError("no NVMe controller in " + NVME_SYS)
+    problems = []
+    for ctrl in controllers:
+        try:
+            log = json.loads(output(["nvme", "smart-log", "/dev/" + ctrl, "-o", "json"]))
+            ident = {"device": ctrl, "model": open(os.path.join(NVME_SYS, ctrl, "model")).read().strip(), "serial": open(os.path.join(NVME_SYS, ctrl, "serial")).read().strip()}
+            values = (int(log["critical_warning"]), int(log["media_errors"]), int(log["percent_used"]), int(log["temperature"]) - 273)
+        except (OSError, RuntimeError, ValueError, KeyError) as error:
+            problems.append("%s: %s" % (ctrl, error))
+            continue
+        for (name, unit), value in zip((("critical_warning", "1"), ("media_errors", "1"), ("percentage_used", "%"), ("temperature", "Cel")), values):
+            points.add("worker.disk.nvme." + name, unit, value, **ident)
+    if problems:
+        raise RuntimeError("; ".join(problems))
+
+
+def btrfs(points):
+    stats = re.findall(r"^\[(\S+)\]\.(\w+_errs)\s+(\d+)$", output(["btrfs", "device", "stats", POOL]), re.M)
+    if not stats:
+        raise RuntimeError("btrfs device stats of %s unreadable" % POOL)
+    for device, kind, value in stats:
+        points.add("worker.disk.btrfs.errors", "1", int(value), device=device, kind=kind)
+
+
+def scrub(points):
+    result = json.load(open(SCRUB_RESULT))
+    points.add("worker.disk.scrub.errors", "1", int(result["errors"]) + int(result["uncorrectable"]))
+    points.add("worker.disk.scrub.age", "s", time.time() - int(result["finished"]))
+
+
+def report_state(path):
+    rows = [re.fullmatch(r"(\S+) +(\S+) +(.*)", line) for line in open(path, errors="replace").read().splitlines() if line.strip()]
+    runs = [row for row in rows if row and row.group(2) == "run"]
+    if not rows or not all(rows) or not runs:
+        raise RuntimeError("%s unreadable: lines must be '<date> <step> <message>' with a run line" % path)
+    try:
+        at = datetime.datetime.fromisoformat(runs[-1].group(1)).timestamp()
+    except ValueError:
+        raise RuntimeError("%s unreadable: bad date %r" % (path, runs[-1].group(1)))
+    messages = [row.group(3) for row in rows]
+    if any(re.search(r"\bFAILED\b", m) for m in messages):
+        return "failed", at
+    if any("ACTION NEEDED" in m or "REBOOT NEEDED" in m for m in messages):
+        return "action-needed", at
+    if runs[-1].group(3).startswith("COMPLETE"):
+        return "complete", at
+    if runs[-1].group(3).startswith("started"):
+        return "running", at
+    raise RuntimeError("%s unreadable: last run line %r" % (path, runs[-1].group(3)[:80]))
+
+
+def reports_seen(seen=None):
+    path = os.path.join(STATE_DIR, "reports-seen.json")
+    if seen is None:
+        return set(json.load(open(path))) if os.path.exists(path) else set()
+    write_state_file("reports-seen.json", sorted(seen))
+
+
+def refresh_reports(points):
+    problems, seen = [], reports_seen()
+    for report, required in REFRESH_REPORTS.items():
+        path = os.path.join(REFRESH_DIR, report)
+        if not required and report not in seen and not os.path.exists(path):
+            continue
+        try:
+            outcome, at = report_state(path)
+        except (OSError, RuntimeError) as error:
+            problems.append(str(error) + ("" if required else " (published before, so expected)"))
+            continue
+        if report not in seen:
+            seen.add(report)
+            reports_seen(seen)
+        points.add("worker.refresh.report_ok", "1", 1 if outcome == "complete" else 0, report=report, outcome=outcome)
+        points.add("worker.refresh.report_age", "s", time.time() - at, report=report, outcome=outcome)
+    if problems:
+        raise RuntimeError("; ".join(problems))
+
+
+def iso(epoch):
+    return datetime.datetime.fromtimestamp(epoch).astimezone().isoformat(timespec="seconds") if epoch is not None else None
+
+
+def bus_path(unit):
+    return "/org/freedesktop/systemd1/unit/" + "".join(c if c.isalnum() else "_%02x" % ord(c) for c in unit)
+
+
+USEC_INFINITY = 2 ** 64 - 1
+
+
+def realtime(usec):
+    return None if usec in (0, USEC_INFINITY) else usec / 1e6
+
+
+def placed(where, cmd):
+    return cmd if where is None else ["incus", "--project", where[0], "exec", where[1], "--"] + cmd
+
+
+def timer_info(unit, where=None):
+    def prop(name):
+        return json.loads(output(placed(where, ["busctl", "--json=short", "get-property", "org.freedesktop.systemd1", bus_path(unit), "org.freedesktop.systemd1.Timer", name])))["data"]
+    active = output(placed(where, ["systemctl", "show", unit, "-P", "ActiveState"])).strip()
+    return timer_state(active, prop("TimersCalendar"), prop("TimersMonotonic"), prop("RandomizedDelayUSec"), prop("NextElapseUSecRealtime"))
+
+
+def timer_state(active, calendars, monotonic, randomized_usec, next_usec):
+    return {"active": active == "active", "calendar": [entry[1] for entry in calendars], "intervals": {entry[0]: entry[1] // 1000000 for entry in monotonic}, "randomized_s": randomized_usec // 1000000, "next": realtime(next_usec)}
+
+
+def service_info(unit, where=None):
+    raw = dict(line.split("=", 1) for line in output(placed(where, ["systemctl", "show", unit, "--timestamp=unix", "-p", "ActiveState", "-p", "SubState", "-p", "Result", "-p", "ExecMainStartTimestamp", "-p", "ExecMainExitTimestamp", "-p", "ConditionResult", "-p", "ConditionTimestamp"])).splitlines() if "=" in line)
+    stamp = lambda key: int(raw[key][1:]) if raw.get(key, "").startswith("@") else None
+    return {"active": raw["ActiveState"], "sub": raw["SubState"], "result": raw["Result"], "start": stamp("ExecMainStartTimestamp"), "end": stamp("ExecMainExitTimestamp"), "condition": raw["ConditionResult"], "condition_at": stamp("ConditionTimestamp")}
+
+
+STARTING = "7d4958e842da4a758f6c1cdc7b36dcc5"
+JOB_DONE = ("39f53479d3a045ac8e11786248231fbf", "be02cf6855d2428ba40df7e9d022f03d")
+JOB_OUTCOMES = {"done": "ok", "skipped": "skipped"}
+SKIPPED = re.compile(r" (?:skipped, |was skipped because (?:of an )?)(?:unmet condition check|no trigger condition checks were met)")
+
+
+def job_runs(unit, since, until, where=None):
+    out = output(placed(where, ["journalctl", "-u", unit, "-o", "json", "--output-fields=MESSAGE_ID,JOB_ID,JOB_RESULT,MESSAGE,_BOOT_ID", "--since=@%d" % since, "--until=@%d" % (until + 86400)] + ["MESSAGE_ID=" + m for m in (STARTING,) + JOB_DONE]), 60)
+    return pair_jobs(out, since, until)
+
+
+# systemd numbers jobs per manager start, so a job is (boot, job id); a start skipped on an unmet condition logs no "Starting" and a done record "<unit> skipped, ..." (systemd 257) or "<unit> was skipped because ..." (systemd 255)
+def pair_jobs(out, since, until):
+    jobs = {}
+    for line in out.splitlines():
+        record = json.loads(line)
+        at = int(record["__REALTIME_TIMESTAMP"]) / 1e6
+        key = (record.get("_BOOT_ID"), record.get("JOB_ID") or record["__REALTIME_TIMESTAMP"])
+        job = jobs.setdefault(key, {"start": at, "end": None, "result": None, "started": False})
+        if record["MESSAGE_ID"] == STARTING:
+            job["started"] = True
+        elif record["MESSAGE_ID"] in JOB_DONE and job["result"] is None:
+            result = record.get("JOB_RESULT") or "unknown"
+            if result == "done" and not job["started"] and SKIPPED.search(record.get("MESSAGE", "")):
+                result = "skipped"
+            job.update(end=at, result=result)
+    # an end without its start belongs to a run begun before the window, except a condition skip, which has no start
+    runs = (j for j in jobs.values() if j["started"] or j["result"] == "skipped")
+    return sorted(({k: v for k, v in j.items() if k != "started"} for j in runs if since <= j["start"] <= until), key=lambda j: j["start"])
+
+
+# systemd logs "Started <timer>" each time a timer is started (enable, boot): its earliest record is when it first existed, if the journal reaches back before it
+def timer_since(unit, where=None):
+    boots = json.loads(output(placed(where, ["journalctl", "--list-boots", "-o", "json"]), 60))
+    if not boots:
+        raise RuntimeError("journal empty, when %s first existed is unknown" % unit)
+    start = boots[0]["first_entry"] / 1e6
+    lines = output(placed(where, ["journalctl", "-u", unit, "-o", "json", "--output-fields=MESSAGE"]), 60).splitlines()
+    return start, int(json.loads(lines[0])["__REALTIME_TIMESTAMP"]) / 1e6 if lines else start
+
+
+# a timer first logged after the journal began did not exist before; one logged at its start (or not at all) existed since at least then, and earlier times have neither existence nor run records to judge
+def existed_since(since, expected):
+    start, first = since
+    return [e for e in expected if e >= (first if first > start + TIMER_BOOT_S else start)]
+
+
+def last_job(unit, now, where=None):
+    out = output(placed(where, ["journalctl", "-u", unit, "-o", "json", "-r", "-n", "20", "--output-fields=MESSAGE_ID,JOB_ID,JOB_RESULT,MESSAGE,_BOOT_ID", "--until=@%d" % now] + ["MESSAGE_ID=" + m for m in (STARTING,) + JOB_DONE]), 60)
+    jobs = pair_jobs("\n".join(reversed(out.splitlines())), 0, now)
+    return jobs[-1] if jobs else None
+
+
+def job_run(job, running):
+    if job["result"] is None:
+        return {"start": job["start"], "end": None, "outcome": "running" if running else "failed", "detail": None if running else note("run_unfinished"), "diagnostic": None}
+    return {"start": job["start"], "end": job["end"], "outcome": JOB_OUTCOMES.get(job["result"], "failed"), "detail": note("journal_job", result=job["result"]), "diagnostic": None}
+
+
+def calendar_page(expression, base, count, where):
+    out = output(placed(where, ["systemd-analyze", "calendar", "--base-time=@%d" % base, "--iterations=%d" % count, expression]))
+    # a host on another zone prints each elapse twice, local then "(in UTC)"; a UTC container prints it once
+    utc = re.findall(r"\(in UTC\): (.+?) UTC", out) or re.findall(r"(?:Next elapse|Iteration #\d+): (.+?) UTC$", out, re.M)
+    return [datetime.datetime.strptime(m, "%a %Y-%m-%d %H:%M:%S").replace(tzinfo=datetime.timezone.utc).timestamp() for m in utc]
+
+
+# pages of elapses up to until, the next page sized from the density of the previous one, so that any cadence reaches the latest due time
+def elapses(expression, since, until, where=None):
+    times, base, count = [], since, ELAPSE_PAGE
+    while True:
+        page = [t for t in calendar_page(expression, base, count, where) if not times or t > times[-1]]
+        times += page
+        if not page or times[-1] > until or len(page) < count:
+            return [t for t in times if t <= until]
+        spacing = (page[-1] - page[0]) / (len(page) - 1) if len(page) > 1 else until - page[-1]
+        base, count = times[-1], max(ELAPSE_PAGE, int((until - times[-1]) / max(spacing, 1)) + 2)
+
+
+def calendar_schedule(expression, randomized_s):
+    parts = expression.split()
+    weekdays = parts[0].split(",") if len(parts) == 3 else []
+    date, clock = parts[-2], parts[-1]
+    hours, minutes = clock.split(":")[:2]
+    first, _, step = minutes.partition("/")
+    if not first.isdigit() or (step and not (step.isdigit() and hours == "*")):
+        raise RuntimeError("unsupported minute %r in timer calendar %r (MM, or MM/step on every hour)" % (minutes, expression))
+    times = ["%s:%s" % (h.zfill(2), first.zfill(2)) for h in hours.split(",")] if hours != "*" else []
+    every = ("minutes" if step else "hour") if hours == "*" else None
+    return {"kind": "calendar", "expression": expression, "weekdays": weekdays, "days": date.split("-")[2], "times": times, "every": every, "minute": first.zfill(2) if hours == "*" else None, "step_min": int(step) if step else None, "randomized_delay_s": randomized_s}
+
+
+def cron_last(expression, now):
+    minute, hour, day, month, weekday = expression.split()
+    if (day, month, weekday) != ("*", "*", "*") or not (minute.isdigit() and hour.isdigit()):
+        raise RuntimeError("unsupported Incus snapshot schedule %r (daily 'M H * * *' only)" % expression)
+    today = datetime.datetime.fromtimestamp(now).replace(hour=int(hour), minute=int(minute), second=0, microsecond=0)
+    last = today if today.timestamp() <= now else today - datetime.timedelta(days=1)
+    return last.timestamp(), (last + datetime.timedelta(days=1)).timestamp(), "%s:%s" % (hour.zfill(2), minute.zfill(2))
+
+
+def incus_instances():
+    return json.loads(output(["incus", "query", "/1.0/instances?all-projects=true&recursion=2"]))
+
+
+def incus_volumes():
+    volumes = []
+    for pool, project, name in SNAPSHOT_VOLUMES:
+        volume = json.loads(output(["incus", "query", "/1.0/storage-pools/%s/volumes/custom/%s?project=%s" % (pool, name, project)]))
+        if not volume["config"].get("snapshots.schedule"):
+            raise RuntimeError("volume %s/%s has no snapshots.schedule, its nightly snapshots are not taken (docs/admin.md section 1)" % (project, name))
+        volume["project"] = project
+        volume["snapshots"] = json.loads(output(["incus", "query", "/1.0/storage-pools/%s/volumes/custom/%s/snapshots?recursion=1&project=%s" % (pool, name, project)]))
+        volumes.append(volume)
+    return volumes
+
+
+# the host's own observation of each instance, once a minute, is the only history of when an instance ran: nothing a container writes is trusted
+def record_states(instances, now):
+    path = os.path.join(STATE_DIR, "instances.json")
+    history = json.load(open(path)) if os.path.exists(path) else {}
+    for i in instances:
+        spans = history.setdefault("%s/%s" % (i["project"], i["name"]), [])
+        state = {"Running": "running", "Stopped": "stopped"}.get(i["status"], "other")
+        # a change seen within the sampling gap happened at most at the previous observation; a clock jump backwards or a longer gap starts afresh
+        if spans and 0 <= now - spans[-1][2] <= HISTORY_GAP_S:
+            if spans[-1][0] == state:
+                spans[-1][2] = now
+            elif spans[-1][0] == "stopped":
+                # leaving stopped: the gap since the last stopped observation counts as stopped, so a due time inside it stays excused
+                spans[-1][2] = now
+                spans.append([state, now, now])
+            else:
+                spans.append([state, spans[-1][2], now])
+        else:
+            spans.append([state, now, now])
+    present = {"%s/%s" % (i["project"], i["name"]) for i in instances}
+    history = {label: [span for span in spans if span[2] >= now - CALENDAR_LOOKBACK] for label, spans in history.items() if label in present}
+    write_state_file("instances.json", {label: spans for label, spans in history.items() if spans})
+
+
+def instance_history():
+    path = os.path.join(STATE_DIR, "instances.json")
+    return json.load(open(path)) if os.path.exists(path) else {}
+
+
+def stopped_during(history, label, start, end):
+    return any(state == "stopped" and first <= end and last >= start for state, first, last in history.get(label, []))
+
+
+def snapshot_targets():
+    targets = []
+    instances = incus_instances()
+    present = {(i["project"], i["name"]) for i in instances}
+    for project, name in SNAPSHOT_INSTANCES:
+        if (project, name) not in present:
+            raise RuntimeError("instance %s/%s, which must take nightly snapshots, does not exist" % (project, name))
+    for i in instances:
+        config = i["expanded_config"]
+        if i["project"] not in SNAPSHOT_PROJECTS and (i["project"], i["name"]) not in SNAPSHOT_INSTANCES:
+            continue
+        if not config.get("snapshots.schedule"):
+            raise RuntimeError("instance %s/%s has no snapshots.schedule, its nightly snapshots are not taken" % (i["project"], i["name"]))
+        targets.append({"label": "%s/%s" % (i["project"], i["name"]), "kind": "instances", "created": i["created_at"], "schedule": config["snapshots.schedule"], "pattern": config.get("snapshots.pattern"), "snapshots": [(snap["name"], snap["created_at"]) for snap in i.get("snapshots") or []]})
+    for v in incus_volumes():
+        targets.append({"label": "%s/%s" % (v["project"], v["name"]), "kind": "volumes", "created": v["created_at"], "schedule": v["config"]["snapshots.schedule"], "pattern": v["config"].get("snapshots.pattern"), "snapshots": [(snap["name"].rsplit("/", 1)[1], snap["created_at"]) for snap in v["snapshots"]]})
+    for t in targets:
+        if not t["pattern"] or "{{" not in t["pattern"]:
+            raise RuntimeError("snapshot target %s has no snapshots.pattern with a date, its scheduled snapshots cannot be told apart" % t["label"])
+        prefix = t["pattern"].split("{{")[0]
+        t["times"] = [parse_time(created) for name, created in t["snapshots"] if name.startswith(prefix)]
+    return targets
+
+
+def parse_time(text):
+    return datetime.datetime.fromisoformat(re.sub(r"(\.\d{6})\d+", r"\1", text).replace("Z", "+00:00")).timestamp()
+
+
+def snapshot_entry(mechanism, now):
+    targets = snapshot_targets()
+    schedules = {t["schedule"] for t in targets}
+    if len(schedules) != 1:
+        raise RuntimeError("Incus snapshot schedules differ between instances and volumes: %s" % sorted(schedules))
+    expression = schedules.pop()
+    last_expected, next_expected, at = cron_last(expression, now)
+    pending = now <= last_expected + mechanism["grace_s"]
+    due = last_expected - 86400 if pending else last_expected
+    checked, missing, newest = {"instances": [], "volumes": []}, [], None
+
+    history = instance_history()
+
+    # Incus snapshots an instance only if it runs at the scheduled time: one is excused only when the host saw it stopped then
+    def due_for(t, at):
+        return parse_time(t["created"]) <= at and not (t["kind"] == "instances" and stopped_during(history, t["label"], at, at))
+    for t in targets:
+        if not due_for(t, due):
+            continue
+        latest = max(t["times"]) if t["times"] else None
+        checked[t["kind"]].append(t["label"])
+        if latest is None or latest < due - SNAPSHOT_EARLY_S:
+            missing.append(t["label"])
+        elif newest is None or latest > newest:
+            newest = latest
+    any_checked = checked["instances"] or checked["volumes"]
+    outcome = None if not any_checked else ("failed" if missing else "ok")
+    entry = {"schedule": {"kind": "cron", "expression": expression, "times": [at], "timezone": host_timezone()}, "expected": {"last": iso(last_expected), "next": iso(next_expected)}, "last_run": {"start": iso(newest), "end": iso(newest), "outcome": outcome, "detail": note("snapshots_missing") if missing else None, "diagnostic": None}, "details": {"instances": checked["instances"], "volumes": checked["volumes"], "missing": missing}}
+    if not any_checked:
+        return entry, "n/a", "no_running_instance_to_snapshot"
+    if missing:
+        return entry, "missed", "no_snapshot_for_due_expected_time"
+    if pending and any(not any(time_ >= last_expected - SNAPSHOT_EARLY_S for time_ in t["times"]) for t in targets if due_for(t, last_expected)):
+        return entry, "pending", "expected_run_within_grace"
+    return entry, "ok", None
+
+
+def note(code, **args):
+    return {"code": code, "args": args}
+
+
+def status_run(mechanism):
+    if "report" in mechanism:
+        path = os.path.join(REFRESH_DIR, mechanism["report"])
+        outcome, at = report_state(path)
+        rows = [re.fullmatch(r"(\S+) +(\S+) +(.*)", line) for line in open(path, errors="replace").read().splitlines() if line.strip()]
+        start = datetime.datetime.fromisoformat(rows[0].group(1)).timestamp()
+        return {"start": start, "end": None if outcome == "running" else at, "outcome": {"complete": "ok", "action-needed": "attention", "running": "unfinished"}.get(outcome, outcome), "detail": note("status_file", file=mechanism["report"]), "diagnostic": None}
+    if "backup" in mechanism:
+        record = json.load(open(os.path.join(BACKUP_DIR, "run-%s.json" % mechanism["backup"])))
+        stamp = lambda text: datetime.datetime.fromisoformat(text).timestamp()
+        return {"start": stamp(record["started"]), "end": stamp(record["finished"]), "outcome": "ok" if record["outcome"] == "complete" else "failed", "detail": note("backup_run", run=record["run"], outcome=record["outcome"]), "diagnostic": None}
+    if mechanism.get("scrub"):
+        result = json.load(open(SCRUB_RESULT))
+        return {"start": result["started"], "end": result["finished"], "outcome": "ok" if result["ok"] else "failed", "detail": note("scrub", exit=result["exit"], errors=result["errors"], uncorrectable=result["uncorrectable"], corrected=result["corrected"]), "diagnostic": None if result["ok"] else result["detail"][:500]}
+    return None
+
+
+def service_run(service):
+    if service["condition"] == "no" and service["condition_at"] and (service["start"] is None or service["condition_at"] > service["start"]):
+        return {"start": service["condition_at"], "end": service["condition_at"], "outcome": "skipped", "detail": note("condition_not_met"), "diagnostic": None}
+    if service["start"] is None:
+        return None
+    return {"start": service["start"], "end": service["end"] if service["end"] and service["end"] >= service["start"] else None, "outcome": "ok" if service["result"] == "success" else "failed", "detail": note("systemd_result", result=service["result"]), "diagnostic": None}
+
+
+VERDICT_RANK = ("failed", "missed", "attention", "n/a", "disabled", "pending", "running", "skipped", "ok")
+
+
+def project_containers():
+    return [(("projects", i["name"]), parse_time(i["created_at"])) for i in json.loads(output(["incus", "query", "/1.0/instances?project=projects&recursion=1"])) if i["status"] == "Running" and i["config"].get("user.repo")]
+
+
+# a due time is excused when the instance was stopped at any moment of its window, during which the run may start late
+def ran_filter(where, created):
+    history, label = instance_history(), "%s/%s" % where
+    return lambda at, grace: at >= created and not stopped_during(history, label, at, at + grace)
+
+
+def containers_entry(mechanism, now):
+    def one(target):
+        where, created = target
+        try:
+            return (where,) + unit_entry(mechanism, now, where, ran_filter(where, created))
+        except Exception as error:
+            return where, {"last_run": None, "expected": None, "error": str(error)}, "n/a", "state_unreadable"
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        rows = list(pool.map(one, project_containers()))
+    readable = [row for row in rows if "error" not in row[1]]
+    if not readable:
+        empty = {"schedule": None, "expected": {"last": None, "next": None}, "last_run": {"start": None, "end": None, "outcome": None, "detail": None, "diagnostic": None}, "details": {}}
+        verdict, reason = ("n/a", "no_project_container") if not rows else ("n/a", "state_unreadable")
+        empty["details"]["instances"] = [{"instance": "%s/%s" % w, "verdict": v, "reason": r, "last_run": None, "expected": None, "error": e["error"]} for w, e, v, r in rows]
+        return empty, verdict, reason
+    where, entry, verdict, reason = min(readable, key=lambda row: VERDICT_RANK.index(row[2]))
+    if any("error" in row[1] for row in rows) and VERDICT_RANK.index("n/a") <= VERDICT_RANK.index(verdict):
+        verdict, reason = "n/a", "state_unreadable"
+    instances = [instance_row(w, e, v, r) for w, e, v, r in rows]
+    entry["details"].pop("package_lists", None)
+    entry["details"]["instances"] = instances
+    return entry, verdict, reason
+
+
+def instance_row(where, entry, verdict, reason):
+    row = {"instance": "%s/%s" % where, "verdict": verdict, "reason": reason, "last_run": entry["last_run"], "expected": entry["expected"]}
+    if "error" in entry:
+        row["error"] = entry["error"]
+    elif "package_lists" in entry["details"]:
+        row["package_lists"] = entry["details"]["package_lists"]
+    return row
+
+
+def rules_entry(mechanism, now):
+    script = 'import json, subprocess, sys; sys.path.insert(0, "/opt/worker/signoz"); import signoz_api; print(json.dumps({"expected": sorted(json.loads(subprocess.run(["/opt/worker/signoz/alerts.sh", "rules"], capture_output=True, text=True, check=True).stdout)), "rules": [{"alert": r["alert"], "state": r["state"], "disabled": r["disabled"], "frequency": r.get("frequency") or r["evaluation"]["spec"]["frequency"]} for r in signoz_api.Client().call("/api/v1/rules")["data"]["rules"]]}))'
+    found = json.loads(output(["incus", "--project", "default", "exec", "admin", "--", "python3", "-c", script], 60))
+    rules = {r["alert"]: r for r in found["rules"]}
+    missing = [name for name in found["expected"] if name not in rules]
+    disabled = [name for name in found["expected"] if name in rules and rules[name]["disabled"]]
+    unhealthy = [name for name in found["expected"] if name in rules and rules[name]["state"] not in ("inactive", "pending", "firing")]
+    firing = [name for name in found["expected"] if name in rules and rules[name]["state"] == "firing"]
+    every = max(duration_s(rules[name]["frequency"]) for name in found["expected"] if name in rules) if len(missing) < len(found["expected"]) else None
+    outcome = "failed" if missing or disabled or unhealthy else ("attention" if firing else "ok")
+    code = "rules_unhealthy" if outcome == "failed" else ("alerts_firing" if firing else "rules_evaluating")
+    entry = {"schedule": {"kind": "interval", "every_s": every}, "expected": {"last": None, "next": None}, "last_run": {"start": iso(now), "end": iso(now), "outcome": outcome, "detail": note(code), "diagnostic": None}, "details": {"rules": [{"name": name, "state": rules[name]["state"] if name in rules else None, "disabled": rules[name]["disabled"] if name in rules else None} for name in found["expected"]], "missing": missing, "disabled": disabled, "unhealthy": unhealthy, "firing": firing}}
+    return entry, outcome, None
+
+
+def duration_s(text):
+    parts = re.fullmatch(r"(?:(\d+)h)?(?:(\d+)m)?(?:(\d+(?:\.\d+)?)s)?", text)
+    if not parts or not text:
+        raise RuntimeError("unreadable SigNoz rule frequency %r" % text)
+    hours, minutes, seconds = parts.groups()
+    return int(hours or 0) * 3600 + int(minutes or 0) * 60 + int(float(seconds or 0))
+
+
+def admin_created():
+    return json.loads(output(["incus", "query", "/1.0/instances/admin?project=default"]))["created_at"]
+
+
+def mechanism_entry(mechanism, now, self_run=None):
+    if mechanism.get("incus_snapshots"):
+        entry, verdict, reason = snapshot_entry(mechanism, now)
+    elif mechanism.get("signoz_rules"):
+        entry, verdict, reason = rules_entry(mechanism, now)
+    elif mechanism.get("where") == "projects":
+        entry, verdict, reason = containers_entry(mechanism, now)
+    else:
+        where = mechanism.get("where")
+        entry, verdict, reason = unit_entry(mechanism, now, where, ran_filter(where, parse_time(admin_created())) if where else None, self_run=self_run)
+    entry.update(id=mechanism["id"], group=mechanism["group"], notes=mechanism.get("notes", []), grace_s=mechanism["grace_s"], verdict=verdict, reason=reason)
+    if "timer" in mechanism:
+        entry["units"] = {"timer": mechanism["timer"], "service": mechanism["service"]}
+    if "where" in mechanism:
+        entry["place"] = "projects" if mechanism["where"] == "projects" else "%s/%s" % mechanism["where"]
+    return entry
+
+
+def latest_run(own, launch, journal):
+    # the newest launch wins; at the same launch the mechanism's own report is the richest, then systemd's record, then the journal
+    found = [(r["start"], rank, r) for rank, r in ((2, own), (1, launch), (0, journal)) if r is not None]
+    if not found:
+        return None
+    newest = max(start for start, _, _ in found)
+    return max((rank, r) for start, rank, r in found if start + REPORT_SKEW_S >= newest)[1]
+
+
+def unit_entry(mechanism, now, where, ran=None, self_run=None):
+    timer, service = timer_info(mechanism["timer"], where), service_info(mechanism["service"], where)
+    running = service["active"] in ("activating", "deactivating") or (service["active"] == "active" and service["sub"] != "exited")
+    journal = last_job(mechanism["service"], now, where)
+    run = latest_run(status_run(mechanism), service_run(service), job_run(journal, running) if journal else None)
+    if mechanism.get("self"):
+        running, run = False, self_run
+    if timer["calendar"]:
+        expression = timer["calendar"][0]
+        schedule = dict(calendar_schedule(expression, timer["randomized_s"]), timezone=host_timezone(where))
+        grace = mechanism["grace_s"] + timer["randomized_s"]
+        expected = [e for e in existed_since(timer_since(mechanism["timer"], where), elapses(expression, int(now) - CALENDAR_LOOKBACK, now, where)) if ran is None or ran(e, grace)]
+        last_expected = max(expected, default=None)
+        due = max((e for e in expected if e + grace <= now), default=None)
+    else:
+        every = timer["intervals"]["OnUnitActiveUSec"]
+        schedule = {"kind": "interval", "every_s": every}
+        last_expected = due = None
+        grace = every + mechanism["grace_s"]
+    on_time = job_runs(mechanism["service"], due, due + grace, where) if due is not None else []
+    entry = {"schedule": schedule, "expected": {"last": iso(last_expected), "next": iso(timer["next"]) if timer["active"] else None}, "last_run": {k: (iso(v) if k in ("start", "end") else v) for k, v in (run or {"start": None, "end": None, "outcome": None, "detail": None, "diagnostic": None}).items()}, "details": {}}
+    if running:
+        entry["last_run"].update(outcome="running", detail=None)
+    elif run is not None and run["outcome"] == "unfinished":
+        run["outcome"] = "failed"
+        entry["last_run"].update(outcome="failed", detail=note("run_unfinished"))
+    if schedule["kind"] == "interval" and run is not None and timer["active"]:
+        entry["expected"]["next"] = iso(run["start"] + schedule["every_s"])
+    if not timer["active"]:
+        verdict, reason = "disabled", "timer_inactive"
+    elif running:
+        verdict, reason = "running", None
+    elif due is not None and not on_time:
+        verdict, reason = "missed", "no_run_within_grace_of_due_expected_time"
+    elif last_expected is not None and now <= last_expected + grace and (run is None or run["start"] < last_expected) and (run is None or run["outcome"] != "failed"):
+        verdict, reason = "pending", "expected_run_within_grace"
+    elif run is None:
+        verdict, reason = "n/a", "no_run_yet"
+    elif schedule["kind"] == "interval" and now - run["start"] > grace:
+        verdict, reason = "missed", "no_run_within_interval"
+    elif due is not None and last_expected == due and run["start"] > due + grace and run["outcome"] not in ("failed", "attention"):
+        verdict, reason = {"ok": ("ok", None), "skipped": ("skipped", None)}.get(job_run(on_time[-1], running)["outcome"], ("failed", "due_expected_run_failed"))
+    else:
+        verdict, reason = {"ok": "ok", "attention": "attention", "failed": "failed", "skipped": "skipped", "running": "running"}[run["outcome"]], None
+    if mechanism["service"].startswith("worker-refresh-retry") and os.path.exists(os.path.join(REFRESH_DIR, "retry-status")):
+        outcome, at = report_state(os.path.join(REFRESH_DIR, "retry-status"))
+        entry["details"]["last_retry_report"] = {"outcome": outcome, "at": iso(at)}
+    if "lists" in mechanism:
+        lists, lists_verdict, lists_reason = unit_entry(dict(mechanism["lists"], id=mechanism["id"]), now, where, ran)
+        entry["details"]["package_lists"] = {"verdict": lists_verdict, "reason": lists_reason, "last_run": lists["last_run"], "expected": lists["expected"]}
+        if lists_verdict in ("failed", "missed") and VERDICT_RANK.index(lists_verdict) < VERDICT_RANK.index(verdict):
+            verdict, reason = lists_verdict, "package_lists"
+    return entry, verdict, reason
+
+
+def host_timezone(where=None):
+    zone = output(placed(where, ["timedatectl", "show", "-p", "Timezone", "--value"])).strip()
+    if not re.fullmatch(r"[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+)*", zone) or not os.path.isfile(os.path.join("/usr/share/zoneinfo", zone)):
+        raise RuntimeError("host timezone %r is not an IANA zone name" % zone)
+    return zone
+
+
+def push_automation(path):
+    with open(path) as f:
+        try:
+            push = run(["incus", "--project", "default", "exec", "admin", "--", "sh", "-c", 'set -e; install -d -m 0750 -o root -g adminui "$1"; t=$(mktemp "$1/.automation.XXXXXX"); cat >"$t"; chown root:adminui "$t"; chmod 0640 "$t"; mv "$t" "$1/automation.json"', "_", ADMIN_AUTOMATION_DIR], 60, stdin=f)
+        except (subprocess.TimeoutExpired, OSError, RuntimeError) as error:
+            return str(error)[:200]
+    return push.stderr.strip()[:200] or "exit %d" % push.returncode if push.returncode else None
+
+
+def write_state_file(name, doc):
+    fd, tmp = tempfile.mkstemp(dir=STATE_DIR, prefix="." + name.split(".")[0] + ".")
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(doc, f, indent=1)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.rename(tmp, os.path.join(STATE_DIR, name))
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+    sync_dir()
+
+
+def write_automation(doc):
+    path = os.path.join(STATE_DIR, "automation.json")
+    write_state_file("automation.json", doc)
+    error = push_automation(path)
+    return "automation.json not copied to admin:%s: %s" % (ADMIN_AUTOMATION_DIR, error) if error else None
+
+
+# written after delivery, so this run's own outcome is known and a slow probe never delays the metrics
+def automation(started, errors):
+    now, problems = time.time(), []
+    self_run = {"start": started, "end": now, "outcome": "ok", "detail": None, "diagnostic": None}
+    try:
+        zone = host_timezone()
+    except Exception as error:
+        zone = None
+        problems.append("timezone: %s" % error)
+
+    def one(mechanism):
+        try:
+            entry = mechanism_entry(mechanism, now, self_run)
+            for row in entry["details"].get("instances", []):
+                if isinstance(row, dict) and "error" in row:
+                    problems.append("%s: %s: %s" % (mechanism["id"], row["instance"], row["error"]))
+            return entry
+        except Exception as error:
+            problems.append("%s: %s" % (mechanism["id"], error))
+            return {"id": mechanism["id"], "group": mechanism["group"], "notes": mechanism.get("notes", []), "verdict": "n/a", "reason": "state_unreadable", "error": str(error)}
+    try:
+        record_states(incus_instances(), now)
+    except Exception as error:
+        problems.append("instance history: %s" % error)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        mechanisms = list(pool.map(one, MECHANISMS))
+    # this run's own row is settled last, with every failure of the run, report generation included
+    failures = list(errors) + ["automation: " + problem for problem in problems]
+    self_run.update(outcome="failed" if failures else "ok", detail=note("metrics_failed" if failures else "metrics_delivered"), diagnostic="; ".join(failures)[:500] if failures else None)
+    for entry in mechanisms:
+        if entry["id"] in {m["id"] for m in MECHANISMS if m.get("self")} and "last_run" in entry:
+            entry["last_run"].update({k: iso(v) if k in ("start", "end") else v for k, v in self_run.items()})
+            if entry["verdict"] != "disabled":
+                entry.update(verdict=self_run["outcome"], reason=None)
+    error = write_automation({"generated": iso(now), "timezone": zone, "mechanisms": mechanisms})
+    if error:
+        problems.append(error)
+    return problems
+
+
+COLLECT = (collectors, volume, notify_queue, ages, refresh_reports, nvme, btrfs, scrub)
+
+
+# admin text reaches incident mails, one field per line
+def clean(text, limit=300):
+    return "".join(" " if unicodedata.category(c) in ("Cc", "Zl", "Zp") else c for c in str(text)[:limit])
+
+
+def post(payload):
+    request = urllib.request.Request(ENDPOINT, data=json.dumps(payload).encode(), headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(request, timeout=20) as response:
+            status, body = response.status, response.read(OUTPUT_LIMIT + 1)
+    except Exception as error:
+        return False, clean(repr(error))
+    if len(body) > OUTPUT_LIMIT:
+        return False, "answer of the ingress over %d bytes" % OUTPUT_LIMIT
+    if status != 200:
+        return False, "HTTP %d" % status
+    partial = (json.loads(body) if body.strip() else {}).get("partialSuccess") or {}
+    if int(partial.get("rejectedDataPoints") or 0):
+        return False, "%s data points rejected: %s" % (clean(partial["rejectedDataPoints"], 20), clean(partial.get("errorMessage", "")))
+    return True, "HTTP 200"
+
+
+def stored_age():
+    query = (
+        "SELECT toUnixTimestamp(now()) - intDiv(max(unix_milli), 1000) FROM signoz_metrics.distributed_samples_v4 "
+        "WHERE metric_name = 'worker.notify.pending' AND unix_milli >= (toUnixTimestamp(now()) - %d) * 1000 AND fingerprint IN ("
+        "SELECT fingerprint FROM signoz_metrics.distributed_time_series_v4 WHERE metric_name = 'worker.notify.pending' "
+        "AND resource_attrs['service.name'] = 'worker-metrics' AND resource_attrs['worker.origin'] = 'host' "
+        "AND unix_milli >= toUnixTimestamp(toStartOfHour(now() - INTERVAL 1 HOUR)) * 1000)" % STORED_WINDOW
+    )
+    raw = output(["incus", "--project", "default", "exec", "admin", "--", "signoz-sql", "--format", "TSV", "-q", query], 30).strip()
+    if not raw.isdigit() or int(raw) > STORED_WINDOW:
+        raise RuntimeError("no worker-metrics point stored in SigNoz for %d s" % STORED_WINDOW)
+    return int(raw)
+
+
+def delivered(payload):
+    ok, detail = post(payload)
+    if not ok:
+        return False, detail
+    try:
+        age = stored_age()
+    except (RuntimeError, subprocess.TimeoutExpired) as error:
+        return False, "accepted by the ingress, but %s" % clean(error)
+    if age > STORED_MAX_AGE:
+        return False, "accepted by the ingress, but the newest point stored in SigNoz is %d s old" % age
+    return True, detail
+
+
+def load_state():
+    path = os.path.join(STATE_DIR, "state.json")
+    return json.load(open(path)) if os.path.exists(path) else {"pool_down_since": None, "post_failures": 0, "post_down_since": None}
+
+
+def save_state(state):
+    write_state_file("state.json", state)
+
+
+def incident(name, subject, body):
+    fd, tmp = tempfile.mkstemp(dir=STATE_DIR, prefix=".incident.")
+    with os.fdopen(fd, "w") as f:
+        f.write(subject + "\n" + body + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.rename(tmp, os.path.join(STATE_DIR, "incident.%d.%s" % (time.time_ns(), name)))
+    sync_dir()
+
+
+def sync_dir():
+    fd = os.open(STATE_DIR, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def hand_over():
+    for path in sorted(glob.glob(os.path.join(STATE_DIR, "incident.*"))):
+        subject, _, body = open(path).read().partition("\n")
+        try:
+            code = subprocess.run([NOTIFY, subject], input=body, capture_output=True, text=True, timeout=150).returncode
+        except subprocess.TimeoutExpired:
+            code = "timeout"
+        if code in (0, 3, 4):
+            os.unlink(path)
+        else:
+            print("worker-metrics: mail %r not queued (%s), kept in %s" % (subject, code, path), file=sys.stderr)
+
+
+def stamp(epoch):
+    return time.strftime("%Y-%m-%d %H:%M:%S %Z", time.localtime(epoch))
+
+
+def mounted():
+    return os.path.ismount(POOL)
+
+
+def main():
+    os.umask(0o077)
+    os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+    with open(os.path.join(STATE_DIR, "lock"), "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return 0
+        return check()
+
+
+def check():
+    state, now = load_state(), int(time.time())
+    if not mounted():
+        if state["pool_down_since"] is None:
+            state["pool_down_since"] = now
+            incident("pool-down", "storage pool %s not mounted" % POOL, "Seen by worker-metrics at %s: %s is not mounted (LUKS pool locked after a reboot?). Containers, admin, SigNoz and backups are stopped until it is unlocked and mounted (docs/host.md section 4)." % (stamp(now), POOL))
+            save_state(state)
+        hand_over()
+        print("worker-metrics: %s not mounted" % POOL, file=sys.stderr)
+        return 1
+    if state["pool_down_since"] is not None:
+        incident("pool-up", "storage pool %s mounted again" % POOL, "%s not mounted from %s, mounted again at %s." % (POOL, stamp(state["pool_down_since"]), stamp(now)))
+        state["pool_down_since"] = None
+        save_state(state)
+    points, errors, started = Points(), [], time.time()
+    for collect in COLLECT:
+        try:
+            collect(points)
+            ok = 1
+        except Exception as error:
+            errors.append("%s: %s" % (collect.__name__, error))
+            ok = 0
+        points.add("worker.collect.ok", "1", ok, source=collect.__name__)
+    sent, detail = delivered(points.payload())
+    if sent:
+        if state["post_down_since"] is not None:
+            incident("post-up", "metrics delivered to SigNoz again", "Metrics not delivered to %s since %s, delivered again at %s." % (ENDPOINT, stamp(state["post_down_since"]), stamp(now)))
+        state.update(post_failures=0, post_down_since=None)
+    else:
+        errors.append("%s: %s" % (ENDPOINT, detail))
+        state["post_failures"] += 1
+        if state["post_failures"] >= POST_FAILURES_ALERT and state["post_down_since"] is None:
+            state["post_down_since"] = now
+            incident("post-down", "metrics not delivered to SigNoz for %d checks" % state["post_failures"], "worker-metrics could not send its metrics to %s on %d checks in a row (last: %s), so SigNoz alerts on host data cannot fire. Check admin and its OTLP ingress (docs/admin.md section 3b)." % (ENDPOINT, state["post_failures"], detail))
+    save_state(state)
+    hand_over()
+    try:
+        errors += ["automation: " + problem for problem in automation(started, errors)]
+    except Exception as error:
+        errors.append("automation: %s" % error)
+    for error in errors:
+        print("worker-metrics: " + error, file=sys.stderr)
+    return 1 if errors else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

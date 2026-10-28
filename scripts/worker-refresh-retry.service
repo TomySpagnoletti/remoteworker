@@ -1,0 +1,18 @@
+[Unit]
+Description=Retry the projects worker-refresh deferred because an agent was busy
+Requires=incus.service
+Wants=network-online.target
+After=incus.service incus-startup.service network-online.target
+ConditionPathIsMountPoint=/mnt/incus
+OnFailure=worker-refresh-failed@%N.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/worker-refresh retry-deferred
+TimeoutStartSec=6h
+TimeoutStopSec=10min
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+MemoryMax=4G
+LimitFSIZE=2G

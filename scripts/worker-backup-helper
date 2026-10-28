@@ -1,0 +1,551 @@
+#!/usr/bin/env python3
+import datetime
+import json
+import os
+import re
+import sys
+import tempfile
+import traceback
+
+RUN_TAG = re.compile(r"run-\d{8}T\d{6}Z")
+NIGHTLY = ("incus-db", "files")
+THROWAWAY = "user.worker-throwaway"
+
+
+# summary.json carries codes and arguments, translated by the admin UI; English text is rendered from this table for status lines and mails only
+MESSAGES = {
+    "restic_backup_failed": "restic backup exited {exit}",
+    "restic_backup_rejected": "restic backup exited {exit}, {read_bytes} read, {added_bytes} stored, {seconds}, snapshot {snapshot}",
+    "last_success_not_recorded": "{run} committed but not recorded in {file}",
+    "summary_not_published": "summary of {run} not built or not copied to admin:{path}, see {log}",
+    "interrupted": "interrupted during {step}",
+    "unit_failed": "worker-backup@{mode}.service failed, was killed, timed out or never got the lock, see journalctl -u worker-backup@{mode}",
+    "never_finished": "{run} never finished nor reported (killed with its failure hook, or host stopped)",
+    "manifest_snapshots_unlisted": "cannot list the snapshots of {mode}, {run} not committed",
+    "manifest_snapshot_list_unreadable": "cannot read the snapshot list of {mode}, {run} not committed",
+    "retention_snapshots_unlisted": "cannot list the snapshots of {mode}",
+    "previous_manifest_unreadable": "cannot read the previous manifest {snapshot}, {run} not committed",
+    "nothing_new": "nothing new in {run}, not committed",
+    "manifest_not_built": "manifest of {run} not built (helper exit {exit}), not committed",
+    "retention_order": "committed runs '{kept}' sort after {run} (clock or forged run tag), nothing removed",
+    "retention_manifest_unreadable": "cannot read the manifest {snapshot} of {run}, nothing removed",
+    "retention_missing_snapshots": "manifest {snapshot} of {run} references snapshots absent from the repository: {missing}, nothing removed",
+    "forget_failed": "restic forget --prune failed",
+    "storagebox_low": "{used_bytes} used of {size_bytes}, {free_percent}% free, below {min_percent}%",
+    "storagebox_unreadable": "cannot read the Storage Box usage",
+    "incus_operations_unlisted": "cannot list Incus operations of project {project}",
+    "incus_operations_unreadable": "cannot read Incus operations of project {project}",
+    "backup_still_running": "backup operation on {url} still running after {seconds}",
+    "incus_backups_unlisted": "cannot list the backups of {url}",
+    "incus_backup_not_deleted": "cannot delete backup {name} of {url}",
+    "incus_dump_failed": "Incus database or preseed dump failed, see {log}",
+    "restic_self_update_failed": "self-update failed, nothing exported",
+    "incus_config_unreadable": "cannot read the Incus server configuration, nothing exported",
+    "incus_volumes_misconfigured": "storage.backups_volume '{staging}' and storage.images_volume '{images}' must be existing volumes {backups_volume} and {images_volume}, nothing exported",
+    "incus_unlistable": "cannot list Incus instances, volumes or projects, nothing exported",
+    "structure_checked": "repository structure checked, every indexed pack present with its size",
+    "structure_check_failed": "restic check of the repository structure failed, see {log}",
+    "restore_no_manifest": "no committed nightly manifest to restore from",
+    "restore_identical": "{probe} restored from nightly snapshot {snapshot}, identical to the live file",
+    "restore_mismatch": "{probe} not restored from the last nightly manifest {manifest} or different from the live file",
+    "restic_list_failed": "restic list {kind} failed",
+    "storagebox_ssh_failed": "ssh to the Storage Box failed",
+    "hashes_identical": "{files} files hashed on the Storage Box, every SHA-256 equal to the file name, none missing from restic's listing",
+    "hashes_mismatch": "{files} files hashed on the Storage Box, {differing} whose SHA-256 differs from their name ({differing_names}), {unhashed} listed by restic but not hashed ({unhashed_names})",
+    "run_dir_not_created": "cannot create an empty {dir}",
+    "helper_failed": "worker-backup-helper {command} exited {exit}, traceback in the run log",
+    "unlock_failed": "restic unlock (stale locks of killed runs) failed",
+    "volume_shared": "attached to several instances ({users}), one volume belongs to one instance: not exported",
+    "no_export": "no export in {run} ({causes}) nor in an earlier committed run",
+    "earlier_export_incomplete": "no export in {run} ({causes}), and the earlier export of {earlier} lacks one of its volumes",
+    "left_out_kept": "left out of {run} ({causes}), export of {earlier} kept",
+    "volume_left_out_with": "left out of {run} with {instance}, export of {earlier} kept",
+    "volume_exported_left_out_with": "exported in {run} but left out with {instance}, export of {earlier} kept",
+    "nightly_left_out_kept": "left out of {run}, snapshot of {earlier} kept",
+    "nightly_no_export": "not in {run} nor in an earlier committed run",
+    "export_failed": "export failed",
+    "not_exported": "{causes}, not exported",
+    "volume_not_exported": "volume {volume} not exported",
+    "volume_also_attached": "volume {volume} also attached to {others}",
+}
+
+
+NUMBERS = {"exit", "seconds", "used_bytes", "size_bytes", "read_bytes", "added_bytes", "free_percent", "min_percent", "files", "differing", "unhashed"}
+LISTS = {"kept"}
+SEPARATORS = {"kept": " ", "missing": " "}
+NO = 3
+
+
+def message(code, args=None, diagnostic=None):
+    return {"code": code, "args": args or {}, "diagnostic": diagnostic}
+
+
+def duration(seconds):
+    return "%dm%02ds" % (seconds // 60, seconds % 60)
+
+
+def shown(key, value):
+    if key == "causes":
+        return ", ".join(render(c) for c in value)
+    if isinstance(value, list):
+        return SEPARATORS.get(key, ", ").join("an unknown run" if x is None else str(x) for x in value)
+    if key.endswith("_bytes"):
+        return size(value)
+    if key == "seconds":
+        return duration(value)
+    return value
+
+
+def render(m):
+    text = MESSAGES[m["code"]].format(**{k: shown(k, v) for k, v in m["args"].items()})
+    return text + ": " + m["diagnostic"] if m.get("diagnostic") else text
+
+
+# words: [key=value...] [+ <nested code> <its words>] [-- diagnostic]; a list key repeats, the nested message becomes causes
+def parse_message(code, words):
+    if code not in MESSAGES:
+        raise ValueError("unknown message code %s" % code)
+    args, diagnostic = {}, None
+    if "--" in words:
+        cut = words.index("--")
+        words, diagnostic = words[:cut], " ".join(words[cut + 1:]) or None
+    if "+" in words:
+        cut = words.index("+")
+        if len(words) == cut + 1:
+            raise ValueError("no nested code after + in %s" % code)
+        words, args["causes"] = words[:cut], [parse_message(words[cut + 1], words[cut + 2:])]
+    for word in words:
+        key, sep, value = word.partition("=")
+        if not sep:
+            raise ValueError("argument %r of %s is not key=value" % (word, code))
+        if key in NUMBERS and not value.isdigit():
+            raise ValueError("argument %s of %s is not a number" % (key, code))
+        if key in LISTS:
+            args.setdefault(key, []).append(value)
+        else:
+            args[key] = int(value) if key in NUMBERS else value
+    m = message(code, args, diagnostic)
+    render(m)
+    return m
+
+
+def append_failure(path, step, m):
+    if os.path.isdir(os.path.dirname(path)):
+        with open(path, "a") as f:
+            f.write(json.dumps(dict(m, step=step)) + "\n")
+
+
+def load(path):
+    with open(path) as f:
+        return json.load(f)
+
+
+def size(n):
+    if n < 1024:
+        return "%d B" % n
+    for unit in ("KiB", "MiB", "GiB"):
+        n /= 1024
+        if n < 1024:
+            return "%.1f %s" % (n, unit)
+    return "%.1f TiB" % (n / 1024)
+
+
+def summary(lines):
+    for line in lines:
+        try:
+            m = json.loads(line)
+        except ValueError:
+            continue
+        if m.get("message_type") == "summary":
+            d = int(m["total_duration"])
+            return "%s %d %d %d %s read, %s stored, %s, snapshot %s" % (m["snapshot_id"], m["total_bytes_processed"], m["data_added_packed"], d, size(m["total_bytes_processed"]), size(m["data_added_packed"]), duration(d), m["snapshot_id"][:8])
+    return None
+
+
+def volume_project(instance_project, projects):
+    own = {p["name"]: p["config"].get("features.storage.volumes") == "true" for p in projects}
+    return instance_project if own.get(instance_project) else "default"
+
+
+def dependencies(instance, projects):
+    return [(dev["pool"], volume_project(instance["project"], projects), dev["source"]) for dev in instance["expanded_devices"].values() if dev.get("type") == "disk" and dev.get("pool") and dev.get("source")]
+
+
+def backed_up(instances):
+    return [i for i in instances if THROWAWAY not in (i.get("config") or {})]
+
+
+def shared_volumes(instances, projects, pool):
+    users = {}
+    for i in instances:
+        for dpool, p, n in dependencies(i, projects):
+            if dpool == pool:
+                users.setdefault((p, n), []).append("%s/%s" % (i["project"], i["name"]))
+    return {k: sorted(v) for k, v in users.items() if len(v) > 1}
+
+
+def targets(instances, volumes, projects, pool, excluded):
+    instances = backed_up(instances)
+    shared = shared_volumes(instances, projects, pool)
+    custom = [(v["project"], v["name"]) for v in volumes if v["type"] == "custom" and "/" not in v["name"] and not (v["project"] == "default" and v["name"] in excluded) and (v["project"], v["name"]) not in shared]
+    emitted, out = set(), []
+    for i in sorted(instances, key=lambda i: (i["project"], i["name"])):
+        if any((p, n) in shared for dp, p, n in dependencies(i, projects) if dp == pool):
+            continue
+        for dpool, dproject, dname in dependencies(i, projects):
+            if dpool == pool and (dproject, dname) in custom and (dproject, dname) not in emitted:
+                emitted.add((dproject, dname))
+                out.append(("volume", dproject, dname))
+        out.append(("instance", i["project"], i["name"]))
+    out += [("volume", p, n) for p, n in sorted(custom) if (p, n) not in emitted]
+    return out
+
+
+def element(kind, project, name):
+    return "%s/%s.tar" % (project, name) if kind == "instance" else "%s/volumes/%s.tar" % (project, name)
+
+
+def run_tag(snapshot):
+    return next((t for t in snapshot.get("tags") or [] if RUN_TAG.fullmatch(t)), None)
+
+
+def committed(snapshots):
+    runs = {}
+    for s in snapshots:
+        if "manifest" in (s.get("tags") or []) and run_tag(s):
+            runs.setdefault(run_tag(s), []).append(s["id"])
+    return runs
+
+
+def previous(snapshots, run):
+    runs = committed(snapshots)
+    earlier = sorted(r for r in runs if r < run)
+    return runs[earlier[-1]][-1] if earlier else None
+
+
+def volume_entry(pool, project, name, snapshot):
+    return {"project": project, "pool": pool, "name": name, "path": "/" + element("volume", project, name), "snapshot": snapshot}
+
+
+def weekly_manifest(run, pool, fresh, items, instances, projects, prior, origin):
+    volumes, notes, instance_entries, later = {}, {}, [], []
+    prior = prior or {"instances": [], "volumes": []}
+    prior_instances = {(i["project"], i["name"]): i for i in prior["instances"]}
+    prior_volumes = {}
+    for v in prior["volumes"]:
+        prior_volumes.setdefault((v["project"], v["name"]), {})[v["snapshot"]] = v
+    shared = shared_volumes(instances, projects, pool)
+    add = lambda v: volumes.setdefault((v["project"], v["name"], v["snapshot"]), v)
+    for (p, n), users in sorted(shared.items()):
+        notes[element("volume", p, n)] = message("volume_shared", {"users": users})
+    for i in sorted(instances, key=lambda i: (i["project"], i["name"])):
+        own = element("instance", i["project"], i["name"])
+        deps = dependencies(i, projects)
+        conflicts = [message("volume_also_attached", {"volume": "%s/%s" % (p, n), "others": [u for u in shared[(p, n)] if u != "%s/%s" % (i["project"], i["name"])]}) for dp, p, n in deps if dp == pool and (p, n) in shared]
+        blocked = conflicts or [message("volume_not_exported", {"volume": "%s/%s/%s" % d}) for d in deps if d[0] != pool or element("volume", d[1], d[2]) not in fresh]
+        if own in fresh and not blocked:
+            needs = [volume_entry(pool, p, n, fresh[element("volume", p, n)]) for _, p, n in deps]
+            instance_entries.append({"project": i["project"], "name": i["name"], "path": "/" + own, "snapshot": fresh[own], "volumes": [{k: v[k] for k in ("project", "pool", "name", "snapshot")} for v in needs]})
+            for v in needs:
+                add(v)
+        else:
+            later.append((i, own, ([] if own in fresh or conflicts else [message("export_failed")]) + blocked))
+    for i, own, reasons in later:
+        kept = prior_instances.get((i["project"], i["name"]))
+        if not kept:
+            notes[own] = message("no_export", {"run": run, "causes": reasons})
+            continue
+        needs = []
+        for v in kept["volumes"]:
+            versions = prior_volumes.get((v["project"], v["name"]), {})
+            needs.append(versions.get(v["snapshot"]) if "snapshot" in v else next(iter(versions.values()), None) if len(versions) == 1 else None)
+        if not all(needs):
+            notes[own] = message("earlier_export_incomplete", {"run": run, "causes": reasons, "earlier": [origin.get(kept["snapshot"])]})
+            continue
+        instance_entries.append(dict(kept, volumes=[{k: v[k] for k in ("project", "pool", "name", "snapshot")} for v in needs]))
+        notes[own] = message("left_out_kept", {"run": run, "causes": reasons, "earlier": [origin.get(kept["snapshot"])]})
+        for v in needs:
+            add(v)
+            name = element("volume", v["project"], v["name"])
+            if name not in fresh:
+                notes.setdefault(name, message("volume_left_out_with", {"run": run, "instance": own, "earlier": [origin.get(v["snapshot"])]}))
+            elif fresh[name] != v["snapshot"] and not any(k[:2] == (v["project"], v["name"]) and k[2] == fresh[name] for k in volumes):
+                notes.setdefault(name, message("volume_exported_left_out_with", {"run": run, "instance": own, "earlier": [origin.get(v["snapshot"])]}))
+    for kind, project, name in items:
+        if kind != "volume" or any(k[:2] == (project, name) for k in volumes):
+            continue
+        own = element("volume", project, name)
+        if own in fresh:
+            add(volume_entry(pool, project, name, fresh[own]))
+        elif (project, name) in prior_volumes:
+            for v in prior_volumes[(project, name)].values():
+                add(v)
+            notes[own] = message("left_out_kept", {"run": run, "causes": [message("export_failed")], "earlier": [origin.get(sid) for sid in prior_volumes[(project, name)]]})
+        else:
+            notes[own] = message("no_export", {"run": run, "causes": [message("export_failed")]})
+    doc = {"mode": "weekly", "run": run, "volumes": [volumes[k] for k in sorted(volumes)], "instances": sorted(instance_entries, key=lambda i: (i["project"], i["name"]))}
+    return doc, notes
+
+
+def nightly_manifest(run, fresh, prior, origin):
+    doc, notes = {"mode": "nightly", "run": run}, {}
+    for name in NIGHTLY:
+        if name in fresh:
+            doc[name] = {"snapshot": fresh[name]}
+        elif name in (prior or {}):
+            doc[name] = prior[name]
+            notes[name] = message("nightly_left_out_kept", {"run": run, "earlier": [origin.get(prior[name]["snapshot"])]})
+        else:
+            notes[name] = message("nightly_no_export", {"run": run})
+    return doc, notes
+
+
+def referenced(doc):
+    if doc["mode"] == "weekly":
+        return [e["snapshot"] for k in ("volumes", "instances") for e in doc[k]] + [v["snapshot"] for i in doc["instances"] for v in i["volumes"] if "snapshot" in v]
+    return [doc[name]["snapshot"] for name in NIGHTLY if name in doc]
+
+
+def kept(snapshots, keep):
+    runs = committed(snapshots)
+    return [(r, sid) for r in sorted(runs)[-keep:] for sid in runs[r]]
+
+
+def forget(snapshots, manifests):
+    known = {s["id"] for s in snapshots}
+    keep = set()
+    for sid, doc in sorted(manifests.items()):
+        missing = [r for r in referenced(doc) if r not in known]
+        if missing:
+            raise MessageError(message("retention_missing_snapshots", {"snapshot": sid[:8], "run": doc["run"], "missing": [m[:8] for m in missing]}))
+        keep.add(sid)
+        keep.update(referenced(doc))
+    return [s["id"] for s in snapshots if s["id"] not in keep]
+
+
+class MessageError(Exception):
+    pass
+
+
+def listed(urls, name):
+    return any(u.split("?")[0].rsplit("/", 1)[-1] == name for u in urls)
+
+
+def busy(ops, prefix):
+    for o in ops.get("running") or []:
+        resources = o.get("resources") or {}
+        if "backups" in resources and any(u == prefix or u.startswith(prefix + "?") or u.startswith(prefix + "/") for urls in resources.values() for u in urls):
+            return True
+    return False
+
+
+def hashes(lines, listed):
+    seen, bad = set(), []
+    for line in lines:
+        digest, _, name = line.rstrip("\n").partition("  ")
+        seen.add(os.path.basename(name))
+        if os.path.basename(name) != digest:
+            bad.append(name)
+    return len(seen), bad, sorted(set(listed) - seen)
+
+
+def now_iso():
+    return datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def run_time(run):
+    return datetime.datetime.strptime(run, "run-%Y%m%dT%H%M%SZ").replace(tzinfo=datetime.timezone.utc).astimezone().isoformat(timespec="seconds")
+
+
+def write_json(path, doc):
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".tmp.")
+    with os.fdopen(fd, "w") as f:
+        json.dump(doc, f, indent=1)
+        f.write("\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.rename(tmp, path)
+
+
+CHECKS = ("structure", "remote_hash", "restore")
+
+
+def integrity(path, check, ok, m):
+    if check not in CHECKS or ok not in ("ok", "failed"):
+        raise ValueError("integrity %s %s: unknown check or result" % (check, ok))
+    doc = load(path) if os.path.exists(path) else {}
+    doc = {c: doc.get(c) for c in CHECKS}
+    doc[check] = dict(m, at=now_iso(), ok=ok == "ok")
+    write_json(path, doc)
+
+
+def describe(name, instances, projects, pool):
+    if name in NIGHTLY:
+        return {"kind": name, "group": "system", "label": name, "project": None}
+    project, rest = name.split("/", 1)
+    if rest.startswith("volumes/"):
+        volume = rest[len("volumes/"):-len(".tar")]
+        owners = [i["name"] for i in instances if any(d == (pool, project, volume) for d in dependencies(i, projects))]
+        kind, label, owner = "volume", volume, (owners[0] if len(owners) == 1 else None)
+    else:
+        kind, label = "instance", rest[: -len(".tar")]
+        owner = label
+    if project == "default":
+        return {"kind": kind, "group": "system", "label": label, "project": None}
+    return {"kind": kind, "group": "project", "label": label, "project": owner}
+
+
+def record(mode, run, rc, committed, pool, d):
+    path = lambda name: os.path.join(d, name)
+    rows = [line.rstrip("\n").split("\t") for line in open(path("items")) if line.strip()] if os.path.exists(path("items")) else []
+    fresh = {r[0]: r for r in rows}
+    failures = [json.loads(line) for line in open(path("failures")) if line.strip()] if os.path.exists(path("failures")) else []
+    deleted = {line.strip() for line in open(path("deleted"))} if os.path.exists(path("deleted")) else set()
+    manifest = load(path("manifest.json")) if committed == "1" else None
+    origin = {s["id"]: run_tag(s) for s in load(path("snapshots.json"))} if os.path.exists(path("snapshots.json")) else {}
+    instances = backed_up(load(path("instances.json"))) if os.path.exists(path("instances.json")) else []
+    projects = load(path("projects.json")) if os.path.exists(path("projects.json")) else []
+    if mode == "nightly":
+        names = list(NIGHTLY)
+    else:
+        names = {element(*t) for t in (tuple(line.split()) for line in open(path("targets")) if line.strip())} if os.path.exists(path("targets")) else set()
+        names |= {element("instance", i["project"], i["name"]) for i in instances} | deleted
+        names |= {element("volume", p, n) for p, n in shared_volumes(instances, projects, pool)}
+        names = sorted(names)
+    named = {}
+    if manifest:
+        if mode == "nightly":
+            named = {n: manifest[n]["snapshot"] for n in NIGHTLY if n in manifest}
+        else:
+            for e in manifest["volumes"] + manifest["instances"]:
+                if e["path"][1:] not in named or e["snapshot"] == (fresh.get(e["path"][1:]) or [None, None])[1]:
+                    named[e["path"][1:]] = e["snapshot"]
+    prefix = mode + ":"
+    elements = []
+    for name in names:
+        reasons = [{k: f[k] for k in ("code", "args", "diagnostic")} for f in failures if f["step"] == prefix + name]
+        row = fresh.get(name)
+        snapshot = named.get(name) if manifest else (row[1] if row else None)
+        if name in deleted:
+            state = "deleted"
+        elif manifest:
+            state = "missing" if snapshot is None else "committed" if row and row[1] == snapshot else "substitute"
+        else:
+            state = "exported" if row else "failed"
+        entry = {"element": name, "state": state, "snapshot": snapshot, "snapshot_run": origin.get(snapshot, run if row and snapshot == row[1] else None) if snapshot else None, "read_bytes": int(row[2]) if row else None, "added_bytes": int(row[3]) if row else None, "reasons": reasons}
+        entry.update(describe(name, instances, projects, pool))
+        elements.append(entry)
+    run_failures = [f for f in failures if (f["step"] == mode or f["step"].startswith(prefix)) and f["step"][len(prefix):] not in names]
+    return {"mode": mode, "run": run, "started": run_time(run), "finished": now_iso(), "outcome": "complete" if rc == "0" else "partial" if committed == "1" else "failed", "committed": committed == "1", "manifest": open(path("manifest-id")).read().strip() if committed == "1" else None, "elements": elements, "failures": run_failures}
+
+
+def report(state):
+    path = lambda name: os.path.join(state, name)
+    read = lambda name: load(path(name)) if os.path.exists(path(name)) else None
+    return {"generated": now_iso(), "modes": {m: {"latest": read("run-%s.json" % m), "committed": read("committed-%s.json" % m)} for m in ("nightly", "weekly")}, "integrity": read("integrity.json") or {c: None for c in CHECKS}}
+
+
+def write_manifest(mode, run, pool, d):
+    path = lambda name: os.path.join(d, name)
+    snapshots = load(path("snapshots.json"))
+    origin = {s["id"]: run_tag(s) for s in snapshots}
+    fresh = {r[0]: r[1] for r in (line.rstrip("\n").split("\t") for line in open(path("items")) if line.strip())}
+    prior = load(path("previous.json")) if os.path.exists(path("previous.json")) else None
+    if mode == "weekly":
+        deleted = {line.strip() for line in open(path("deleted"))} if os.path.exists(path("deleted")) else set()
+        items = [t for t in (tuple(line.split()) for line in open(path("targets")) if line.strip()) if element(*t) not in deleted]
+        instances = [i for i in backed_up(load(path("instances.json"))) if element("instance", i["project"], i["name"]) not in deleted]
+        doc, notes = weekly_manifest(run, pool, fresh, items, instances, load(path("projects.json")), prior, origin)
+    else:
+        doc, notes = nightly_manifest(run, fresh, prior, origin)
+    for name in sorted(notes):
+        append_failure(path("failures"), "%s:%s" % (mode, name), notes[name])
+        print("%s\t%s" % (name, render(notes[name])))
+    if not set(fresh.values()) & set(referenced(doc)):
+        return NO
+    with open(path("manifest.json"), "w") as f:
+        json.dump(doc, f, indent=1)
+        f.write("\n")
+    return 0
+
+
+def main(cmd, args):
+    if cmd == "summary":
+        line = summary(sys.stdin)
+        if line is None:
+            return 1
+        print(line)
+    elif cmd == "targets":
+        for kind, project, name in targets(load(args[0]), load(args[1]), load(args[2]), args[3], set(args[4:])):
+            print(kind, project, name)
+    elif cmd == "previous":
+        sid = previous(json.load(sys.stdin), args[0])
+        if sid:
+            print(sid)
+    elif cmd == "manifest":
+        return write_manifest(*args)
+    elif cmd == "kept":
+        for r, sid in kept(json.load(sys.stdin), int(args[0])):
+            print(r, sid)
+    elif cmd == "forget":
+        failures, step = args[0], args[1]
+        try:
+            print(" ".join(forget(load(args[2]), {os.path.basename(p)[: -len(".json")]: load(p) for p in args[3:]})))
+        except MessageError as error:
+            m = error.args[0]
+            append_failure(failures, step, m)
+            print(render(m))
+            return NO
+    elif cmd == "hashes":
+        failures, step, integrity_path = args[0], args[1], args[2]
+        files, bad, unhashed = hashes(sys.stdin, [line.strip() for line in open(args[3]) if line.strip()])
+        if bad or unhashed or not files:
+            m = message("hashes_mismatch", {"files": files, "differing": len(bad), "differing_names": bad[:10], "unhashed": len(unhashed), "unhashed_names": [u[:12] for u in unhashed[:10]]})
+            integrity(integrity_path, "remote_hash", "failed", m)
+            append_failure(failures, step, m)
+            print(render(m))
+            return NO
+        m = message("hashes_identical", {"files": files})
+        integrity(integrity_path, "remote_hash", "ok", m)
+        print(render(m))
+    elif cmd == "fail":
+        failures, step, code = args[0], args[1], args[2]
+        m = parse_message(code, args[3:])
+        append_failure(failures, step, m)
+        print(render(m))
+    elif cmd == "render":
+        print(render(parse_message(args[0], args[1:])))
+    elif cmd == "integrity":
+        path, check, ok, code = args[:4]
+        m = parse_message(code, args[4:])
+        integrity(path, check, ok, m)
+        print(render(m))
+    elif cmd == "record":
+        mode, run, rc, committed, pool, d, out = args
+        write_json(out, record(mode, run, rc, committed, pool, d))
+    elif cmd == "report":
+        write_json(args[1], report(args[0]))
+    elif cmd == "listed":
+        return 0 if listed(json.load(sys.stdin), args[0]) else NO
+    elif cmd == "busy":
+        data = sys.stdin.read().strip()
+        try:
+            ops = json.loads(data) if data else {}
+        except ValueError:
+            print("unreadable Incus operations list", file=sys.stderr)
+            return 2
+        return 0 if busy(ops, args[0]) else NO
+    elif cmd == "backups":
+        print(" ".join(u.rsplit("/", 1)[1] for u in json.load(sys.stdin)))
+    else:
+        print("usage: worker-backup-helper summary|targets|previous|manifest|kept|forget|hashes|fail|render|integrity|record|report|listed|busy|backups ...", file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1], sys.argv[2:]))
+    except Exception:
+        traceback.print_exc()
+        sys.exit(2)

@@ -1,0 +1,72 @@
+#!/usr/bin/env python3
+import html, json, subprocess, sys
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, "/opt/worker/signoz")
+import signoz_api
+
+CHANNEL = "email"
+TEST_SUBJECT = "worker-refresh: SigNoz alert channel test, nothing to do"
+TEST_BODY = "This is not an alert. signoz-health channel-test sends this mail at each full worker-refresh run through the SigNoz email channel, the same path as real SigNoz alerts: receiving it proves that alert mails reach this address. Nothing to do."
+HEALTHY_STATES = {"inactive", "pending", "firing"}
+
+
+def matches(stored, expected):
+    if isinstance(expected, dict):
+        return isinstance(stored, dict) and all(k in stored and matches(stored[k], v) for k, v in expected.items()) and not any(stored[k] for k in stored if k not in expected)
+    if isinstance(expected, list):
+        return isinstance(stored, list) and len(stored) == len(expected) and all(matches(a, b) for a, b in zip(stored, expected))
+    return stored == expected
+
+
+def rules(client):
+    problems = []
+    expected = json.loads(subprocess.run(["/opt/worker/signoz/alerts.sh", "rules"], capture_output=True, text=True, check=True).stdout)
+    listed = {r["alert"]: r for r in client.call("/api/v1/rules")["data"]["rules"]}
+    for name in sorted(set(listed) - set(expected)):
+        problems.append(f"rule '{name}' in SigNoz is not a production rule of alerts.sh")
+    for name, want in expected.items():
+        if name not in listed:
+            problems.append(f"rule '{name}' missing from SigNoz")
+            continue
+        stored = client.call(f"/api/v1/rules/{listed[name]['id']}")["data"]
+        changed = sorted(k for k, v in want.items() if not matches(stored.get(k), v))
+        if changed:
+            problems.append(f"rule '{name}' stored in SigNoz differs from alerts.sh on {changed}")
+        if listed[name].get("disabled"):
+            problems.append(f"rule '{name}' disabled")
+        elif listed[name].get("state") not in HEALTHY_STATES:
+            problems.append(f"rule '{name}' in state {listed[name].get('state')!r}")
+        queries = [q["spec"]["query"] for q in stored.get("condition", {}).get("compositeQuery", {}).get("queries", []) if isinstance(q.get("spec", {}).get("query"), str)]
+        if not queries:
+            problems.append(f"rule '{name}' stored without a SQL query")
+        for query in queries:
+            run = subprocess.run(["/usr/local/sbin/signoz-sql", "--format", "Null"], input=query, capture_output=True, text=True)
+            if run.returncode != 0:
+                problems.append(f"stored query of rule '{name}' fails: {run.stderr.strip()[-300:]}")
+    return problems
+
+
+def channel_test(client):
+    found = [c for c in client.call("/api/v1/channels")["data"] if c["name"] == CHANNEL]
+    if len(found) != 1:
+        return [f"{len(found)} SigNoz channels named {CHANNEL}, expected 1"]
+    receiver = json.loads(found[0]["data"])
+    configs = receiver.get("email_configs")
+    if not isinstance(configs, list) or len(configs) != 1 or not isinstance(configs[0], dict):
+        return [f"SigNoz channel {CHANNEL} holds no single email config"]
+    configs[0].update(headers={"Subject": TEST_SUBJECT}, text=TEST_BODY, html=f"<p>{html.escape(TEST_BODY)}</p>")
+    client.call("/api/v1/channels/test", receiver)
+    return []
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] not in (["rules"], ["channel-test"]):
+        sys.exit("usage: signoz-health rules|channel-test")
+    try:
+        problems = (rules if sys.argv[1] == "rules" else channel_test)(signoz_api.Client())
+    except (signoz_api.ApiError, subprocess.CalledProcessError, ValueError) as error:
+        problems = [f"signoz-health {sys.argv[1]}: {error}"]
+    for problem in problems:
+        print(problem)
+    sys.exit(1 if problems else 0)

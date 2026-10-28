@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+import json
+import os
+import re
+import unittest
+import urllib.request
+
+path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "signoz-import-dashboards.sh")
+source = open(path).read()
+module = source[source.index("<<'PY'\n") + 7:source.index('sys.dont_write_bytecode = True')]
+ns = {}
+exec(module, ns)
+
+
+def fetch(repo_path):
+    with urllib.request.urlopen(ns["REPO"] + repo_path, timeout=30) as response:
+        return json.load(response)
+
+
+def adapted(repo_path):
+    for path_, name, tags, adapt in ns["DASHBOARDS"]:
+        if path_ == repo_path:
+            dashboard = fetch(repo_path)
+            if adapt:
+                adapt(dashboard)
+            return dashboard
+    raise KeyError(repo_path)
+
+
+def builder_filters(dashboard):
+    return [spec.get("filter", {}).get("expression", "") for spec in ns["queries"](dashboard, ns["builder"])]
+
+
+class Dashboards(unittest.TestCase):
+    def test_uniform_titles_and_tags(self):
+        titles = [name for _, name, _, _ in ns["DASHBOARDS"]]
+        self.assertEqual(titles, ["Hosts", "Claude Code", "Codex"])
+        for _, name, tags, _ in ns["DASHBOARDS"]:
+            self.assertTrue(tags, name)
+            self.assertFalse(name.lower().endswith("metrics"), name)
+
+    def test_agent_dashboards_scoped_to_their_agent_and_project(self):
+        for repo_path, agent in (("claude-code/claude-code-dashboard.json", "claude"), ("codex/codex-dashboard.json", "codex")):
+            dashboard = adapted(repo_path)
+            self.assertEqual([v["spec"]["name"] for v in dashboard["spec"]["variables"]], ["project"])
+            self.assertEqual(dashboard["spec"]["variables"][0]["spec"]["plugin"]["spec"]["name"], "host.name")
+            filters = builder_filters(dashboard)
+            self.assertTrue(filters, repo_path)
+            for expression in filters:
+                self.assertTrue(expression.startswith(f"host.name IN $project AND service.name LIKE 'project:%:{agent}'"), expression)
+                self.assertNotIn("$service_name", expression)
+                self.assertEqual(expression.count("("), expression.count(")"), expression)
+            self.assertNotIn("$service_name", json.dumps(dashboard))
+            for spec in ns["queries"](dashboard, ns["clickhouse"]):
+                self.assertIn(f"resource_attrs['service.name'] LIKE 'project:%:{agent}'", spec["query"])
+                self.assertIn("{{.project}}", spec["query"])
+                self.assertNotIn("{{.service_name}}", spec["query"])
+
+    def test_hosts_dashboard_gains_the_refresh_status_panel(self):
+        dashboard = adapted("hostmetrics/hostmetrics.json")
+        panel = dashboard["spec"]["panels"][ns["REFRESH_PANEL"]]
+        self.assertEqual(panel["spec"]["plugin"]["kind"], "signoz/TablePanel")
+        query = panel["spec"]["queries"][0]["spec"]["plugin"]
+        self.assertEqual(query["kind"], "signoz/ClickHouseSQL")
+        for needle in ("worker.refresh.report_age", "worker.refresh.last_success_age", "resource_attrs['worker.origin'] = 'host'", "GROUP BY report"):
+            self.assertIn(needle, query["spec"]["query"])
+        self.assertNotIn("now()", query["spec"]["query"])
+        self.assertEqual(query["spec"]["query"].count("{{.start_timestamp_ms}}"), 4)
+        self.assertEqual(query["spec"]["query"].count("{{.end_timestamp_ms}}"), 4)
+        refs = [item["content"]["$ref"] for layout in dashboard["spec"]["layouts"] for item in layout["spec"]["items"]]
+        self.assertIn("#/spec/panels/" + ns["REFRESH_PANEL"], refs)
+        self.assertTrue(all(ref.split("/")[-1] in dashboard["spec"]["panels"] for ref in refs))
+
+    def test_composite_queries_scoped(self):
+        for repo_path in ("claude-code/claude-code-dashboard.json", "codex/codex-dashboard.json"):
+            dashboard = adapted(repo_path)
+            inner = [q["spec"] for c in ns["queries"](dashboard, lambda n: n.get("kind") == "signoz/CompositeQuery") for q in c["queries"] if q.get("type") == "builder_query"]
+            self.assertTrue(inner, repo_path)
+            for spec in inner:
+                self.assertTrue(spec["filter"]["expression"].startswith("host.name IN $project AND service.name LIKE 'project:%:"), spec["filter"])
+
+    def test_codex_keeps_upstream_conditions(self):
+        filters = builder_filters(adapted("codex/codex-dashboard.json"))
+        for condition in ("model EXISTS", "tool_name EXISTS", "duration_ms EXISTS", "user.email  EXISTS"):
+            self.assertTrue(any(f"({condition})" in f for f in filters), condition)
+
+    def test_claude_sql_scope_is_inside_where(self):
+        for spec in ns["queries"](adapted("claude-code/claude-code-dashboard.json"), ns["clickhouse"]):
+            self.assertRegex(spec["query"], re.compile(r" WHERE fingerprint IN \(SELECT fingerprint FROM signoz_metrics\.distributed_time_series_v4 WHERE .*\) AND "))
+
+    def test_claude_sql_scope_filters_metric_and_time(self):
+        for spec in ns["queries"](adapted("claude-code/claude-code-dashboard.json"), ns["clickhouse"]):
+            scope = spec["query"].split(" WHERE fingerprint IN (", 1)[1]
+            self.assertIn("metric_name LIKE 'claude_code.%'", scope)
+            self.assertIn("unix_milli >= intDiv({{.start_timestamp_ms}}, 3600000) * 3600000 AND unix_milli <= {{.end_timestamp_ms}}", scope)
+
+    def test_all_value_substitution(self):
+        def render(query, value):
+            return query.replace("{{.project}}", value).replace("{{.start_timestamp_ms}}", "0").replace("{{.end_timestamp_ms}}", "1")
+        pattern = re.compile(r"\(has\(arrayFlatten\(\[(.*?)\]\), '__all__'\) OR has\(arrayFlatten\(\[(.*?)\]\), resource_attrs\['host.name'\]\)\)")
+        for spec in ns["queries"](adapted("claude-code/claude-code-dashboard.json"), ns["clickhouse"]):
+            for value, all_selected in (("'__all__'", True), ("['__all__']", True), ("'p1'", False), ("['p1', 'p2']", False)):
+                rendered = render(spec["query"], value)
+                self.assertNotIn("{{", rendered)
+                match = pattern.search(rendered)
+                self.assertIsNotNone(match, rendered[:200])
+                values = [v.strip(" '[]") for v in match.group(1).split(",")]
+                self.assertEqual("__all__" in values, all_selected)
+                self.assertEqual(match.group(1), match.group(2))
+
+    def test_hosts_untouched(self):
+        dashboard = adapted("hostmetrics/hostmetrics.json")
+        self.assertEqual([v["spec"]["name"] for v in dashboard["spec"]["variables"]], ["host.name"])
+
+
+if __name__ == "__main__":
+    unittest.main()

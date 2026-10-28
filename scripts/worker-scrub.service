@@ -1,0 +1,8 @@
+[Unit]
+Description=Scrub the btrfs pool (checksums of every block), result in /var/lib/worker-scrub/last.json
+After=incus.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/worker-scrub
+TimeoutStartSec=8h

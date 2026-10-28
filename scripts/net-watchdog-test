@@ -1,0 +1,178 @@
+#!/usr/bin/env bash
+set -uo pipefail
+
+if [ "${1:-}" != inside ]; then
+  [ $# -eq 0 ] || { echo "usage: net-watchdog-test (on the host, from a directory holding net-watchdog, worker-secret and net-watchdog-test)" >&2; exit 2; }
+  dir=$(cd "$(dirname "$0")" && pwd)
+  name=$(/usr/local/sbin/worker-throwaway launch t-nwd $$ --memory 1GiB) || exit 1
+  trap '/usr/local/sbin/worker-throwaway drop "$name" || { echo "FAIL: $name not deleted or its SigNoz or Langfuse data not purged" >&2; exit 1; }' EXIT
+  incus --project projects exec "$name" -- mkdir -p /root/test </dev/null || exit 1
+  incus --project projects file push --quiet --mode 0755 "$dir/net-watchdog" "$name/usr/local/sbin/net-watchdog" </dev/null &&
+    incus --project projects file push --quiet --mode 0700 "$dir/worker-secret" "$name/usr/local/sbin/worker-secret" </dev/null &&
+    incus --project projects file push --quiet --mode 0755 "$dir/net-watchdog-test" "$name/root/test/net-watchdog-test" </dev/null || exit 1
+  incus --project projects exec "$name" -- /root/test/net-watchdog-test inside </dev/null
+  status=$?
+  exit "$status"
+fi
+
+systemd-detect-virt -cq 2>/dev/null && case $(hostname) in t-nwd-*) true ;; *) false ;; esac || { echo "net-watchdog-test inside: refused, this is not a t-nwd-* throwaway container ($(hostname))" >&2; exit 2; }
+D=/root/nwd
+F=/root/fake
+UP=icmp:127.0.0.1
+DOWN=icmp:192.0.2.1
+passed=0
+failed=0
+ok() { if "$@"; then passed=$((passed + 1)); else failed=$((failed + 1)); echo "FAIL: $*" >&2; fi; }
+has() { grep -Eq -- "$1" "$2"; }
+lacks() { ! grep -Eq -- "$1" "$2"; }
+mails() { grep -c '^SUBJECT ' $F/notify.log; }
+wd() { /usr/local/sbin/net-watchdog --simulate $D "$@"; }
+back() { awk -F= -v s="$1" 'BEGIN { OFS = "=" } $1 ~ /^(failing_since|last_failing|bounced_at|reloaded_at)$/ && $2 != "" { $2 -= s } { print }' $D/state >$D/state.t && mv $D/state.t $D/state; }
+fresh() { rm -rf $D; : >$F/notify.log; echo 0 >$F/notify.exit; }
+
+install -d -m 700 /etc/worker $F
+SITE=$(sed -n 's/^SITE_ENV=//p' /usr/local/sbin/worker-secret)
+printf '%s\n' NET_IFACE=eth9 NET_DRIVER=fakedrv >"$SITE"
+cat >/usr/local/sbin/worker-notify <<'EOF'
+#!/bin/sh
+code=$(cat /root/fake/notify.exit)
+[ "$code" = 1 ] && exit 1
+{ echo "SUBJECT $1"; cat; } >>/root/fake/notify.log
+echo "id-$$ resend-$$"
+exit "$code"
+EOF
+chmod 755 /usr/local/sbin/worker-notify
+
+echo "== single failed check (blip): no mail"
+fresh
+wd $DOWN
+wd $UP
+ok [ "$(mails)" -eq 0 ]
+ok [ ! -e $D/state ]
+
+echo "== outage seen for more than 1 min: one mail after the network is back, none during"
+fresh
+wd $DOWN
+back 61
+wd $DOWN
+ok [ "$(mails)" -eq 0 ]
+back 30
+wd $UP
+ok [ "$(mails)" -eq 1 ]
+ok has "^SUBJECT net-watchdog: network outage of 1 min [0-9]{2} s, back at [0-9]{2}:[0-9]{2} \(simulation\)$" $F/notify.log
+ok has "all targets unreachable" $F/notify.log
+ok [ ! -e $D/state ] && ok [ ! -e $D/outage.log ]
+ok [ -z "$(ls $D/incident.* 2>/dev/null)" ]
+
+echo "== two failing checks less than 60 s apart by the clock still count as more than a minute"
+fresh
+wd $DOWN
+back 55
+wd $DOWN
+wd $UP
+ok [ "$(mails)" -eq 1 ]
+
+echo "== long outage with link bounce and two driver reloads: two mails once back"
+fresh
+wd $DOWN
+back 1200
+wd $DOWN
+ok has "dry run, not executed: ifdown --force eth9" $D/actions.log
+back 300
+wd $DOWN
+ok has "reloading driver fakedrv \(reload 1" $D/actions.log
+back 1800
+wd $DOWN
+ok [ "$(grep -c 'reloading driver' $D/actions.log)" -eq 1 ]
+back 1800
+wd $DOWN
+ok has "reloading driver fakedrv \(reload 2" $D/actions.log
+ok [ "$(mails)" -eq 0 ]
+wd $UP
+ok [ "$(mails)" -eq 2 ]
+ok has "^SUBJECT net-watchdog: network outage of 1 h 2[5-6] min, back at" $F/notify.log
+ok has "^SUBJECT net-watchdog: interface eth9 restarted during the outage: link eth9 bounced at [0-9:]{5}, driver fakedrv reloaded 2 time\(s\), last at [0-9:]{5} \(simulation\)$" $F/notify.log
+ok has "dry run, not executed: modprobe -r fakedrv" $F/notify.log
+wd $UP
+ok [ "$(mails)" -eq 2 ]
+
+echo "== host restarted during an outage: mail kept until the network is back"
+fresh
+wd $DOWN
+back 120
+wd $DOWN
+sed -i 's/^boot_id=.*/boot_id=00000000-0000-0000-0000-000000000000/' $D/state
+wd $DOWN
+ok [ "$(mails)" -eq 0 ]
+ok [ -n "$(ls $D/incident.*.outage 2>/dev/null)" ]
+wd $UP
+ok [ "$(mails)" -eq 1 ]
+ok has "^SUBJECT net-watchdog: network outage of at least 2 min 0[0-9] s from [0-9:]{5}, host restarted before the network came back \(simulation\)$" $F/notify.log
+
+echo "== worker-notify unable to queue: incident kept and handed over at the next check"
+fresh
+wd $DOWN
+back 90
+wd $DOWN
+echo 1 >$F/notify.exit
+wd $UP
+ok [ "$(mails)" -eq 0 ]
+ok [ -n "$(ls $D/incident.* 2>/dev/null)" ]
+echo 3 >$F/notify.exit
+wd $UP
+ok [ "$(mails)" -eq 1 ]
+ok [ -z "$(ls $D/incident.* 2>/dev/null)" ]
+ok has "not yet accepted by Resend" $D/actions.log
+
+echo "== state impossible to write: no link bounce nor driver reload"
+fresh
+wd $DOWN
+back 1200
+mkdir $D/state.tmp
+wd $DOWN
+ok [ $? -eq 1 ]
+ok has "state not written to $D/state, link bounce skipped" $D/actions.log
+ok lacks "dry run, not executed: ifdown" $D/actions.log
+rmdir $D/state.tmp
+
+echo "== site value missing: explicit error, nothing done"
+fresh
+printf '%s\n' NET_IFACE=eth9 >"$SITE"
+wd $DOWN 2>$F/err
+ok [ $? -eq 1 ]
+ok has "NET_DRIVER missing, empty or set more than once in $SITE" $F/err
+ok [ ! -e $D/state ]
+printf '%s\n' NET_IFACE=eth9 NET_DRIVER=fakedrv NET_IFACE=eth8 >"$SITE"
+wd $DOWN 2>$F/err
+ok [ $? -eq 1 ]
+ok has "NET_IFACE missing, empty or set more than once" $F/err
+
+cp /usr/local/sbin/worker-secret $F/worker-secret.saved
+sed -i '/^SITE_ENV=/d' /usr/local/sbin/worker-secret
+fresh
+wd $DOWN 2>$F/err
+ok [ $? -eq 1 ]
+ok has "no SITE_ENV in /usr/local/sbin/worker-secret" $F/err
+ok [ ! -e $D/state ]
+cp $F/worker-secret.saved /usr/local/sbin/worker-secret
+
+echo "== outage report impossible to write: outage kept open, mail written at the next check"
+fresh
+printf '%s\n' NET_IFACE=eth9 NET_DRIVER=fakedrv >"$SITE"
+wd $DOWN
+back 61
+wd $DOWN
+mv $D/outage.log $D/outage.saved
+mkdir $D/outage.log
+wd $UP 2>/dev/null
+ok [ $? -eq 1 ]
+ok [ -e $D/state ]
+ok [ "$(mails)" -eq 0 ]
+rmdir $D/outage.log
+mv $D/outage.saved $D/outage.log
+wd $UP
+ok [ "$(mails)" -eq 1 ]
+ok [ ! -e $D/state ]
+
+echo "passed $passed, failed $failed"
+[ "$failed" -eq 0 ] || { cat $D/actions.log $F/notify.log 2>/dev/null; exit 1; }

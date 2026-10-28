@@ -1,0 +1,1484 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+trap 'exit 1' ERR
+
+EXIT_FAILURE=1
+EXIT_USAGE=64
+EXIT_TRACKING_BROKEN=74
+EXIT_LOCK_BUSY=75
+EXIT_AGENT_BUSY=76
+STATUS_IDLE=0
+STATUS_BUSY=10
+STATUS_BROKEN=11
+LOCK=/run/worker.lock
+LOCK_WAIT=600
+NODE_MAJOR=24
+DEV=dev
+DEV_HOME=/home/dev
+DEV_UNITS=$DEV_HOME/.config/systemd/user
+DEVTOOLS=http://127.0.0.1:9222/json/version
+DEVTOOLS_WAIT=60
+HAPPIER_UNIT=happier-daemon.default.service
+REMOTE_CONTROL_UNIT=claude-remote-control.service
+VNC_PASSWORD=$DEV_HOME/.config/tigervnc/password
+CHROME_PROFILE=$DEV_HOME/.config/agent-chrome
+WEBSOCKIFY=/opt/websockify
+WEBSOCKIFY_VERSION='import importlib.metadata; print(importlib.metadata.version("websockify"))'
+VNC_PORT=6080
+VNC_DISPLAY_PORT=5901
+VNC_WS_PATH=/vnc-ws
+VNC_WS_SOCKET=agent-vnc-ws.sock
+VNC_SOCKET=agent-vnc.sock
+TAILSCALED_SOCKET=/var/run/tailscale/tailscaled.sock
+PG_CLIENT_MAJOR=18
+KEYRINGS=/usr/share/keyrings
+APT_SOURCES=/etc/apt/sources.list.d
+APT_PINS=/etc/apt/preferences.d
+REPOSITORY_FIELDS=(repo_name repo_key repo_key_url repo_fingerprint repo_uri repo_suite repo_component repo_packages repo_track repo_family)
+APT_REPOSITORIES=(
+  "pgdg|postgresql|https://www.postgresql.org/media/keys/ACCC4CF8.asc|B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8|https://apt.postgresql.org/pub/repos/apt|noble-pgdg|main|postgresql-client-$PG_CLIENT_MAJOR|$PG_CLIENT_MAJOR.*|"
+  "redis|redis|https://packages.redis.io/gpg|54318FA4052D1E61A6B6F7BB5F4349D6BF53AA0C|https://packages.redis.io/deb|noble|main|redis-tools|6:8.*|redis redis-sentinel redis-server redis-tools"
+  "kitware|kitware|https://apt.kitware.com/keys/kitware-archive-latest.asc|4DBEBE3EEC96E7B8C6EC5BE99E92FDC6C5B9BA75|https://apt.kitware.com/ubuntu|noble|main|cmake cmake-data|4.*|cmake cmake-data cmake-curses-gui cmake-qt-gui cmake-doc"
+  "mysql|mysql|https://repo.mysql.com/RPM-GPG-KEY-mysql-2025|BCA43417C3B485DD128EC6D4B7B3B788A8D3785C|https://repo.mysql.com/apt/ubuntu|noble|mysql-8.4-lts|mysql-client|8.4.*|mysql-client mysql-server mysql-common mysql-community-client mysql-community-client-core mysql-community-client-plugins mysql-community-server mysql-community-server-core mysql-community-server-debug mysql-community-test mysql-community-test-debug mysql-testsuite mysql-router mysql-router-community mysql-shell"
+)
+LOCK_TIMEOUT=300
+LANGFUSE_CLIENT_KEY=set-by-the-admin-ingress
+GOOGLE_SIGNING_KEY=EB4C1BFD4F042F6DDDCCEC917721F63BD38B4796
+GOOGLE_SIGNING_KEY_URL=https://dl.google.com/linux/linux_signing_key.pub
+COMPOSER_KEY_SHA256=d8f3e350437bf3b5342dbf046064ebd1f017ebc720955433194360a01cfd074f
+BUN_SIGNING_KEY=mDMEY9GQFhYJKwYBBAHaRw8BAQdAkppAqaXl0RkROz6NfdvlwYd2UuUVfHLk2NNYIzEdnT+0GVJvYm9idW4gPHJvYm9idW5Ab3Zlbi5zaD6IkwQTFgoAOxYhBPPcwIqFcsB0mz4YiI6rTUCnsitZBQJj0ZAWAhsDBQsJCAcCAiICBhUKCQgLAgQWAgMBAh4HAheAAAoJEI6rTUCnsitZ96UBAMvwCLD6Ud1RZkpvvnGUU+idHt2hcNmYU2d0XxDIHQ0rAQCA9VFOtjZefQkfhDzgIgnEEdSFXaMiyY+D+LP8awNMCrg4BGPRkBYSCisGAQQBl1UBBQEBB0BpfePYSOEx8PihYkNXjlK5YT89CGHjEK5etleaB9i6OwMBCAeIeAQYFgoAIBYhBPPcwIqFcsB0mz4YiI6rTUCnsitZBQJj0ZAWAhsMAAoJEI6rTUCnsitZvhAA/j4SQxOCLheRG86A2181WAP4qLS1qxSw+fCf28DgiPfbAQCL0kcel+M9qbRIlMnwn6TwlQgN9w1qqlSnA9CbKXT9Aw==
+GO_ROOT=/usr/local/go
+UBUNTU_TOOLS=(sqlite3 ninja-build pkgconf ffmpeg imagemagick php8.3-cli php8.3-mbstring php8.3-xml php8.3-curl php8.3-zip php8.3-intl php8.3-bcmath php8.3-gd php8.3-sqlite3 php8.3-mysql php8.3-pgsql openjdk-25-jdk-headless)
+TWG_INSTALLER=https://teamwork-graph.atlassian.com/cli/install
+TWG_WRAPPER=$DEV_HOME/.local/bin/twg
+TWG_BINARY=$DEV_HOME/.local/lib/twg/twg
+M365_CONFIG=$DEV_HOME/.config/configstore/cli-m365-config.json
+VERSIONS=/var/lib/worker-tools/versions.json
+PRODUCT_VERSION=/usr/local/lib/worker/VERSION
+CLI_PATH=/usr/local/sbin/worker
+ALIAS_PATH=/usr/local/sbin/rw
+FETCH_BUDGET=1500
+NOTICE=worker-notice:
+RELEASES=(
+  "otelcol|github:open-telemetry/opentelemetry-collector-releases|^v[0-9]+\.[0-9]+\.[0-9]+$"
+  "bun|github:oven-sh/bun|^bun-v[0-9]+\.[0-9]+\.[0-9]+$"
+  "supabase|github:supabase/cli|^v[0-9]+\.[0-9]+\.[0-9]+$"
+  "fnm|github:Schniz/fnm|^v[0-9]+\.[0-9]+\.[0-9]+$"
+  "happier|npm:@happier-dev/cli|^[0-9]+\.[0-9]+\.[0-9]+$"
+  "foundry|github:SigNoz/foundry|^v[0-9]+\.[0-9]+\.[0-9]+$"
+  "twg|installer:$TWG_INSTALLER|^[0-9]+\.[0-9]+\.[0-9]+\$"
+  "uv|github:astral-sh/uv|^[0-9]+\.[0-9]+\.[0-9]+$"
+  "deno|github:denoland/deno|^v[0-9]+\.[0-9]+\.[0-9]+$"
+  "yq|github:mikefarah/yq|^v[0-9]+\.[0-9]+\.[0-9]+$"
+  "go|go:https://go.dev/dl/?mode=json|^go[0-9]+\.[0-9]+(\.[0-9]+)?$"
+  "composer|composer:https://getcomposer.org/versions|^[0-9]+\.[0-9]+\.[0-9]+$"
+  "corepack|npm:corepack|^[0-9]+\.[0-9]+\.[0-9]+$"
+  "rustup|rustup:https://static.rust-lang.org/rustup/release-stable.toml|^[0-9]+\.[0-9]+\.[0-9]+$"
+  "rust|rust:https://static.rust-lang.org/dist/channel-rust-stable.toml|^[0-9]+\.[0-9]+\.[0-9]+$"
+  "shellcheck|github:koalaman/shellcheck|^v[0-9]+\.[0-9]+\.[0-9]+$"
+)
+RELAY_URL_PATTERN=^https://[a-z0-9-]+[.][a-z0-9.-]*[a-z0-9]$
+GITHUB_TOKEN_PATTERN='^github_pat_[A-Za-z0-9_]{40,}$'
+declare -A RELEASE=()
+TOOLS=(
+  "Node.js|node --version"
+  "npm|npm --version"
+  "fnm|fnm --version"
+  "Claude Code|claude --version"
+  "Codex|codex --version"
+  "Happier|happier --version"
+  "GitHub CLI|gh --version"
+  "Vercel CLI|vercel --version"
+  "Supabase CLI|supabase --version"
+  "AWS CLI|aws --version"
+  "Bun|bun --version"
+  'PM2|jq -r .version "$HOME/.npm-global/lib/node_modules/pm2/package.json"'
+  "Portless|portless --version"
+  "TWG|twg --version"
+  "agent-browser|agent-browser --version"
+  "Google Workspace CLI|gws --version"
+  "CLI for Microsoft 365|m365 version"
+  "EAS CLI|eas --version"
+  "Corepack|corepack --version"
+  "uv|uv --version"
+  "Deno|deno --version"
+  "Go|go version"
+  "Rust|rustc --version"
+  "PHP|php --version"
+  "Composer|composer --version"
+  "Java|java -version"
+  "PostgreSQL client|psql --version"
+  "MySQL client|mysql --version"
+  "SQLite|sqlite3 --version"
+  "redis-cli|redis-cli --version"
+  "CMake|cmake --version"
+  "Ninja|ninja --version"
+  "pkg-config|pkg-config --version"
+  "yq|yq --version"
+  "ShellCheck|shellcheck --version"
+  "FFmpeg|ffmpeg -version"
+  "ImageMagick|convert -version"
+  "Python|python3 --version"
+  "Git|git --version"
+  "Docker|docker --version"
+  "Google Chrome|google-chrome-stable --version"
+  "TigerVNC|Xtigervnc -version"
+  "websockify|$WEBSOCKIFY/bin/python -c '$WEBSOCKIFY_VERSION'"
+  "Tailscale|tailscale version"
+  "OpenTelemetry Collector|otelcol-contrib --version"
+)
+HOOKS=(
+  "claude|UserPromptSubmit||/usr/local/bin/agent-turn start claude|5|"
+  "claude|PreToolUse|*|/usr/local/bin/agent-turn touch claude|5|"
+  "claude|PostToolUse|*|/usr/local/bin/agent-turn touch claude|5|"
+  "claude|Stop||/usr/local/bin/agent-turn stop claude|5|"
+  "claude|StopFailure||/usr/local/bin/agent-turn end claude|5|"
+  "claude|SessionEnd||/usr/local/bin/agent-turn end claude|5|"
+  "codex|UserPromptSubmit||/usr/local/bin/agent-turn start codex|5|"
+  "codex|PreToolUse||/usr/local/bin/agent-turn touch codex|5|"
+  "codex|PostToolUse||/usr/local/bin/agent-turn touch codex|5|"
+  "codex|Stop||/usr/local/bin/agent-turn stop codex|5|"
+  "codex|Interrupt||/usr/local/bin/agent-turn stop codex|3|"
+  "codex|SessionEnd||/usr/local/bin/agent-turn end codex|3|"
+  "codex|Stop||/usr/local/bin/codex-langfuse-hook|30|Uploading Codex trace to Langfuse"
+)
+SYSTEM_FILES=(
+  "/etc/claude-code/managed-settings.json 644"
+  "/etc/claude-code/CLAUDE.md 644"
+  "/etc/codex/config.toml 644"
+  "/etc/codex/requirements.toml 644"
+  "/etc/codex/managed_config.toml 644"
+  "/usr/local/bin/agent-turn 755"
+  "/usr/local/bin/codex-langfuse-hook 755"
+  "/usr/local/bin/agent-vnc 755"
+  "/etc/profile.d/worker-repo.sh 644"
+  "/etc/opt/chrome/policies/managed/worker.json 644"
+  "/etc/environment 644"
+)
+DEV_PATH=(.npm-global/bin .bun/bin go/bin .cargo/bin .deno/bin .local/bin .local/share/fnm)
+NODE_DEFAULT_BIN=.local/share/fnm/aliases/default/bin
+SKEL_PROFILE=/etc/skel/.profile
+PROFILE_BASHRC='[ -z "${BASH_VERSION-}" ] || . "$HOME/.bashrc"'
+SKEL_PATH_COMMENT="# set PATH so it includes user's private bin if it exists"
+SKEL_PATH_BLOCKS=('if [ -d "$HOME/bin" ] ; then|    PATH="$HOME/bin:$PATH"|fi' 'if [ -d "$HOME/.local/bin" ] ; then|    PATH="$HOME/.local/bin:$PATH"|fi')
+PATH_DROPINS=("$DEV_UNITS/$HAPPIER_UNIT.d/10-path.conf" "$DEV_UNITS/$REMOTE_CONTROL_UNIT.d/10-path.conf")
+BROWSER_UNITS=(agent-vnc.service agent-chrome.service agent-vnc-bridge.service)
+TAILSCALE_NO_LOGS=/etc/systemd/system/tailscaled.service.d/10-no-logs.conf
+VENDOR_TIMERS=(motd-news.timer)
+
+usage() {
+  echo "usage: worker --version | worker releases | worker update project|agents|admin|fnm (manifest of worker releases, GitHub token and, for project and agents, Happier relay URL on stdin) | worker browser on|off|reset | worker agent-status | worker check | worker versions | worker exit-codes | worker fetch <url> <file> | worker login twg" >&2
+  exit "$EXIT_USAGE"
+}
+
+notice() { echo "$NOTICE $*"; }
+die() { echo "worker: $*" >&2; exit "$EXIT_FAILURE"; }
+user_systemctl() { systemctl --machine="$DEV@" --user "$@"; }
+devtools_up() { timeout "$DEVTOOLS_WAIT" sh -c 'until curl -fs -o /dev/null "$1"; do sleep 1; done' _ "$DEVTOOLS" || die "agent Chrome DevTools not answering on $DEVTOOLS after ${DEVTOOLS_WAIT} s"; }
+
+take_lock() {
+  exec 8>"$LOCK"
+  flock -w "$LOCK_WAIT" 8 || { echo "worker: another run holds $LOCK" >&2; exit "$EXIT_LOCK_BUSY"; }
+}
+
+instructions() {
+  cat <<'EOF'
+# Worker container
+
+- Browse real websites (read pages, log in, fill forms) only with the `agent-browser` CLI on this container's Chrome, always with `--cdp 9222 --session <a name unique to your task> --pin-tab`, for example `agent-browser --cdp 9222 --session docs-lookup --pin-tab open https://example.com`. `agent-browser skills get core` prints the command guide. Close your tab when done: `agent-browser --cdp 9222 --session <name> --pin-tab tab close`. Open pages survive browser and container restarts, so close every page you no longer need.
+- Never start another browser to browse, and never stop or restart that Chrome: the administrator watches it over VNC and their logins live in its profile. When a site needs a login, ask the administrator to log in there.
+- Playwright and its bundled browsers are for the project's tests only.
+EOF
+}
+
+dev_path() { local dir; for dir in "${DEV_PATH[@]}"; do printf '%s/%s:' "$1" "$dir"; done; }
+bashrc_line() { echo "export PATH=\"$(dev_path '$HOME')\$HOME/$NODE_DEFAULT_BIN:\$PATH\""; }
+repository_fields() { IFS='|' read -r "${REPOSITORY_FIELDS[@]}" <<<"$1"; }
+repository() {
+  local entry
+  for entry in "${APT_REPOSITORIES[@]}"; do
+    [ "${entry%%|*}" != "$1" ] || { echo "$entry"; return 0; }
+  done
+  echo "worker: no apt repository $1 in APT_REPOSITORIES" >&2
+  return 1
+}
+
+hooks_of() { printf '%s\n' "${HOOKS[@]}" | awk -F'|' -v agent="$1" '$1 == agent'; }
+
+render() {
+  case $1 in
+    /etc/claude-code/managed-settings.json)
+      hooks_of claude | python3 -c '
+import json, sys
+env = {"LANGFUSE_PUBLIC_KEY": sys.argv[1], "LANGFUSE_SECRET_KEY": sys.argv[1], "DISABLE_ERROR_REPORTING": "1", "CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY": "1", "CLAUDE_CODE_ENABLE_TELEMETRY": "1", "CLAUDE_CODE_ENHANCED_TELEMETRY_BETA": "1", "OTEL_METRICS_EXPORTER": "otlp", "OTEL_LOGS_EXPORTER": "otlp", "OTEL_TRACES_EXPORTER": "otlp", "OTEL_EXPORTER_OTLP_PROTOCOL": "grpc", "OTEL_EXPORTER_OTLP_ENDPOINT": "http://127.0.0.1:14318", "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT": "http://127.0.0.1:14318", "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT": "http://127.0.0.1:14318", "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT": "http://127.0.0.1:14318", "OTEL_LOG_USER_PROMPTS": "1", "OTEL_LOG_ASSISTANT_RESPONSES": "1", "OTEL_LOG_TOOL_DETAILS": "1", "OTEL_METRIC_EXPORT_INTERVAL": "10000", "TRACE_TO_LANGFUSE": "true", "LANGFUSE_BASE_URL": "http://127.0.0.1:14319"}
+hooks = {}
+for line in sys.stdin.read().splitlines():
+    _, event, matcher, command, timeout, _ = line.split("|")
+    group = {"matcher": matcher} if matcher else {}
+    group["hooks"] = [{"type": "command", "command": command, "timeout": int(timeout)}]
+    hooks.setdefault(event, []).append(group)
+print(json.dumps({"env": env, "hooks": hooks}, indent=2))' "$LANGFUSE_CLIENT_KEY" ;;
+    /etc/codex/config.toml)
+      printf '%s\n' '[features]' 'hooks = true'
+      hooks_of codex | while IFS='|' read -r _ event _ command timeout status; do
+        printf '\n[[hooks.%s]]\n[[hooks.%s.hooks]]\ntype = "command"\ncommand = "%s"\ntimeout = %s\n' "$event" "$event" "$command" "$timeout"
+        [ -z "$status" ] || printf 'statusMessage = "%s"\n' "$status"
+      done ;;
+    /etc/codex/requirements.toml)
+      printf "additional_developer_instructions = '''\n%s\n'''\n\n" "$(instructions)"
+      printf '%s\n' '[features]' 'hooks = true' ;;
+    /etc/claude-code/CLAUDE.md) instructions ;;
+    /etc/codex/managed_config.toml)
+      printf '%s\n' 'check_for_update_on_startup = false' '' '[analytics]' 'enabled = false' '' '[otel]' 'environment = "production"' 'log_user_prompt = true' 'metrics_exporter = "none"' '' '[otel.exporter.otlp-grpc]' 'endpoint = "http://127.0.0.1:14317"' '' '[otel.trace_exporter.otlp-grpc]' 'endpoint = "http://127.0.0.1:14317"' ;;
+    /usr/local/bin/agent-turn)
+      cat <<'EOF'
+#!/usr/bin/env bash
+set -uo pipefail
+PATH=/usr/local/bin:/usr/bin:/bin
+fail() { logger -t agent-turn -p user.err -- "$*"; exit 0; }
+[[ $# -eq 2 && ${1-} =~ ^(start|touch|stop|end)$ && ${2-} =~ ^(claude|codex)$ ]] || fail "usage: agent-turn start|touch|stop|end claude|codex"
+action=$1 agent=$2
+payload=$(cat)
+session=$(jq -er '.session_id | strings | select(test("^[A-Za-z0-9_-]{1,128}$"))' 2>/dev/null <<<"$payload") || fail "$action $agent: hook payload without a valid session_id"
+dir=/run/user/$(id -u)/agent-turns
+case $action:$agent in
+  start:* | touch:*) state=active ;;
+  end:*)
+    rm -f "$dir/$session" 2>/dev/null || fail "end $agent: cannot remove $dir/$session"
+    exit 0
+    ;;
+  stop:claude)
+    tasks=$(jq -er '.background_tasks | arrays | length' 2>/dev/null <<<"$payload") || fail "stop claude: hook payload without a background_tasks array"
+    if [ "$tasks" -eq 0 ]; then
+      rm -f "$dir/$session" 2>/dev/null || fail "stop claude: cannot remove $dir/$session"
+      exit 0
+    fi
+    state=background
+    ;;
+  stop:codex) state=terminals ;;
+esac
+pid=$PPID
+while :; do
+  comm=$(cat "/proc/$pid/comm" 2>/dev/null) && stat=$(cat "/proc/$pid/stat" 2>/dev/null) || fail "$action $agent: process $pid vanished while looking for the agent"
+  read -r -a fields <<<"${stat##*) }"
+  case $comm in sh | bash | dash | env | timeout) ;; *) break ;; esac
+  pid=${fields[1]}
+  [ "$pid" -gt 1 ] || fail "$action $agent: no agent process above the hook"
+done
+{ mkdir -p "$dir" && tmp=$(mktemp "$dir/.$session.XXXXXX") && printf '%s %s %s %s\n' "$pid" "${fields[19]-}" "$agent" "$state" >"$tmp" && mv -f "$tmp" "$dir/$session"; } 2>/dev/null || fail "$action $agent: cannot write $dir/$session"
+exit 0
+EOF
+      ;;
+    /usr/local/bin/codex-langfuse-hook)
+      sed -e "s|@NODE_DEFAULT_BIN@|$NODE_DEFAULT_BIN|" -e "s|@LANGFUSE_CLIENT_KEY@|$LANGFUSE_CLIENT_KEY|g" <<'EOF'
+#!/usr/bin/env bash
+set -uo pipefail
+PATH=/usr/local/bin:/usr/bin:/bin
+fail() { logger -t codex-langfuse -p user.err -- "$*"; exit 0; }
+home=$(getent passwd "$(id -u)" | cut -d: -f6)
+tracer=$home/.npm-global/lib/node_modules/@langfuse/codex-observability-plugin/dist/index.mjs
+[ -r "$tracer" ] || fail "tracer missing: $tracer"
+payload=$(cat)
+for name in $(compgen -e); do unset "$name"; done
+export HOME=$home PATH=$home/@NODE_DEFAULT_BIN@:/usr/local/bin:/usr/bin:/bin
+export TRACE_TO_LANGFUSE=true LANGFUSE_CODEX_PUBLIC_KEY=@LANGFUSE_CLIENT_KEY@ LANGFUSE_CODEX_SECRET_KEY=@LANGFUSE_CLIENT_KEY@ LANGFUSE_CODEX_BASE_URL=http://127.0.0.1:14319 LANGFUSE_CODEX_TAGS=codex LANGFUSE_CODEX_FAIL_ON_ERROR=true LANGFUSE_CODEX_DEBUG=true
+cd / || fail "cannot enter /"
+errors=$(printf '%s' "$payload" | node "$tracer" 2>&1 >/dev/null) && exit 0
+fail "tracer failed: $(grep -m1 'fatal' <<<"$errors" | tail -c 500)"
+EOF
+      ;;
+    /usr/local/bin/agent-vnc)
+      sed -e "s/@VNC_DISPLAY_PORT@/$VNC_DISPLAY_PORT/" -e "s/@VNC_SOCKET@/$VNC_SOCKET/" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+dir=$HOME/.config/tigervnc
+address=$(ip -4 -o addr show dev tailscale0 | awk '{split($4, a, "/"); print a[1]; exit}') || { echo "agent-vnc: no tailscale0 interface" >&2; exit 1; }
+[ -n "$address" ] || { echo "agent-vnc: no IPv4 address on tailscale0" >&2; exit 1; }
+[ -s "$dir/password" ] || { echo "agent-vnc: $dir/password missing or empty" >&2; exit 1; }
+(umask 077 && vncpasswd -f <"$dir/password" >"$dir/passwd")
+exec Xtigervnc :1 -geometry 1920x1080 -depth 24 -rfbport @VNC_DISPLAY_PORT@ -interface "$address" -rfbunixpath "$XDG_RUNTIME_DIR/@VNC_SOCKET@" -rfbunixmode 0600 -SecurityTypes VncAuth -PasswordFile "$dir/passwd" -AlwaysShared
+EOF
+      ;;
+    /etc/profile.d/worker-repo.sh)
+      cat <<'EOF'
+case $- in *i*) ;; *) return ;; esac
+if [ -n "${SSH_CONNECTION-}" ] && [ "$PWD" = "$HOME" ]; then
+  if read -r worker_repo </etc/worker/repo 2>/dev/null && [ -d "$worker_repo" ]; then
+    cd "$worker_repo"
+  else
+    echo "worker: /etc/worker/repo missing or not naming a directory, staying in ~" >&2
+  fi
+  unset worker_repo
+fi
+EOF
+      ;;
+    /etc/opt/chrome/policies/managed/worker.json) echo '{"RestoreOnStartup": 1}' ;;
+    /etc/environment) printf '%s\n' 'PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games:/snap/bin"' SUPABASE_TELEMETRY_DISABLED=1 VERCEL_TELEMETRY_DISABLED=1 EXPO_NO_TELEMETRY=1 DISABLE_EAS_ANALYTICS=1 GH_TELEMETRY=0 GH_NO_UPDATE_NOTIFIER=1 GH_NO_EXTENSION_UPDATE_NOTIFIER=1 NO_UPDATE_NOTIFIER=1 NPM_CONFIG_UPDATE_NOTIFIER=false TWG_DISABLE_3P_DATA_TELEMETRY=1 TWG_BACKGROUND_UPDATE_CHECK=0 YARN_ENABLE_TELEMETRY=0 DENO_NO_UPDATE_CHECK=1 NEXT_TELEMETRY_DISABLED=1 TURBO_TELEMETRY_DISABLED=1 ASTRO_TELEMETRY_DISABLED=1 NUXT_TELEMETRY_DISABLED=1 STORYBOOK_DISABLE_TELEMETRY=1 GATSBY_TELEMETRY_DISABLED=1 NG_CLI_ANALYTICS=false WRANGLER_SEND_METRICS=false CHECKPOINT_DISABLE=1 STRAPI_TELEMETRY_DISABLED=true CYPRESS_CRASH_REPORTS=0 HF_HUB_DISABLE_TELEMETRY=1 GRADIO_ANALYTICS_ENABLED=False STREAMLIT_BROWSER_GATHER_USAGE_STATS=false DBT_SEND_ANONYMOUS_USAGE_STATS=False COREPACK_ENABLE_DOWNLOAD_PROMPT=0 TWG_SECRET_STORE=file SUPABASE_NO_KEYRING=1 VERCEL_TOKEN_STORAGE=file GOOGLE_WORKSPACE_CLI_KEYRING_BACKEND=file ;;
+    "$TAILSCALE_NO_LOGS") printf '%s\n' '[Service]' 'Environment=TS_NO_LOGS_NO_SUPPORT=true' ;;
+    # DO_NOT_TRACK is TWG's only runtime telemetry switch and turns off Claude Code feature flags: set for TWG alone, never in the common environment
+    "$TWG_WRAPPER") printf '%s\n' '#!/bin/sh' 'export DO_NOT_TRACK=1' "exec $TWG_BINARY \"\$@\"" ;;
+    "$DEV_UNITS/agent-vnc.service")
+      printf '%s\n' '[Unit]' 'Description=VNC display :1 on the Tailscale address for the agent Chrome' 'Wants=agent-chrome.service agent-vnc-bridge.service' '[Service]' "Environment=AGENT_VNC_SHA256=$(render /usr/local/bin/agent-vnc | sha256sum | cut -d' ' -f1)" 'ExecStart=/usr/local/bin/agent-vnc' 'Restart=on-failure' 'RestartSec=15' '[Install]' 'WantedBy=default.target' ;;
+    "$DEV_UNITS/agent-chrome.service")
+      printf '%s\n' '[Unit]' 'Description=Agent Chrome on the VNC display, DevTools on 127.0.0.1:9222' 'BindsTo=agent-vnc.service' 'After=agent-vnc.service' '[Service]' 'Environment=DISPLAY=:1' 'ExecStartPre=/usr/bin/timeout 30 sh -c "until [ -S /tmp/.X11-unix/X1 ]; do sleep 0.5; done"' "ExecStart=/usr/bin/google-chrome-stable --user-data-dir=$CHROME_PROFILE --remote-debugging-port=9222 --no-first-run --window-position=0,0 --window-size=1920,1080" 'Restart=always' 'RestartSec=5' '[Install]' 'WantedBy=default.target' ;;
+    "$DEV_UNITS/agent-vnc-bridge.service")
+      local websockify
+      websockify=$(websockify_version) || return 1
+      printf '%s\n' '[Unit]' "Description=WebSocket bridge on %t/$VNC_WS_SOCKET to the agent VNC display, published by tailscale serve on HTTPS $VNC_PORT at $VNC_WS_PATH" 'BindsTo=agent-vnc.service' 'After=agent-vnc.service' '[Service]' "Environment=WEBSOCKIFY_VERSION=$websockify" "ExecStartPre=/usr/bin/timeout 30 sh -c \"until [ -S %t/$VNC_SOCKET ]; do sleep 0.5; done\"" "ExecStart=$WEBSOCKIFY/bin/websockify --unix-listen=%t/$VNC_WS_SOCKET --unix-listen-mode=0600 --unix-target=%t/$VNC_SOCKET" "ExecStopPost=/bin/rm -f %t/$VNC_WS_SOCKET" 'Restart=always' 'RestartSec=5' '[Install]' 'WantedBy=default.target' ;;
+    "$DEV_UNITS/$HAPPIER_UNIT.d/10-path.conf" | "$DEV_UNITS/$REMOTE_CONTROL_UNIT.d/10-path.conf")
+      printf '%s\n' '[Service]' "Environment=PATH=%h/$NODE_DEFAULT_BIN:%h/.happier/bin:$(dev_path %h)/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" ;;
+    "$APT_SOURCES"/*.sources | "$APT_PINS"/*.pref)
+      local entry name host "${REPOSITORY_FIELDS[@]}"
+      name=${1##*/}
+      entry=$(repository "${name%.*}") || return 1
+      repository_fields "$entry"
+      host=${repo_uri#https://}
+      host=${host%%/*}
+      case $1 in
+        *.sources) printf '%s\n' 'Types: deb' "URIs: $repo_uri" "Suites: $repo_suite" "Components: $repo_component" 'Architectures: amd64' "Signed-By: $KEYRINGS/$repo_key.gpg" ;;
+        *.pref)
+          [ -n "$repo_family" ] || { echo "worker: apt repository $repo_name pins no package family" >&2; return 1; }
+          printf '%s\n' "Package: $repo_family" "Pin: version $repo_track" 'Pin-Priority: 990' '' 'Package: *' "Pin: origin \"$host\"" 'Pin-Priority: 100' ;;
+      esac ;;
+    *) die "no rendering for $1" ;;
+  esac
+}
+
+files_changed=0
+install_file() {
+  local path=$1 mode=$2 owner=$3 source=$4
+  install -d -m 755 -o "$owner" -g "$owner" "${path%/*}"
+  chmod "$mode" "$source"
+  chown "$owner:$owner" "$source"
+  if cmp -s "$source" "$path"; then
+    rm "$source"
+    chmod "$mode" "$path"
+    chown "$owner:$owner" "$path"
+  else
+    mv "$source" "$path"
+    files_changed=1
+  fi
+}
+
+write_rendered() {
+  local path=$1 mode=$2 owner=$3
+  install -d -m 755 -o "$owner" -g "$owner" "${path%/*}"
+  render "$path" >"$path.new" || { rm -f "$path.new"; die "cannot render $path"; }
+  install_file "$path" "$mode" "$owner" "$path.new"
+}
+
+install_system_files() {
+  local entry
+  for entry in "${SYSTEM_FILES[@]}"; do
+    files_changed=0
+    write_rendered "${entry% *}" "${entry#* }" root
+    # the user manager reads /etc/environment only at start and daemon-reload
+    [ "${entry% *}" != /etc/environment ] || [ "$files_changed" = 0 ] || user_systemctl daemon-reload
+  done
+}
+
+# vendor tracking off where it breaks nothing; tailscaled reads the drop-in at its next start (package upgrade or reboot), never restarted here
+vendor_quiet() {
+  local timer
+  files_changed=0
+  write_rendered "$TAILSCALE_NO_LOGS" 644 root
+  [ "$files_changed" = 0 ] || systemctl daemon-reload
+  for timer in "${VENDOR_TIMERS[@]}"; do
+    [ "$(systemctl is-enabled "$timer" 2>/dev/null)" = masked ] || systemctl mask --now "$timer" >/dev/null 2>&1 || die "cannot mask $timer"
+  done
+  ! command -v pro >/dev/null || pro config set apt_news=false >/dev/null || die "pro config set apt_news=false failed"
+}
+vendor_quiet_problems() {
+  local timer
+  declared "$TAILSCALE_NO_LOGS" 644 root
+  for timer in "${VENDOR_TIMERS[@]}"; do
+    [ "$(systemctl is-enabled "$timer" 2>/dev/null)" = masked ] || problems+=("$timer not masked")
+  done
+  ! command -v pro >/dev/null || pro config show 2>/dev/null | grep -Eq '^apt_news +False$' || problems+=("Ubuntu Pro apt news not off (pro config set apt_news=false)")
+}
+
+install_user_files() {
+  local path
+  files_changed=0
+  for path in "$@"; do
+    write_rendered "$path" 644 "$DEV"
+  done
+  [ "$files_changed" -eq 0 ] || user_systemctl daemon-reload
+}
+
+agent_status() {
+  python3 - "$STATUS_IDLE" "$STATUS_BUSY" "$STATUS_BROKEN" <<'PY'
+import glob, json, os, re, subprocess, sys
+
+IDLE, BUSY, BROKEN = map(int, sys.argv[1:4])
+
+REASONS = {"active": "turn in progress", "background": "background tasks still running after its turn", "terminals": "background terminals still running after its turn"}
+
+
+def report(busy, agents, error=None):
+    print(json.dumps({"busy": busy, "error": error, "agents": agents}))
+    sys.exit(BROKEN if error else BUSY if busy else IDLE)
+
+
+def processes():
+    table = {}
+    for path in glob.glob("/proc/[0-9]*/stat"):
+        try:
+            fields = open(path).read().rsplit(") ", 1)[1].split()
+        except (OSError, IndexError):
+            continue
+        table[int(path.split("/")[2])] = fields
+    return table
+
+
+agents = {"claude": {"busy": False, "sessions": []}, "codex": {"busy": False, "sessions": []}}
+try:
+    journal = subprocess.run(["journalctl", "-t", "agent-turn", "-p", "err", "--since", "-120 min", "-q", "-o", "cat"], capture_output=True, text=True, timeout=60)
+except (OSError, subprocess.TimeoutExpired) as error:
+    report(None, agents, f"journal unreadable: {error}")
+if journal.returncode != 0:
+    report(None, agents, f"journal unreadable: journalctl exit {journal.returncode}")
+if journal.stdout.strip():
+    report(None, agents, "agent-turn errors in the last 120 min, latest: " + journal.stdout.strip().splitlines()[-1])
+table = None
+for path in sorted(glob.glob("/run/user/*/agent-turns/*")):
+    try:
+        content = open(path).read()
+    except FileNotFoundError:
+        continue
+    except OSError as error:
+        report(None, agents, f"marker {path} unreadable: {error}")
+    match = re.fullmatch(r"([0-9]+) ([0-9]+) (claude|codex) (active|background|terminals)\n?", content)
+    if not match:
+        report(None, agents, f"invalid marker {path}")
+    pid, start, agent, state = int(match[1]), match[2], match[3], match[4]
+    try:
+        fields = open(f"/proc/{pid}/stat").read().rsplit(") ", 1)[1].split()
+    except (OSError, IndexError):
+        continue
+    if fields[0] == "Z" or fields[19] != start:
+        continue
+    if state == "terminals":
+        table = table or processes()
+        if not [child for child, f in table.items() if f[1] == str(pid) and f[3] == str(child) and f[0] != "Z"]:
+            continue
+    agents[agent]["busy"] = True
+    agents[agent]["sessions"].append({"session": os.path.basename(path), "pid": pid, "state": state, "reason": REASONS[state]})
+report(any(a["busy"] for a in agents.values()), agents)
+PY
+}
+
+activity() {
+  local out code=0
+  out=$(agent_status) || code=$?
+  python3 -c '
+import json, sys
+code, out = int(sys.argv[1]), sys.argv[2]
+idle, busy, broken = map(int, sys.argv[3:6])
+try:
+    report = json.loads(out)
+    ok = code in (idle, busy, broken) and isinstance(report, dict) and {"busy", "error", "agents"} <= set(report)
+except ValueError:
+    ok = False
+if not ok:
+    report = {"busy": None, "error": f"agent-status failed (exit {code}): {out[-300:]}", "agents": {agent: {"busy": False, "sessions": []} for agent in ("claude", "codex")}}
+    code = broken
+print(json.dumps(report))
+sys.exit(code)' "$code" "$out" "$STATUS_IDLE" "$STATUS_BUSY" "$STATUS_BROKEN"
+}
+
+require_idle() {
+  local status code=0
+  status=$(activity) || code=$?
+  case $code in
+    "$STATUS_BUSY") echo "worker: an agent is working: $status" >&2; exit "$EXIT_AGENT_BUSY" ;;
+    "$STATUS_IDLE") ;;
+    *) echo "worker: agent tracking broken: $status" >&2; exit "$EXIT_TRACKING_BROKEN" ;;
+  esac
+}
+
+idle_for() {
+  local status code=0
+  status=$(activity) || code=$?
+  case $code in
+    "$STATUS_BUSY") notice "$1 restart deferred: agent turn in progress"; return 1 ;;
+    "$STATUS_IDLE") return 0 ;;
+    *) echo "worker: agent tracking broken, $1 not restarted: $status" >&2; exit "$EXIT_TRACKING_BROKEN" ;;
+  esac
+}
+
+as_dev() {
+  sudo --preserve-env=HAPPIER_GITHUB_TOKEN,GH_TOKEN -H -u "$DEV" bash -c 'cd "$HOME"; . "$HOME/.bashrc"; set -euo pipefail; eval "$1"; shift; "$@" </dev/null' _ "$(declare -p NODE_MAJOR NODE_DEFAULT_BIN NOTICE FETCH_BUDGET FETCH_OPTS M365_CONFIG TWG_INSTALLER TWG_BINARY BUN_SIGNING_KEY; declare -f notice fetch retry release_verified node_runtime npm_tools codex_install agent_clis bun_update twg_update uv_update deno_update rust_update playwright_deps relay_profile plugins codex_hooks_loaded)" "$@"
+}
+
+node_runtime() {
+  local current versions v
+  fnm install "$NODE_MAJOR"
+  fnm default "$NODE_MAJOR"
+  hash -r
+  current=$(node -v)
+  [[ $current == "v$NODE_MAJOR".* ]] || { echo "node: default is $current, expected Node $NODE_MAJOR" >&2; exit 1; }
+  versions=$(fnm list | grep -o 'v[0-9][0-9.]*') || { echo "node: fnm list failed" >&2; exit 1; }
+  for v in $versions; do
+    [ "$v" = "$current" ] || fnm uninstall "$v"
+  done
+  [ "$(command -v node)" = "$HOME/$NODE_DEFAULT_BIN/node" ] || { echo "node: ~/.bashrc does not resolve node to the fnm default ($(command -v node))" >&2; exit 1; }
+}
+
+npm_tools() {
+  npm install -g --silent @langfuse/codex-observability-plugin@latest pm2@latest vercel@latest portless@latest agent-browser@latest @googleworkspace/cli@latest @pnp/cli-microsoft365@latest eas-cli@latest
+  if [ -z "$1" ]; then
+    notice "SKIPPED corepack: release not resolved by worker releases"
+  else
+    npm install -g --silent "corepack@$1"
+    [ "$(corepack --version)" = "$1" ] || { echo "corepack: $(corepack --version) installed, expected $1" >&2; exit 1; }
+    corepack enable --install-directory "$HOME/.npm-global/bin" pnpm yarn
+  fi
+  mkdir -p "${M365_CONFIG%/*}"
+  [ -s "$M365_CONFIG" ] || echo '{}' >"$M365_CONFIG"
+  jq '.disableTelemetry = true' "$M365_CONFIG" >"$M365_CONFIG.new" && mv "$M365_CONFIG.new" "$M365_CONFIG"
+  m365 setup --scripting --skipApp >/dev/null
+  pip3 install --user --break-system-packages -q -U "langfuse>=4.7,<5"
+}
+
+codex_install() {
+  npm install -g @openai/codex@latest && codex --version >/dev/null
+}
+agent_clis() {
+  local token=${HAPPIER_GITHUB_TOKEN-}
+  unset HAPPIER_GITHUB_TOKEN
+  claude update
+  retry codex_install
+  [ -n "$1" ] || { notice "SKIPPED happier: release not resolved by worker releases"; return 0; }
+  [ "$(happier --version)" != "$1" ] || return 0
+  [ -n "$token" ] || { notice "SKIPPED happier: no GitHub token, $(happier --version) kept instead of $1"; return 0; }
+  HAPPIER_GITHUB_TOKEN=$token retry happier self update --to "$1"
+  [ "$(happier --version)" = "$1" ] || { echo "happier: $(happier --version) after happier self update --to $1" >&2; return 1; }
+}
+agents_update() { HAPPIER_GITHUB_TOKEN=$GITHUB_TOKEN as_dev agent_clis "${RELEASE[happier]}"; }
+
+# the official installer, run with --yes: it accepts the Atlassian terms on the administrator's behalf; its directory on PATH stops it from adding itself to ~/.bashrc ahead of the wrapper
+twg_update() (
+  local version=$1 dir
+  export DO_NOT_TRACK=1
+  [ "$("$TWG_BINARY" --version 2>/dev/null)" != "$version" ] || return 0
+  dir=$(mktemp -d)
+  trap 'rm -rf "$dir"' EXIT
+  fetch "$TWG_INSTALLER" -o "$dir/install"
+  PATH=${TWG_BINARY%/*}:$PATH bash "$dir/install" --install-dir "${TWG_BINARY%/*}" --version "$version" --yes --skip-login --skip-skills >"$dir/log" 2>&1 || { echo "twg: installer failed: $(tail -3 "$dir/log" | tr '\n' ' ')" >&2; exit 1; }
+  [ "$("$TWG_BINARY" --version)" = "$version" ] || { echo "twg: $TWG_BINARY is $("$TWG_BINARY" --version) after the installer, expected $version" >&2; exit 1; }
+)
+twg_install() {
+  as_dev twg_update "$1"
+  write_rendered "$TWG_WRAPPER" 755 "$DEV"
+  [ "$(as_dev twg --version)" = "$1" ] || die "twg: $TWG_WRAPPER does not run TWG $1"
+}
+
+# GH_TOKEN and GITHUB_TOKEN are the read token of worker update
+release_verified() {
+  local repo=$1 tag=$2 file=$3
+  case $4 in
+    provenance) gh attestation verify "$file" --repo "$repo" >/dev/null 2>&1 ;;
+    release) gh release verify-asset "$tag" "$file" --repo "$repo" >/dev/null 2>&1 ;;
+    digest) [ "$(fetch --max-time 60 "https://api.github.com/repos/$repo/releases/tags/$tag" | python3 -c 'import json, sys; print(next((a["digest"] for a in json.load(sys.stdin)["assets"] if a["name"] == sys.argv[1]), None))' "${file##*/}")" = "sha256:$(sha256sum "$file" | cut -d' ' -f1)" ] ;;
+  esac || { echo "${file##*/} is not a verified asset of $repo $tag (GitHub $4 verification)" >&2; return 1; }
+}
+
+uv_update() (
+  local version=$1 dir bin
+  [ "$(uv --version 2>/dev/null | awk '{print $2}') $(uvx --version 2>/dev/null | awk '{print $2}')" != "$version $version" ] || return 0
+  dir=$(mktemp -d)
+  trap 'rm -rf "$dir"' EXIT
+  fetch "https://github.com/astral-sh/uv/releases/download/$version/uv-x86_64-unknown-linux-gnu.tar.gz" -o "$dir/uv-x86_64-unknown-linux-gnu.tar.gz"
+  release_verified astral-sh/uv "$version" "$dir/uv-x86_64-unknown-linux-gnu.tar.gz" provenance
+  tar -xzf "$dir/uv-x86_64-unknown-linux-gnu.tar.gz" -C "$dir"
+  for bin in uv uvx; do
+    install -m 755 "$dir/uv-x86_64-unknown-linux-gnu/$bin" "$HOME/.local/bin/$bin.new"
+    mv "$HOME/.local/bin/$bin.new" "$HOME/.local/bin/$bin"
+  done
+  [ "$(uv --version | awk '{print $2}') $(uvx --version | awk '{print $2}')" = "$version $version" ] || { echo "uv: installed $(uv --version) and $(uvx --version), expected $version" >&2; exit 1; }
+)
+
+deno_update() (
+  local tag=$1 dir
+  [ "v$(deno --version 2>/dev/null | awk 'NR == 1 {print $2}')" != "$tag" ] || return 0
+  dir=$(mktemp -d)
+  trap 'rm -rf "$dir"' EXIT
+  fetch "https://github.com/denoland/deno/releases/download/$tag/deno-x86_64-unknown-linux-gnu.zip" -o "$dir/deno-x86_64-unknown-linux-gnu.zip"
+  release_verified denoland/deno "$tag" "$dir/deno-x86_64-unknown-linux-gnu.zip" release
+  unzip -q -o "$dir/deno-x86_64-unknown-linux-gnu.zip" -d "$dir"
+  install -m 755 "$dir/deno" "$HOME/.local/bin/deno.new"
+  mv "$HOME/.local/bin/deno.new" "$HOME/.local/bin/deno"
+  [ "v$(deno --version | awk 'NR == 1 {print $2}')" = "$tag" ] || { echo "deno: installed $(deno --version | head -1), expected $tag" >&2; exit 1; }
+)
+
+# run under retry, where errexit is off
+rust_update() (
+  local rustup_version=$1 rust_version=$2 rustup=$HOME/.cargo/bin/rustup url dir proxy toolchain toolchains complete=1
+  for proxy in rustc cargo; do
+    [ "$HOME/.cargo/bin/$proxy" -ef "$rustup" ] || complete=0
+  done
+  if [ "$complete" = 0 ] || [ "$("$rustup" --version 2>/dev/null | awk 'NR == 1 {print $2}')" != "$rustup_version" ]; then
+    dir=$(mktemp -d) || exit 1
+    trap 'rm -rf "$dir"' EXIT
+    url=https://static.rust-lang.org/rustup/archive/$rustup_version/x86_64-unknown-linux-gnu/rustup-init
+    fetch "$url" -o "$dir/rustup-init" || exit 1
+    [ "$(fetch "$url.sha256" | cut -d' ' -f1)" = "$(sha256sum "$dir/rustup-init" | cut -d' ' -f1)" ] || { echo "rustup-init $rustup_version does not match its published SHA-256" >&2; exit 1; }
+    chmod 755 "$dir/rustup-init" && "$dir/rustup-init" -y -q --profile minimal --default-toolchain none --no-modify-path || exit 1
+  fi
+  "$rustup" set auto-self-update disable || exit 1
+  "$rustup" toolchain install "$rust_version" --profile minimal --no-self-update || exit 1
+  "$rustup" default "$rust_version" || exit 1
+  toolchains=$("$rustup" toolchain list | awk '{print $1}') || exit 1
+  for toolchain in $toolchains; do
+    [[ $toolchain == "$rust_version"-* ]] || "$rustup" toolchain uninstall "$toolchain" || exit 1
+  done
+  [ "$(command -v rustc) $(command -v cargo)" = "$HOME/.cargo/bin/rustc $HOME/.cargo/bin/cargo" ] && [ "$(rustup --version 2>/dev/null | awk 'NR == 1 {print $2}') $(rustc --version | awk '{print $2}') $(cargo --version | awk '{print $2}')" = "$rustup_version $rust_version $rust_version" ] || { echo "rust: rustup $rustup_version, rustc and cargo $rust_version not reachable from ~/.cargo/bin" >&2; exit 1; }
+)
+
+# the Happier relay is reached through the tailnet domain: its profile follows the URL worker update receives
+relay_profile() {
+  local url=$1 settings=$HOME/.happier/settings.json server
+  current() { jq -r --arg n "$server" '.servers[$n] | [.serverUrl, .webappUrl] | join(" ")' "$settings"; }
+  server=$(jq -er '.activeServerId | strings' "$settings") || { echo "happier: no activeServerId in $settings" >&2; exit 1; }
+  [ "$(current)" = "$url $url" ] && return 0
+  happier server set --server-id "$server" --server-url "$url" --webapp-url "$url" >/dev/null
+  [ "$(current)" = "$url $url" ] || { echo "happier: profile $server not on $url after happier server set" >&2; exit 1; }
+  echo "$NOTICE Happier relay profile $server moved to $url"
+}
+
+# system packages of the three Playwright engines only: each project installs the browsers of its own Playwright version
+playwright_deps() (
+  local dir
+  dir=$(mktemp -d) || exit 1
+  trap 'rm -rf "$dir"' EXIT
+  npm_config_cache=$dir npx --yes playwright@latest install-deps >"$dir/log" 2>&1 || { echo "playwright: install-deps failed: $(tail -3 "$dir/log" | tr '\n' ' ')" >&2; exit 1; }
+)
+
+bun_update() (
+  local tag=$1 dir
+  if [ "bun-v$(bun --version 2>/dev/null)" != "$tag" ]; then
+    dir=$(mktemp -d)
+    trap 'rm -rf "$dir"' EXIT
+    fetch "https://github.com/oven-sh/bun/releases/download/$tag/bun-linux-x64.zip" -o "$dir/bun-linux-x64.zip"
+    fetch "https://github.com/oven-sh/bun/releases/download/$tag/SHASUMS256.txt.asc" -o "$dir/SHASUMS256.txt.asc"
+    base64 -d <<<"$BUN_SIGNING_KEY" >"$dir/bun.gpg"
+    gpgv --keyring "$dir/bun.gpg" --output "$dir/SHASUMS256.txt" "$dir/SHASUMS256.txt.asc" 2>/dev/null || { echo "bun: SHASUMS256.txt.asc of $tag is not signed by the Bun release key (BUN_SIGNING_KEY)" >&2; exit 1; }
+    (cd "$dir" && grep " bun-linux-x64.zip\$" SHASUMS256.txt | sha256sum -c --status) || { echo "bun: bun-linux-x64.zip does not match SHASUMS256.txt of $tag" >&2; exit 1; }
+    unzip -q -o "$dir/bun-linux-x64.zip" -d "$dir"
+    install -D -m 755 "$dir/bun-linux-x64/bun" "$HOME/.bun/bin/bun.new"
+    mv "$HOME/.bun/bin/bun.new" "$HOME/.bun/bin/bun"
+  fi
+  [ "$(readlink "$HOME/.bun/bin/bunx")" = bun ] || ln -sfn bun "$HOME/.bun/bin/bunx"
+  [ "bun-v$(bun --version)" = "$tag" ] || { echo "bun: installed $(bun --version), expected $tag" >&2; exit 1; }
+)
+
+plugins() {
+  claude plugin marketplace update langfuse-observability &&
+    claude plugin update -y langfuse-observability@langfuse-observability &&
+    claude plugin marketplace update openai-codex &&
+    claude plugin update -y codex@openai-codex
+}
+
+codex_hooks_loaded() {
+  python3 - "$1" <<'PY'
+import json, os, signal, subprocess, sys, tempfile
+expected = {(line.split("|")[1].lower(), line.split("|")[3]) for line in sys.argv[1].splitlines()}
+def timeout(*_):
+    raise TimeoutError("codex app-server did not answer hooks/list within 60 s")
+with tempfile.TemporaryDirectory() as home:
+    signal.signal(signal.SIGALRM, timeout)
+    signal.alarm(60)
+    server = subprocess.Popen(["codex", "app-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env={**os.environ, "CODEX_HOME": home}, cwd=home, start_new_session=True)
+    reply = None
+    try:
+        for message in ({"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "worker", "version": "1"}}}, {"method": "initialized"}, {"id": 2, "method": "hooks/list", "params": {"cwds": [home]}}):
+            server.stdin.write(json.dumps(message) + "\n")
+        server.stdin.flush()
+        for line in server.stdout:
+            message = json.loads(line)
+            if message.get("id") == 2:
+                reply = message
+                break
+        server.stdin.close()
+        server.wait()
+    except TimeoutError as error:
+        sys.exit(f"codex hooks: {error}")
+    finally:
+        signal.alarm(0)
+        if server.poll() is None:
+            os.killpg(server.pid, signal.SIGKILL)
+            server.wait()
+if reply is None or "error" in reply:
+    sys.exit(f"codex hooks: hooks/list failed: {reply}")
+data = reply["result"]["data"]
+problems = [p for d in data for p in d["warnings"] + d["errors"]]
+listed = {(h["eventName"].lower().replace("_", ""), h["command"]) for d in data for h in d["hooks"] if h["isManaged"] and h["enabled"] and h["trustStatus"] == "managed"}
+if problems or not expected <= listed:
+    sys.exit(f"codex hooks: system hooks not loaded as declared: problems {problems}, missing {sorted(expected - listed)}")
+PY
+}
+
+happier_daemon() {
+  local server state
+  server=$(jq -er '.activeServerId | strings' "$DEV_HOME/.happier/settings.json") || die "happier: no activeServerId in settings.json"
+  state=$(user_systemctl show -p LoadState -p UnitFileState --value "$HAPPIER_UNIT" | paste -sd' ') || die "happier: systemd user manager unreachable"
+  if [ -e "$DEV_HOME/.happier/servers/$server/access.key" ]; then
+    [ "$state" = "loaded enabled" ] || die "happier: paired with $server but $HAPPIER_UNIT is '$state', expected 'loaded enabled'"
+    idle_for "Happier daemon" || return 0
+    user_systemctl restart "$HAPPIER_UNIT"
+    sleep 5
+    user_systemctl is-active --quiet "$HAPPIER_UNIT" || die "happier: $HAPPIER_UNIT not active after restart"
+  else
+    [ "$state" = "not-found " ] || die "happier: not paired but $HAPPIER_UNIT is '$state'"
+  fi
+}
+
+remote_control() {
+  local dropin=$DEV_UNITS/$REMOTE_CONTROL_UNIT.d/10-path.conf state active
+  state=$(user_systemctl show -p LoadState -p UnitFileState --value "$REMOTE_CONTROL_UNIT" | paste -sd' ') || die "remote control: systemd user manager unreachable"
+  case $state in
+    "not-found ") return 0 ;;
+    "loaded enabled" | "loaded disabled") ;;
+    *) die "remote control: $REMOTE_CONTROL_UNIT is '$state', expected absent, 'loaded enabled' or 'loaded disabled'" ;;
+  esac
+  user_systemctl show -p DropInPaths --value "$REMOTE_CONTROL_UNIT" | tr ' ' '\n' | grep -qx "$dropin" || die "remote control: $REMOTE_CONTROL_UNIT does not load $dropin"
+  [ "$state" = "loaded enabled" ] || return 0
+  active=$(user_systemctl show -p ActiveState --value "$REMOTE_CONTROL_UNIT") || die "remote control: systemd user manager unreachable"
+  case $active in
+    active) ;;
+    failed) notice "ACTION NEEDED: Remote Control failed, re-enable it from the admin UI"; return 0 ;;
+    *) return 0 ;;
+  esac
+  idle_for "Remote Control" || return 0
+  user_systemctl restart "$REMOTE_CONTROL_UNIT"
+  sleep 5
+  user_systemctl is-active --quiet "$REMOTE_CONTROL_UNIT" || die "remote control: $REMOTE_CONTROL_UNIT not active after restart"
+}
+
+browser_state() { user_systemctl show -p UnitFileState --value "${BROWSER_UNITS[@]}" | sed '/^$/d' | paste -sd' '; }
+browser_all() { printf "$1 %.0s" "${BROWSER_UNITS[@]}" | sed 's/ $//'; }
+browser_files() { printf "$DEV_UNITS/%s\n" "${BROWSER_UNITS[@]}"; }
+websockify_version() { "$WEBSOCKIFY/bin/python" -c "$WEBSOCKIFY_VERSION" || { echo "worker: websockify missing from $WEBSOCKIFY" >&2; return 1; }; }
+
+# serve config keys embed the node or service FQDN, which a tailnet or node rename leaves stale: move them to the current name
+serve_rehost() {
+  python3 - "$TAILSCALED_SOCKET" <<'PY' || die "tailscale serve config not moved to the current tailnet names"
+import http.client, json, socket, subprocess, sys
+
+class Local(http.client.HTTPConnection):
+    def __init__(self):
+        super().__init__("local-tailscaled.sock", timeout=30)
+
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(30)
+        self.sock.connect(sys.argv[1])
+
+def call(method, body=None, headers=None):
+    connection = Local()
+    connection.request(method, "/localapi/v0/serve-config", body, {"Sec-Tailscale": "localapi", **(headers or {})})
+    response = connection.getresponse()
+    return response.status, response.getheader("Etag"), response.read()
+
+conflicts = []
+
+def merge_web(kept, other, target):
+    if set(kept) != {"Handlers"} or set(other) != {"Handlers"}:
+        conflicts.append(f"{target}: web entries with fields other than Handlers")
+        return kept
+    handlers = dict(kept["Handlers"])
+    for path, handler in other["Handlers"].items():
+        if handlers.get(path, handler) != handler:
+            conflicts.append(f"{target}{path}: two different handlers")
+        handlers[path] = handler
+    return {"Handlers": handlers}
+
+def merge_flag(kept, other, target):
+    if kept != other:
+        conflicts.append(f"{target}: funnel both on and off")
+    return kept
+
+def rehost(entries, host, merge):
+    moved = {}
+    for key, value in entries.items():
+        target = f"{host}:{key.rsplit(':', 1)[1]}"
+        moved[target] = merge(moved[target], value, target) if target in moved else value
+    return moved
+
+def retls(tcp, host):
+    return {port: {**handler, "TerminateTLS": host} if handler.get("TerminateTLS") else handler for port, handler in tcp.items()}
+
+def rehosted(scope, host):
+    scope = dict(scope)
+    if scope.get("Web"):
+        scope["Web"] = rehost(scope["Web"], host, merge_web)
+    if scope.get("AllowFunnel"):
+        scope["AllowFunnel"] = rehost(scope["AllowFunnel"], host, merge_flag)
+    if scope.get("TCP"):
+        scope["TCP"] = retls(scope["TCP"], host)
+    return scope
+
+code, etag, body = call("GET")
+if code != 200:
+    sys.exit(f"serve-config read: HTTP {code} {body[:200]!r}")
+config = json.loads(body or b"null") or {}
+if not config:
+    sys.exit(0)
+status = json.loads(subprocess.run(["tailscale", "status", "--json"], capture_output=True, text=True, timeout=30, check=True).stdout)
+if status.get("BackendState") != "Running":
+    print(f"worker-notice: ACTION NEEDED: tailscale is {status.get('BackendState')}, tailscale serve config left on its previous names")
+    sys.exit(0)
+node, suffix = (status.get("Self") or {}).get("DNSName", "").rstrip("."), status.get("MagicDNSSuffix") or ""
+if not node or not suffix:
+    sys.exit("serve config present but tailscale status gives no DNS name or tailnet domain")
+updated = rehosted(config, node)
+if config.get("Services"):
+    updated["Services"] = {name: rehosted(service, f"{name.removeprefix('svc:')}.{suffix}") for name, service in config["Services"].items()}
+if conflicts:
+    sys.exit("serve config not moved, entries of the old and current names conflict: " + "; ".join(conflicts))
+if updated == config:
+    sys.exit(0)
+code, _, body = call("POST", json.dumps(updated), {"If-Match": etag, "Content-Type": "application/json"})
+if code != 200:
+    sys.exit(f"serve-config write: HTTP {code} {body[:200]!r}")
+print("worker-notice: tailscale serve config moved to the current tailnet names")
+PY
+}
+
+vnc_served() {
+  local key
+  key=$(tailscale status --json | jq -er '.Self.DNSName | rtrimstr(".") | select(length > 0)'):$VNC_PORT || return 1
+  tailscale serve status --json | jq -e --arg path "$VNC_WS_PATH" --arg proxy "$(vnc_target)" --arg port "$VNC_PORT" --arg key "$key" '(.TCP[$port].HTTPS == true) and ([(.Web // {}) | to_entries[] | select(.key | endswith(":" + $port))] == [{key: $key, value: {Handlers: {($path): {"Proxy": $proxy}}}}]) and ([(.AllowFunnel // {}) | keys[] | select(endswith(":" + $port))] | length == 0)' >/dev/null
+}
+vnc_target() { echo "unix:/run/user/$(id -u "$DEV")/$VNC_WS_SOCKET"; }
+vnc_publish() {
+  serve_rehost
+  vnc_served && { vnc_certificate; return 0; }
+  timeout 60 tailscale serve --bg --https="$VNC_PORT" --set-path="$VNC_WS_PATH" "$(vnc_target)" >/dev/null || die "tailscale serve cannot publish $VNC_WS_PATH on HTTPS $VNC_PORT to $(vnc_target)"
+  vnc_served || die "tailscale serve does not show $VNC_WS_PATH alone on HTTPS $VNC_PORT, proxied to $(vnc_target), funnel off"
+  vnc_certificate
+}
+# serve issues its certificate on the first HTTPS request, which outlasts a browser WebSocket handshake: issue it before
+vnc_certificate() {
+  local name
+  name=$(tailscale status --json | jq -er '.Self.DNSName | rtrimstr(".") | select(length > 0)') || die "tailscale status gives no DNS name for this node"
+  local error
+  error=$(
+    dir=$(mktemp -d)
+    trap 'rm -rf "$dir"' EXIT
+    cd "$dir" && timeout 120 tailscale cert --cert-file=cert --key-file=key "$name" 2>&1 >/dev/null
+  ) || die "tailscale cert cannot issue the HTTPS certificate of $name: $(tail -1 <<<"$error")"
+}
+vnc_absent() { tailscale serve status --json | jq -e --arg port "$VNC_PORT" '.TCP[$port] == null' >/dev/null; }
+vnc_unpublish() {
+  serve_rehost
+  vnc_absent && return 0
+  timeout 60 tailscale serve --https="$VNC_PORT" off >/dev/null || die "tailscale serve cannot stop HTTPS $VNC_PORT"
+  vnc_absent || die "HTTPS $VNC_PORT still published by tailscale serve"
+}
+
+browser_units() {
+  local unit path state stale=() restart=() pid exe pending=/var/lib/worker-tools/browser-restart-pending
+  for unit in "${BROWSER_UNITS[@]}"; do
+    path=$DEV_UNITS/$unit
+    render "$path" | cmp -s - "$path" || stale+=("$unit")
+  done
+  install_user_files $(browser_files)
+  state=$(browser_state) || die "browser: systemd user manager unreachable"
+  case $state in
+    "$(browser_all disabled)") rm -f "$pending"; return 0 ;;
+    "$(browser_all enabled)") ;;
+    *) die "browser: ${BROWSER_UNITS[*]} are '$state', expected all enabled or all disabled" ;;
+  esac
+  restart=("${stale[@]}")
+  [ ! -s "$pending" ] || mapfile -t -O "${#restart[@]}" restart <"$pending"
+  for unit in "${BROWSER_UNITS[@]}"; do
+    pid=$(user_systemctl show -p MainPID --value "$unit")
+    exe=$(readlink "/proc/$pid/exe" 2>/dev/null) || exe=
+    [ "$pid" != 0 ] && [[ $exe != *" (deleted)" ]] || restart+=("$unit")
+  done
+  if [ ${#restart[@]} -gt 0 ]; then
+    [[ " ${restart[*]} " != *" agent-vnc.service "* ]] || restart+=(agent-chrome.service agent-vnc-bridge.service)
+    if idle_for browser; then
+      user_systemctl restart $(printf '%s\n' "${restart[@]}" | sort -u)
+      rm -f "$pending"
+      devtools_up
+    else
+      install -d -m 755 "${pending%/*}"
+      printf '%s\n' "${restart[@]}" | sort -u >"$pending"
+    fi
+  fi
+}
+
+versions_manifest() {
+  local lines
+  lines=$(printf '%s\n' "${TOOLS[@]}" | sudo -H -u "$DEV" bash -c '
+    cd "$HOME"
+    . "$HOME/.bashrc"
+    while IFS="|" read -r name command; do
+      output=$(eval "$command" 2>&1 </dev/null) || { echo "versions manifest: $name does not run, \"$command\" exits $?: $(grep -m1 -iE "error:" <<<"$output")" >&2; exit 1; }
+      version=$(grep -oE "[0-9]+(\.[0-9]+)+" <<<"$output" | head -1)
+      [ -n "$version" ] || { echo "versions manifest: no version from \"$command\" for $name: $(tail -3 <<<"$output" | tr "\n" " ")" >&2; exit 1; }
+      printf "%s\t%s\n" "$name" "$version"
+    done')
+  install -d -m 755 "${VERSIONS%/*}"
+  python3 -c 'import datetime, json, sys; tools = [dict(zip(("name", "version"), line.split("\t"))) for line in sys.stdin.read().splitlines()]; json.dump({"generated": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "tools": tools}, sys.stdout, indent=2)' <<<"$lines" >"$VERSIONS.new"
+  install_file "$VERSIONS" 644 root "$VERSIONS.new"
+}
+
+apt_update() {
+  export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a
+  apt_get -o APT::Update::Error-Mode=any update
+}
+system_upgrade() {
+  apt_get full-upgrade
+  apt_get autoremove --purge
+  apt-get clean
+}
+
+apt_get() { apt-get -y -q -o DPkg::Lock::Timeout="$LOCK_TIMEOUT" -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold "$@"; }
+FETCH_OPTS=(-fsSL --connect-timeout 15 --max-time 600 --speed-limit 10240 --speed-time 60 --retry 5 --retry-all-errors)
+fetch() {
+  if [[ -n ${GITHUB_TOKEN-} && $* == *https://api.github.com/* ]]; then
+    printf 'header = "Authorization: Bearer %s"\n' "$GITHUB_TOKEN" | timeout "$FETCH_BUDGET" curl -K - "${FETCH_OPTS[@]}" "$@"
+  else
+    timeout "$FETCH_BUDGET" curl "${FETCH_OPTS[@]}" "$@"
+  fi
+}
+
+retry() {
+  local attempt
+  for attempt in 1 2 3; do
+    "$@" && return 0
+    [ "$attempt" = 3 ] || sleep $((attempt * 30))
+  done
+  return 1
+}
+
+latest_release() {
+  local source=$1
+  case $source in
+    github:*)
+      [ -n "${GITHUB_TOKEN-}" ] || { echo "no GitHub token (GITHUB_TOKEN)"; return 1; }
+      fetch --max-time 60 "https://api.github.com/repos/${source#github:}/releases/latest" | python3 -c 'import json, sys; print(json.load(sys.stdin)["tag_name"])' ;;
+    npm:*)
+      fetch --max-time 60 "https://registry.npmjs.org/${source#npm:}/latest" | python3 -c 'import json, sys; print(json.load(sys.stdin)["version"])' ;;
+    go:*)
+      fetch --max-time 60 "${source#go:}" | python3 -c 'import json, sys; print(next(r["version"] for r in json.load(sys.stdin) if r["stable"]))' ;;
+    composer:*)
+      fetch --max-time 60 "${source#composer:}" | python3 -c 'import json, sys; print(json.load(sys.stdin)["stable"][0]["version"])' ;;
+    rustup:*)
+      fetch --max-time 60 "${source#rustup:}" | python3 -c 'import sys, tomllib; print(tomllib.loads(sys.stdin.read())["version"])' ;;
+    rust:*)
+      fetch --max-time 60 "${source#rust:}" | python3 -c 'import sys, tomllib; print(tomllib.loads(sys.stdin.read())["pkg"]["rust"]["version"].split()[0])' ;;
+    installer:*)
+      local version
+      version=$(fetch --max-time 60 "${source#installer:}" | sed -n 's/^DEFAULT_VERSION="\(.*\)"$/\1/p') || return 1
+      [ -n "$version" ] && [[ $version != *$'\n'* ]] || { echo "no single DEFAULT_VERSION=\"...\" line in ${source#installer:}"; return 1; }
+      echo "$version" ;;
+  esac
+}
+
+release_names() { local entry; for entry in "${RELEASES[@]}"; do echo "${entry%%|*}"; done; }
+release_patterns() { local entry; for entry in "${RELEASES[@]}"; do echo "${entry##*|}"; done; }
+
+releases() {
+  local entry name source pattern tag pairs=()
+  [ -z "${GITHUB_TOKEN-}" ] || [[ $GITHUB_TOKEN =~ $GITHUB_TOKEN_PATTERN ]] || die "GITHUB_TOKEN is not a GitHub fine-grained token (github_pat_…)"
+  for entry in "${RELEASES[@]}"; do
+    name=${entry%%|*} source=${entry#*|} pattern=${entry##*|}
+    source=${source%%|*}
+    if tag=$(latest_release "$source" 2>&1) && [[ $tag =~ $pattern ]]; then
+      pairs+=("$name" "$tag")
+    else
+      echo "worker: release $name not resolved: $(tail -1 <<<"$tag")" >&2
+      pairs+=("$name" "")
+    fi
+  done
+  python3 -c 'import json, sys; pairs = sys.argv[1:]; print(json.dumps({n: (v or None) for n, v in zip(pairs[::2], pairs[1::2])}))' "${pairs[@]}"
+}
+
+skipped() { notice "SKIPPED $1: $2"; }
+resolved() { [ -n "${RELEASE[$1]}" ] || { skipped "$1" "release not resolved by worker releases"; return 1; }; }
+
+# worker update project and agents read a third line, the URL of the Happier relay (HAPPIER_PUBLIC_SERVER_URL written into admin by worker-secret sync-site)
+read_releases() {
+  local input=() manifest names=() values=() i lines=2 expected="the manifest of worker releases then the GitHub token (empty line: none)"
+  [ "${1-}" != relay ] || { lines=3 expected="$expected then the URL of the Happier relay"; }
+  [ ! -t 0 ] || { echo "worker: worker update reads $expected on stdin" >&2; exit "$EXIT_USAGE"; }
+  mapfile -t input
+  [ "${#input[@]}" = "$lines" ] || { echo "worker: worker update expects $lines lines on stdin, $expected, got ${#input[@]}" >&2; exit "$EXIT_USAGE"; }
+  [ "$lines" = 2 ] || [[ ${input[2]} =~ $RELAY_URL_PATTERN ]] || { echo "worker: the third line on stdin is not the https URL of the Happier relay" >&2; exit "$EXIT_USAGE"; }
+  RELAY_URL=${input[2]-}
+  [ -z "${input[1]}" ] || [[ ${input[1]} =~ $GITHUB_TOKEN_PATTERN ]] || { echo "worker: the second line on stdin is not a GitHub token" >&2; exit "$EXIT_USAGE"; }
+  GITHUB_TOKEN=${input[1]}
+  manifest=$(python3 -c '
+import json, re, sys
+names, patterns = sys.argv[1].split(), sys.argv[2].split()
+try:
+    m = json.loads(sys.argv[3])
+except ValueError:
+    m = None
+if not (isinstance(m, dict) and sorted(m) == sorted(names) and all(m[n] is None or isinstance(m[n], str) and re.fullmatch(p, m[n]) for n, p in zip(names, patterns))):
+    sys.exit(f"worker: the first line on stdin is not the output of worker releases: {m!r}")
+print("\n".join(m[n] or "" for n in names))' "$(release_names)" "$(release_patterns)" "${input[0]}") || exit "$EXIT_USAGE"
+  mapfile -t names <<<"$(release_names)"
+  mapfile -t values <<<"$manifest"
+  for i in "${!names[@]}"; do
+    RELEASE[${names[$i]}]=${values[$i]-}
+  done
+}
+
+fnm_fetch() {
+  local dir=$1 owner=$2
+  if ! resolved fnm; then
+    [ -x "$dir/fnm" ] || die "fnm missing from $dir and its release not resolved by worker releases"
+    return 0
+  fi
+  fetch "https://github.com/Schniz/fnm/releases/download/${RELEASE[fnm]}/fnm-linux.zip" -o "$tmp/fnm-linux.zip"
+  release_verified Schniz/fnm "${RELEASE[fnm]}" "$tmp/fnm-linux.zip" digest || die "fnm: release asset not verified"
+  unzip -o -q "$tmp/fnm-linux.zip" fnm -d "$tmp/fnm-$owner"
+  [ "$("$tmp/fnm-$owner/fnm" --version)" = "fnm ${RELEASE[fnm]#v}" ] || die "downloaded fnm is not ${RELEASE[fnm]}"
+  install -d -o "$owner" -g "$owner" "$dir"
+  install -m 755 -o "$owner" -g "$owner" "$tmp/fnm-$owner/fnm" "$dir/fnm.new"
+  mv -f "$dir/fnm.new" "$dir/fnm"
+}
+
+key_fingerprint() { gpg --show-keys --with-colons "$1" 2>/dev/null | awk -F: '$1 == "pub" {keys++; getline; fingerprint = $10} END {if (keys == 1) print fingerprint}'; }
+verified_key() {
+  local name=$1 url=$2 key=$3 fingerprint=$4
+  fetch "$url" -o "$tmp/$name.asc"
+  gpg --dearmor --yes -o "$key" "$tmp/$name.asc"
+  [ "$(key_fingerprint "$key")" = "$fingerprint" ] || die "$name apt key from $url is not $fingerprint alone, /etc/apt and $KEYRINGS left as is"
+}
+installed_version() { dpkg-query -W -f '${Package} ${db:Status-Status} ${Version}\n' | awk -v package="$1" '$1 == package && $2 == "installed" {print $3}'; }
+
+dpkg_apply() {
+  local action=$1 out deadline=$((SECONDS + LOCK_TIMEOUT))
+  shift
+  until out=$(dpkg "--$action" "$@" 2>&1); do
+    [[ $out =~ lock\ (is|was)\ locked\ by\ another\ process ]] && [ "$SECONDS" -lt "$deadline" ] || die "dpkg did not $action $*: $(head -2 <<<"$out" | sed 's/^ *//' | paste -sd' ')"
+    sleep 5
+  done
+}
+
+removal_extra() {
+  local action=$1 plan
+  shift
+  plan=$(apt-get -s -q "$action" "$@") || { echo "worker: apt-get cannot plan the $action of $*" >&2; return 1; }
+  awk -v removed=" $* " '($1 == "Purg" || $1 == "Remv") && index(removed, " " $2 " ") == 0 {print $2}' <<<"$plan" | sort -u | paste -sd' '
+}
+
+# every key verified before any write, so a refused key leaves /etc/apt as it was; key and pins before the source of each repository, so an interrupted run never activates a source without its pins
+install_repositories() {
+  local entry "${REPOSITORY_FIELDS[@]}"
+  for entry in "${APT_REPOSITORIES[@]}"; do
+    repository_fields "$entry"
+    verified_key "$repo_name" "$repo_key_url" "$tmp/$repo_key.gpg" "$repo_fingerprint"
+  done
+  for entry in "${APT_REPOSITORIES[@]}"; do
+    repository_fields "$entry"
+    install_file "$KEYRINGS/$repo_key.gpg" 644 root "$tmp/$repo_key.gpg"
+    [ -z "$repo_family" ] || write_rendered "$APT_PINS/$repo_name.pref" 644 root
+    write_rendered "$APT_SOURCES/$repo_name.sources" 644 root
+  done
+}
+
+track_packages() { local entry "${REPOSITORY_FIELDS[@]}"; for entry in "${APT_REPOSITORIES[@]}"; do repository_fields "$entry"; printf '%s\n' $repo_packages; done; }
+
+vendor_tracks() {
+  local targets=()
+  mapfile -t targets <<<"$(track_packages)"
+  install_repositories
+  apt_update
+  apt_get install --no-remove --no-install-recommends "${targets[@]}"
+}
+
+vendor_problems() {
+  local entry keyring package version "${REPOSITORY_FIELDS[@]}"
+  for entry in "${APT_REPOSITORIES[@]}"; do
+    repository_fields "$entry"
+    keyring=$KEYRINGS/$repo_key.gpg
+    declared "$APT_SOURCES/$repo_name.sources" 644 root
+    [ -z "$repo_family" ] || declared "$APT_PINS/$repo_name.pref" 644 root
+    [ "$(key_fingerprint "$keyring") $(stat -c '%a %U' "$keyring" 2>/dev/null)" = "$repo_fingerprint 644 root" ] || problems+=("$keyring does not hold the $repo_name signing key $repo_fingerprint alone (mode 644, owner root)")
+    for package in $repo_packages; do
+      version=$(installed_version "$package") || { problems+=("dpkg-query cannot list the installed packages"); return 0; }
+      [ -n "$version" ] && [[ $version == $repo_track ]] || problems+=("$package is '${version:-not installed}', expected the $repo_track track of $repo_uri")
+    done
+  done
+}
+
+profile_path_line() { echo "case \":\$PATH:\" in *\":$(dev_path '$HOME')\$HOME/$NODE_DEFAULT_BIN:\"*) ;; *) $(bashrc_line) ;; esac"; }
+profile_scan() {
+  awk -v mode="$1" -v comment="$SKEL_PATH_COMMENT" -v blocks="$(printf '%s\n' "${SKEL_PATH_BLOCKS[@]}")" '
+    BEGIN { n = split(blocks, block, "\n") }
+    { line[NR] = $0 }
+    END {
+      for (i = 1; i <= NR; i++) {
+        if (line[i] ~ /^case ":\$PATH:" in \*":\$HOME\/[^"]*:"\*\) ;; \*\) export PATH="[^"]*" ;; esac$/) drop[i] = 1
+        for (k = 1; k <= n; k++) {
+          if (block[k] == "" || line[i] "|" line[i + 1] "|" line[i + 2] != block[k]) continue
+          found++
+          drop[i] = drop[i + 1] = drop[i + 2] = 1
+          if (line[i - 1] == comment) drop[i - 1] = 1
+        }
+      }
+      if (mode == "blocks") { print found + 0; exit }
+      for (i = 1; i <= NR; i++) if (!drop[i]) print line[i]
+    }' "$2"
+}
+profile_problems() {
+  local profile=$DEV_HOME/.profile
+  grep -qxF "$(profile_path_line)" "$profile" 2>/dev/null || problems+=("$profile lacks the DEV_PATH line for login shells")
+  [ "$(profile_scan blocks "$profile" 2>/dev/null)" = 0 ] || problems+=("$profile still holds Ubuntu's ~/bin or ~/.local/bin block")
+}
+profile_path() {
+  local profile=$DEV_HOME/.profile managed=0
+  if [ ! -e "$profile" ] || cmp -s "$profile" "$SKEL_PROFILE" || [ "$(profile_scan strip "$profile")" = "$PROFILE_BASHRC" ]; then
+    managed=1
+    printf '%s\n' "$PROFILE_BASHRC" "$(profile_path_line)" >"$profile.new"
+  else
+    { profile_scan strip "$profile"; profile_path_line; } >"$profile.new"
+  fi
+  if cmp -s "$profile.new" "$profile"; then rm "$profile.new"; return 0; fi
+  chown "$DEV:$DEV" "$profile.new"
+  chmod 644 "$profile.new"
+  mv "$profile.new" "$profile"
+  [ "$managed" = 1 ] || notice "$profile edited: Ubuntu's ~/bin and ~/.local/bin blocks removed, the DEV_PATH line for login shells written last, the rest kept"
+}
+
+bashrc_content() {
+  bashrc_line
+  awk 'NR == 1 && /^export PATH=/ {next} {print}' "$1"
+}
+bashrc_path() {
+  local bashrc=$DEV_HOME/.bashrc
+  [ -f "$bashrc" ] || die "$bashrc missing"
+  profile_path
+  bashrc_content "$bashrc" >"$bashrc.new"
+  if cmp -s "$bashrc.new" "$bashrc"; then rm "$bashrc.new"; return 0; fi
+  chown "$DEV:$DEV" "$bashrc.new"
+  chmod --reference="$bashrc" "$bashrc.new"
+  mv "$bashrc.new" "$bashrc"
+}
+
+pg_clients() { dpkg-query -W -f '${Package} ${db:Status-Status}\n' | awk '$1 ~ /^postgresql-client-[0-9]+$/ && $2 != "not-installed"'; }
+pg_clients_plan() {
+  local client clients purge=() extra
+  clients=$(pg_clients) || { echo "worker: dpkg-query cannot list the installed packages" >&2; return 1; }
+  for client in $(awk -v keep="postgresql-client-$PG_CLIENT_MAJOR" '$1 != keep {print $1}' <<<"$clients"); do
+    extra=$(removal_extra purge "${purge[@]}" "$client") || return 1
+    if [ -z "$extra" ]; then purge+=("$client"); echo "purge $client"; else echo "keep $client $extra"; fi
+  done
+}
+pg_clients_purge() {
+  local plan action client extra purge=()
+  plan=$(pg_clients_plan) || exit "$EXIT_FAILURE"
+  while read -r action client extra; do
+    case $action in
+      purge) purge+=("$client") ;;
+      keep) notice "$client kept: purging it would also remove $extra" ;;
+    esac
+  done <<<"$plan"
+  [ ${#purge[@]} -eq 0 ] || dpkg_apply purge "${purge[@]}"
+}
+pg_clients_problems() {
+  local plan action client extra
+  plan=$(pg_clients_plan) || { problems+=("the purge of the older PostgreSQL clients cannot be planned (dpkg-query or apt-get failed)"); return 0; }
+  while read -r action client extra; do
+    case $action in
+      purge) problems+=("$client installed and needed by no package, purged by the next worker update project") ;;
+      keep) notice "$client kept: purging it would also remove $extra" ;;
+    esac
+  done <<<"$plan"
+}
+
+project_packages() {
+  local supabase_tag=${RELEASE[supabase]}
+  fetch "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o "$tmp/awscli.zip"
+  unzip -q "$tmp/awscli.zip" -d "$tmp"
+  "$tmp/aws/install" --update >/dev/null
+  if resolved supabase; then
+    fetch "https://github.com/supabase/cli/releases/download/$supabase_tag/supabase_${supabase_tag#v}_linux_amd64.deb" -o "$tmp/supabase_${supabase_tag#v}_linux_amd64.deb"
+    release_verified supabase/cli "$supabase_tag" "$tmp/supabase_${supabase_tag#v}_linux_amd64.deb" digest || die "supabase: release asset not verified"
+    apt_get install "$tmp/supabase_${supabase_tag#v}_linux_amd64.deb"
+  fi
+  if [ ! -e /etc/apt/sources.list.d/google-chrome.sources ]; then
+    verified_key google "$GOOGLE_SIGNING_KEY_URL" "$tmp/google.gpg" "$GOOGLE_SIGNING_KEY"
+    install_file "$KEYRINGS/google-chrome.gpg" 644 root "$tmp/google.gpg"
+    echo "deb [arch=amd64 signed-by=/usr/share/keyrings/google-chrome.gpg] https://dl.google.com/linux/chrome/deb/ stable main" >/etc/apt/sources.list.d/google-chrome.list
+    apt_update
+  fi
+  apt_get install google-chrome-stable tigervnc-standalone-server tigervnc-tools python3-venv
+  apt_get install --no-install-recommends "${UBUNTU_TOOLS[@]}"
+  pg_clients_purge
+  [ -x "$WEBSOCKIFY/bin/pip" ] || python3 -m venv "$WEBSOCKIFY"
+  "$WEBSOCKIFY/bin/pip" install -q --upgrade websockify
+  [ -e /etc/apt/sources.list.d/google-chrome.sources ] && [ ! -e /etc/apt/sources.list.d/google-chrome.list ] || die "google-chrome-stable did not take over its apt source (google-chrome.sources)"
+  fnm_fetch "$DEV_HOME/.local/share/fnm" "$DEV"
+  ! resolved go || go_update "${RELEASE[go]}"
+  ! resolved composer || composer_update "${RELEASE[composer]}"
+  ! resolved yq || yq_update "${RELEASE[yq]}"
+  ! resolved shellcheck || shellcheck_update "${RELEASE[shellcheck]}"
+}
+
+go_update() {
+  local version=$1 tarball=$1.linux-amd64.tar.gz bin
+  if [ "$(head -1 "$GO_ROOT/VERSION" 2>/dev/null)" != "$version" ]; then
+    fetch "https://dl.google.com/go/$tarball" -o "$tmp/$tarball"
+    fetch "https://dl.google.com/go/$tarball.asc" -o "$tmp/$tarball.asc"
+    verified_key google "$GOOGLE_SIGNING_KEY_URL" "$tmp/google.gpg" "$GOOGLE_SIGNING_KEY"
+    [ "$(gpgv --status-fd 1 --keyring "$tmp/google.gpg" "$tmp/$tarball.asc" "$tmp/$tarball" 2>/dev/null | awk '$2 == "VALIDSIG" {print $12}')" = "$GOOGLE_SIGNING_KEY" ] || die "go: $tarball is not signed by $GOOGLE_SIGNING_KEY"
+    rm -rf "$GO_ROOT.new" && mkdir "$GO_ROOT.new"
+    tar -xzf "$tmp/$tarball" -C "$GO_ROOT.new" --strip-components=1
+    rm -rf "$GO_ROOT" && mv "$GO_ROOT.new" "$GO_ROOT"
+  fi
+  for bin in go gofmt; do
+    ln -sfn "$GO_ROOT/bin/$bin" "/usr/local/bin/$bin"
+  done
+  [ "$(go env GOVERSION)" = "$version" ] || die "go: $(go env GOVERSION) installed, expected $version"
+  sudo -H -u "$DEV" sh -c 'cd && go telemetry off'
+}
+
+composer_update() {
+  local version=$1
+  [ "$(php /usr/local/bin/composer --version 2>/dev/null | awk '{print $3; exit}')" != "$version" ] || return 0
+  fetch "https://getcomposer.org/download/$version/composer.phar" -o "$tmp/composer.phar"
+  fetch https://composer.github.io/releases.pub -o "$tmp/composer-releases.pub"
+  [ "$(sha256sum "$tmp/composer-releases.pub" | cut -d' ' -f1)" = "$COMPOSER_KEY_SHA256" ] || die "composer: release signing key is not $COMPOSER_KEY_SHA256"
+  fetch "https://getcomposer.org/download/$version/composer.phar.sig" | python3 -c 'import base64, json, sys; sys.stdout.buffer.write(base64.b64decode(json.load(sys.stdin)["sha384"]))' >"$tmp/composer.phar.sig"
+  openssl dgst -sha384 -verify "$tmp/composer-releases.pub" -signature "$tmp/composer.phar.sig" "$tmp/composer.phar" >/dev/null || die "composer: composer.phar $version is not signed by the Composer release key"
+  install -m 755 "$tmp/composer.phar" /usr/local/bin/composer.new
+  mv /usr/local/bin/composer.new /usr/local/bin/composer
+  [ "$(php /usr/local/bin/composer --version 2>/dev/null | awk '{print $3; exit}')" = "$version" ] || die "composer: installed version is not $version"
+}
+
+yq_update() {
+  local tag=$1
+  [ "$(yq --version 2>/dev/null | awk '{print $NF}')" != "$tag" ] || return 0
+  fetch "https://github.com/mikefarah/yq/releases/download/$tag/yq_linux_amd64" -o "$tmp/yq_linux_amd64"
+  GH_TOKEN=$GITHUB_TOKEN release_verified mikefarah/yq "$tag" "$tmp/yq_linux_amd64" release || die "yq: release asset not verified"
+  install -m 755 "$tmp/yq_linux_amd64" /usr/local/bin/yq.new
+  mv /usr/local/bin/yq.new /usr/local/bin/yq
+  [ "$(yq --version | awk '{print $NF}')" = "$tag" ] || die "yq: installed $(yq --version), expected $tag"
+}
+
+shellcheck_update() {
+  local tag=$1 archive=shellcheck-$1.linux.x86_64.tar.xz
+  [ "v$(/usr/local/bin/shellcheck --version 2>/dev/null | sed -n 's/^version: //p')" != "$tag" ] || return 0
+  fetch "https://github.com/koalaman/shellcheck/releases/download/$tag/$archive" -o "$tmp/$archive"
+  release_verified koalaman/shellcheck "$tag" "$tmp/$archive" digest || die "shellcheck: release asset not verified"
+  tar -xJf "$tmp/$archive" -C "$tmp"
+  install -m 755 "$tmp/shellcheck-$tag/shellcheck" /usr/local/bin/shellcheck.new
+  mv /usr/local/bin/shellcheck.new /usr/local/bin/shellcheck
+  [ "v$(shellcheck --version | sed -n 's/^version: //p')" = "$tag" ] || die "shellcheck: installed $(shellcheck --version | sed -n 's/^version: //p'), expected $tag"
+}
+
+cli_alias() {
+  [ "$(readlink "$ALIAS_PATH" 2>/dev/null)" != "$CLI_PATH" ] || return 0
+  ln -sfn "$CLI_PATH" "$ALIAS_PATH.new" && mv -T "$ALIAS_PATH.new" "$ALIAS_PATH" || die "cannot link $ALIAS_PATH to $CLI_PATH"
+}
+
+update_project() {
+  read_releases relay
+  take_lock
+  cli_alias
+  install_system_files
+  bashrc_path
+  require_idle
+  tmp=
+  trap 'rm -rf "$tmp"' EXIT
+  tmp=$(mktemp -d)
+  vendor_tracks
+  system_upgrade
+  vendor_quiet
+  project_packages
+  as_dev node_runtime
+  as_dev npm_tools "${RELEASE[corepack]}"
+  as_dev retry playwright_deps
+  ! resolved bun || as_dev bun_update "${RELEASE[bun]}"
+  ! resolved twg || twg_install "${RELEASE[twg]}"
+  ! resolved uv || GH_TOKEN=$GITHUB_TOKEN as_dev uv_update "${RELEASE[uv]}"
+  ! resolved deno || GH_TOKEN=$GITHUB_TOKEN as_dev deno_update "${RELEASE[deno]}"
+  ! resolved rustup || ! resolved rust || as_dev retry rust_update "${RELEASE[rustup]}" "${RELEASE[rust]}"
+  agents_update
+  as_dev relay_profile "$RELAY_URL"
+  as_dev retry plugins
+  install_user_files "${PATH_DROPINS[@]}"
+  happier_daemon
+  remote_control
+  serve_rehost
+  browser_units
+  [ "$(browser_state)" != "$(browser_all enabled)" ] || vnc_publish
+  versions_manifest
+}
+
+update_fnm() {
+  read_releases
+  take_lock
+  tmp=
+  trap 'rm -rf "$tmp"' EXIT
+  tmp=$(mktemp -d)
+  as_dev mkdir -p "$DEV_HOME/.local/share/fnm"
+  fnm_fetch "$DEV_HOME/.local/share/fnm" "$DEV"
+}
+
+update_agents() {
+  read_releases relay
+  take_lock
+  require_idle
+  agents_update
+  as_dev relay_profile "$RELAY_URL"
+  happier_daemon
+  remote_control
+  versions_manifest
+}
+
+update_admin() {
+  local fnm=/usr/local/lib/fnm/fnm current versions v
+  read_releases
+  take_lock
+  cli_alias
+  serve_rehost
+  apt_update
+  system_upgrade
+  vendor_quiet
+  tmp=$(mktemp -d)
+  trap 'rm -rf "$tmp"' EXIT
+  fnm_fetch /usr/local/lib/fnm root
+  export FNM_DIR=/opt/fnm
+  "$fnm" install "$NODE_MAJOR"
+  "$fnm" default "$NODE_MAJOR"
+  current=$("$fnm" exec --using=default node -v)
+  [[ $current == "v$NODE_MAJOR".* ]] || die "admin default Node is $current, expected Node $NODE_MAJOR"
+  versions=$("$fnm" list | grep -o "v[0-9][0-9.]*") || die "admin: fnm list failed"
+  for v in $versions; do
+    [ "$v" = "$current" ] || "$fnm" uninstall "$v"
+  done
+  for v in node npm npx; do
+    ln -sfn "$FNM_DIR/aliases/default/bin/$v" "/usr/local/bin/$v"
+  done
+}
+
+browser_on() {
+  take_lock
+  sudo -u "$DEV" sh -c 'umask 077 && mkdir -p "${1%/*}" && { [ -s "$1" ] || tr -dc A-Za-z0-9 </dev/urandom | head -c 8 >"$1"; } && grep -qxE "[A-Za-z0-9]{8}" "$1"' _ "$VNC_PASSWORD" || die "$VNC_PASSWORD does not hold an 8-character VNC password"
+  browser_units
+  vnc_publish
+  user_systemctl enable --now --quiet "${BROWSER_UNITS[@]}"
+  devtools_up
+  echo "agent browser on"
+}
+
+browser_off() {
+  take_lock
+  user_systemctl disable --now --quiet "${BROWSER_UNITS[@]}"
+  [ "$(browser_state)" = "$(browser_all disabled)" ] || die "${BROWSER_UNITS[*]} still enabled"
+  vnc_unpublish
+  echo "agent browser off"
+}
+
+browser_reset() {
+  local enabled
+  take_lock
+  require_idle
+  enabled=$(user_systemctl show -p UnitFileState --value agent-chrome.service)
+  user_systemctl stop agent-chrome.service
+  rm -rf -- "$CHROME_PROFILE"
+  [ ! -e "$CHROME_PROFILE" ] || die "$CHROME_PROFILE not removed"
+  echo "agent Chrome profile wiped"
+  [ "$enabled" = enabled ] || return 0
+  user_systemctl start agent-chrome.service
+  devtools_up
+  echo "agent Chrome restarted with a clean profile"
+}
+
+declared() {
+  render "$1" | cmp -s - "$1" && [ "$(stat -c '%a %U' "$1")" = "$2 $3" ] || problems+=("$1 differs from its declaration (content, mode $2 or owner $3)")
+}
+check() {
+  local problems=() entry path code=0 state
+  take_lock
+  for entry in "${SYSTEM_FILES[@]}"; do
+    declared "${entry% *}" "${entry#* }" root
+  done
+  for path in "${PATH_DROPINS[@]}" $(browser_files); do
+    declared "$path" 644 "$DEV"
+  done
+  declared "$TWG_WRAPPER" 755 "$DEV"
+  bashrc_content "$DEV_HOME/.bashrc" | cmp -s - "$DEV_HOME/.bashrc" || problems+=("$DEV_HOME/.bashrc does not start with the PATH of DEV_PATH")
+  profile_problems
+  vendor_problems
+  [ "$(sudo -H -u "$DEV" bash -c '. "$HOME/.bashrc"; command -v twg')" = "$TWG_WRAPPER" ] || problems+=("twg in the shell of $DEV is not $TWG_WRAPPER")
+  pg_clients_problems
+  vendor_quiet_problems
+  systemctl is-active --quiet otelcol-contrib || problems+=("otelcol-contrib not active")
+  [ "$(readlink "$ALIAS_PATH")" = "$CLI_PATH" ] || problems+=("$ALIAS_PATH is not a link to $CLI_PATH")
+  sudo -H -u "$DEV" bash -c '. "$HOME/.bashrc"; set -e; [ "$(command -v node)" = "$HOME/$2/node" ]; node -v | grep -q "^v$1\."' _ "$NODE_MAJOR" "$NODE_DEFAULT_BIN" || problems+=("node is not the fnm default Node $NODE_MAJOR")
+  sudo -H -u "$DEV" bash -c '. "$HOME/.bashrc"; python3 -c "import langfuse"' || problems+=("Python SDK langfuse not importable for $DEV")
+  sudo -H -u "$DEV" bash -c '. "$HOME/.bashrc"; claude plugin list --json | jq -e "[\"langfuse-observability@langfuse-observability\", \"codex@openai-codex\"] - [.[] | select(.enabled) | .id] | length == 0"' >/dev/null || problems+=("Claude plugins langfuse-observability or codex@openai-codex missing or disabled")
+  [ -r "$DEV_HOME/.npm-global/lib/node_modules/@langfuse/codex-observability-plugin/dist/index.mjs" ] || problems+=("Codex Langfuse tracer missing")
+  as_dev codex_hooks_loaded "$(hooks_of codex)" || problems+=("Codex does not load the declared system hooks")
+  if ! state=$(browser_state); then
+    problems+=("systemd user manager of $DEV unreachable")
+  elif [ "$state" = "$(browser_all enabled)" ]; then
+    [ "$(user_systemctl is-active "${BROWSER_UNITS[@]}" | paste -sd' ')" = "$(browser_all active)" ] && curl -fs -o /dev/null "$DEVTOOLS" || problems+=("agent browser enabled but not running")
+    vnc_served || problems+=("agent browser enabled but $VNC_WS_PATH not published alone by tailscale serve on HTTPS $VNC_PORT to $(vnc_target)")
+  elif [ "$state" != "$(browser_all disabled)" ]; then
+    problems+=("browser units are '$state', expected all enabled or all disabled")
+  elif ! vnc_absent; then
+    problems+=("agent browser disabled but HTTPS $VNC_PORT still published by tailscale serve")
+  fi
+  jq -e '.prompt == false and .output == "json" and .autoOpenLinksInBrowser == false and .disableTelemetry == true' "$M365_CONFIG" >/dev/null 2>&1 || problems+=("CLI for Microsoft 365 not set up for scripting with telemetry off ($M365_CONFIG)")
+  [ "$(sudo -H -u "$DEV" sh -c 'cd && go telemetry' 2>/dev/null)" = off ] || problems+=("Go telemetry not off for $DEV (go telemetry off)")
+  sudo -H -u "$DEV" bash -c 'for m in pnpm yarn; do [ "$(readlink -f "$HOME/.npm-global/bin/$m")" = "$(readlink -f "$HOME/.npm-global/lib/node_modules/corepack/dist/$m.js")" ] || exit 1; done' || problems+=("pnpm and yarn are not the corepack shims of ~/.npm-global/bin")
+  activity >/dev/null || code=$?
+  [ "$code" = "$STATUS_IDLE" ] || [ "$code" = "$STATUS_BUSY" ] || problems+=("agent tracking broken (agent-status exit $code)")
+  python3 -c 'import json, sys; m = json.load(open(sys.argv[1])); names = [line.split("|")[0] for line in sys.argv[2].splitlines()]; assert [t["name"] for t in m["tools"]] == names and all(t["version"] for t in m["tools"])' "$VERSIONS" "$(printf '%s\n' "${TOOLS[@]}")" 2>/dev/null || problems+=("$VERSIONS missing or not listing every tool")
+  local pulled=1
+  ! docker image inspect hello-world >/dev/null 2>&1 || pulled=0
+  docker run --rm --pull=missing hello-world >/dev/null 2>&1 || problems+=("docker run hello-world failed")
+  [ "$pulled" = 0 ] || docker image rm hello-world >/dev/null || problems+=("hello-world image pulled by worker check not removed")
+  if [ ${#problems[@]} -gt 0 ]; then
+    printf 'worker check: %s\n' "${problems[@]}" >&2
+    exit "$EXIT_FAILURE"
+  fi
+  echo "worker check: ok"
+}
+
+product_version() {
+  local version
+  version=$(cat "$PRODUCT_VERSION") || die "$PRODUCT_VERSION unreadable"
+  [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "$PRODUCT_VERSION does not hold a x.y.z version: $version"
+  echo "$version"
+}
+
+# twg login refuses to run without a terminal: script gives it one, TWG_PLAIN_TUI keeps its output to plain lines (URL, code), stdin closed skips its browser prompt; the exit code is twg's
+twg_login() {
+  sudo -H -u "$DEV" env TWG_PLAIN_TUI=1 bash -c 'cd "$HOME"; . "$HOME/.bashrc"; exec script -qfec "twg login --force" /dev/null </dev/null'
+}
+
+exit_codes() {
+  printf '{"failure": %s, "usage": %s, "tracking_broken": %s, "lock_busy": %s, "agent_busy": %s, "agent_status": {"busy": %s, "idle": %s, "broken": %s}}\n' "$EXIT_FAILURE" "$EXIT_USAGE" "$EXIT_TRACKING_BROKEN" "$EXIT_LOCK_BUSY" "$EXIT_AGENT_BUSY" "$STATUS_BUSY" "$STATUS_IDLE" "$STATUS_BROKEN"
+}
+
+case ${1-}:${2-}:$# in
+  --version::1) product_version ;;
+  releases::1) releases ;;
+  fetch:*:3) fetch -o "$3" "$2" ;;
+  update:project:2) update_project ;;
+  update:admin:2) update_admin ;;
+  update:agents:2) update_agents ;;
+  update:fnm:2) update_fnm ;;
+  browser:on:2) browser_on ;;
+  browser:off:2) browser_off ;;
+  browser:reset:2) browser_reset ;;
+  agent-status::1) activity || exit $? ;;
+  check::1) check ;;
+  versions::1) cat "$VERSIONS" ;;
+  exit-codes::1) exit_codes ;;
+  login:twg:2) twg_login || exit $? ;;
+  *) usage ;;
+esac

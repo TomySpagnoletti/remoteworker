@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo=$(cd "$(dirname "$0")/.." && pwd)
+config=$repo/.gitleaks.toml
+. "$repo/scripts/test-lib.sh"
+
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/gitleaks-rules-test.XXXXXX")
+trap 'rm -rf -- "$tmp"' EXIT
+mkdir "$tmp/values" "$tmp/tree" "$tmp/hook"
+
+python3 -I - "$tmp/values" <<'PY'
+import os, secrets, string, sys, uuid
+out = sys.argv[1]
+alnum = string.ascii_letters + string.digits
+bech32 = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+def rand(alphabet, n):
+    return "".join(secrets.choice(alphabet) for _ in range(n))
+cases = {}
+for kind in ("api", "auth", "client", "scim", "webhook"):
+    cases[f"tailscale-{kind}"] = ("tailscale-key", f"tskey-{kind}-k{rand(alnum, 10)}CNTRL-{rand(alnum, 30)}")
+cases["supabase"] = ("supabase-access-token", "sbp_" + secrets.token_hex(20))
+cases["google-oauth"] = ("google-oauth-client-secret", "GOCSPX-" + rand(alnum + "_-", 28))
+cases["langfuse-public"] = ("langfuse-api-key", f"pk-lf-{uuid.uuid4()}")
+cases["langfuse-secret"] = ("langfuse-api-key", f"sk-lf-{uuid.uuid4()}")
+resend = list(rand(alnum + "_", 36)) + list("0OIl")
+secrets.SystemRandom().shuffle(resend)
+cases["resend"] = ("resend-api-key", "re_" + "".join(resend))
+for prefix in ("vcp", "vci", "vca", "vcr", "vck"):
+    cases[f"vercel-{prefix}"] = ("vercel-token", f"{prefix}_{rand(alnum, 32)}")
+cases["anthropic-oauth"] = ("anthropic-oauth-token", f"sk-ant-oat01-{rand(alnum + '_-', 93)}AA")
+argon2 = f"$argon2id$v=19$m=19456,t=2,p=1${rand(alnum + '+/', 22)}${rand(alnum + '+/', 43)}"
+cases["argon2"] = ("argon2-hash", argon2)
+cases["argon2-escaped"] = ("argon2-hash", "ADMIN_PASSWORD_HASH=" + argon2.replace("$", "\\$"))
+cases["github-classic"] = ("github-pat", "ghp_" + rand(alnum, 36))
+cases["github-fine-grained"] = ("github-fine-grained-pat", "github_pat_" + rand(alnum + "_", 82))
+cases["anthropic-api"] = ("anthropic-api-key", f"sk-ant-api03-{rand(alnum + '_-', 93)}AA")
+cases["age"] = ("age-secret-key", "AGE-SECRET-KEY-1" + rand(bech32, 58).upper())
+for name, (rule, value) in cases.items():
+    with open(os.path.join(out, f"{name}.txt"), "w") as f:
+        f.write(f"{rule}\n{value}\n")
+PY
+
+gitleaks dir --no-banner --redact --exit-code 0 --config "$config" --report-format json --report-path "$tmp/values.json" "$tmp/values" 2>/dev/null
+for file in "$tmp"/values/*.txt; do
+  name=$(basename "$file" .txt)
+  rule=$(head -1 "$file")
+  check "$name is reported by $rule" python3 -I -c 'import json, sys; sys.exit(0 if any(f["File"].endswith("/" + sys.argv[2]) and f["RuleID"] == sys.argv[3] for f in json.load(open(sys.argv[1]))) else 1)' "$tmp/values.json" "$name.txt" "$rule"
+done
+
+check "the git history has no finding" gitleaks git --no-banner --redact --log-level error --config "$config" "$repo"
+
+git -C "$repo" archive HEAD | tar -x -C "$tmp/tree"
+while IFS= read -r -d '' path; do
+  if [ -e "$repo/$path" ] || [ -L "$repo/$path" ]; then printf '%s\0' "$path"; fi
+done < <(git -C "$repo" ls-files -z --cached --others --exclude-standard) | tar -c -C "$repo" --null -T - -f - | tar -x -C "$tmp/tree" -f -
+check "HEAD and the working tree's tracked and new files have no finding" gitleaks dir --no-banner --redact --log-level error --config "$config" "$tmp/tree"
+
+printf '[extend]\nuseDefault = true\n' > "$tmp/default-only.toml"
+git -C "$tmp/hook" init -q
+mkdir "$tmp/hook/.githooks"
+cp "$repo/.githooks/pre-commit" "$tmp/hook/.githooks/pre-commit"
+cp "$config" "$tmp/hook/.gitleaks.toml"
+git -C "$tmp/hook" -c user.name=test -c user.email=test@example.test -c core.hooksPath=/dev/null add -A
+git -C "$tmp/hook" -c user.name=test -c user.email=test@example.test -c core.hooksPath=/dev/null commit -q -m base
+printf 'TS_AUTHKEY=%s\n' "$(sed -n 2p "$tmp/values/tailscale-auth.txt")" > "$tmp/hook/site.env"
+git -C "$tmp/hook" add site.env
+export GITLEAKS_CONFIG=$tmp/default-only.toml GITLEAKS_CONFIG_TOML=$(cat "$tmp/default-only.toml")
+check "a config from the environment alone lets the staged Tailscale key through" bash -c 'cd "$1" && gitleaks git --pre-commit --staged --no-banner --redact --log-level error .' _ "$tmp/hook"
+check "the hook refuses the staged Tailscale key despite that environment" bash -c '! git -C "$1" -c user.name=test -c user.email=test@example.test -c core.hooksPath=.githooks commit -q -m leak >/dev/null 2>&1 && [ "$(git -C "$1" rev-list --count HEAD)" = 1 ]' _ "$tmp/hook"
+unset GITLEAKS_CONFIG GITLEAKS_CONFIG_TOML
+
+finish_checks

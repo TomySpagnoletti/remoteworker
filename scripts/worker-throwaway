@@ -1,0 +1,146 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+KEY=user.worker-throwaway
+STATE=/var/lib/worker-throwaway
+LANGFUSE_RECHECK=3600
+SELF=/usr/local/sbin/worker-throwaway
+SWEEP_LOCK=/run/lock/worker-throwaway.lock
+RECHECK_LOCK=/run/lock/worker-throwaway-recheck.lock
+NAME='^t-[a-z0-9-]{1,40}$'
+
+usage() {
+  echo "usage: worker-throwaway launch <prefix> <owner pid> [--image <alias or fingerprint>] [--memory <size>] | worker-throwaway drop <name> | worker-throwaway sweep" >&2
+  exit 64
+}
+
+incus_projects() { incus --project projects "$@" </dev/null; }
+boot_id() { cat /proc/sys/kernel/random/boot_id; }
+start_of() { local stat; stat=$(cat "/proc/$1/stat" 2>/dev/null) || return 1; read -r -a stat <<<"${stat##*) }"; echo "${stat[19]}"; }
+mark_of() { incus_projects config get "$1" "$KEY"; }
+presence() { local out; out=$(incus_projects list "^$1\$" -f csv -c n) || return 2; [ -n "$out" ]; }
+
+owner_alive() {
+  local boot pid start
+  IFS=: read -r boot pid start <<<"$1"
+  [ "$boot" = "$(boot_id)" ] && [ "$(start_of "$pid")" = "$start" ]
+}
+
+langfuse_purge() {
+  incus --project default exec admin -- bash -c '
+    set -euo pipefail
+    for _ in $(seq 20); do
+      traces=$(langfuse-api GET "/api/public/v2/observations?environment=$1&fromStartTime=$2&limit=1000" | jq -c "[.data[].traceId] | unique")
+      [ "$traces" != "[]" ] || { echo 0; exit 0; }
+      langfuse-api DELETE /api/public/traces "{\"traceIds\": $traces}" >/dev/null
+      sleep 15
+    done
+    echo "Langfuse traces of $1 still listed after 20 deletions" >&2
+    exit 1' _ "$1" "$(date -u -d "@$(($2 - 600))" +%Y-%m-%dT%H:%M:%SZ)" </dev/null 2> >(head -c 4096 >&2) | head -c 64
+}
+
+launch() {
+  local prefix=$1 owner=$2 image=template memory=4GiB name start created
+  shift 2
+  while [ $# -gt 0 ]; do
+    case $1:$# in
+      --image:*) [ $# -ge 2 ] || usage; image=$2; shift 2 ;;
+      --memory:*) [ $# -ge 2 ] || usage; memory=$2; shift 2 ;;
+      *) usage ;;
+    esac
+  done
+  start=$(start_of "$owner") || { echo "worker-throwaway: owner process $owner not found" >&2; exit 1; }
+  name=$prefix-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')
+  [[ $name =~ $NAME ]] || { echo "worker-throwaway: name $name must match $NAME" >&2; exit 64; }
+  created=$(date +%s)
+  install -d -m 700 "$STATE"
+  echo "$created $(boot_id):$owner:$start" >"$STATE/$name"
+  incus_projects launch "$image" "$name" -p default -p project -c "$KEY=$(boot_id):$owner:$start:$created" -c user.worker-refresh=skip -c limits.memory="$memory" >/dev/null
+  timeout 180 incus --project projects exec "$name" -- sh -c 'until systemctl is-active --quiet otelcol-contrib 2>/dev/null && [ -d "/run/user/$(id -u dev)" ]; do sleep 2; done' </dev/null || { echo "worker-throwaway: $name did not boot" >&2; drop "$name" >&2; exit 1; }
+  echo "$name"
+}
+
+remove() {
+  local name=$1 created owner present=0
+  read -r created owner _ <"$STATE/$name"
+  [ -n "$(mark_of "$name")" ] || { echo "worker-throwaway: $name has no $KEY mark, refusing to delete it" >&2; return 1; }
+  incus_projects delete -f "$name" || true
+  presence "$name" || present=$?
+  [ "$present" = 1 ] || { echo "worker-throwaway: $name not confirmed deleted" >&2; return 1; }
+  echo "$created $owner $(date +%s)" >"$STATE/$name"
+}
+
+purge() {
+  local name=$1 created owner deleted failed=0 left
+  read -r created owner deleted <"$STATE/$name"
+  [[ $deleted =~ ^[0-9]+$ ]] || { echo "worker-throwaway: $name has no recorded deletion time" >&2; return 1; }
+  incus --project default exec admin -- /usr/local/sbin/signoz-purge project "$name" </dev/null >/dev/null || { echo "worker-throwaway: SigNoz data of $name not purged" >&2; failed=1; }
+  if left=$(langfuse_purge "$name" "$created"); then
+    [ "$failed" = 1 ] || [ "$left" != 0 ] || [ $(($(date +%s) - deleted)) -le "$LANGFUSE_RECHECK" ] || rm "$STATE/$name"
+  else
+    echo "worker-throwaway: Langfuse traces of $name not deleted" >&2
+    failed=1
+  fi
+  [ ! -e "$STATE/$name" ] || schedule_recheck "$name" || failed=1
+  return "$failed"
+}
+
+schedule_recheck() {
+  (
+    flock -w 60 9 || { echo "worker-throwaway: $RECHECK_LOCK busy, recheck of $1 not scheduled" >&2; exit 1; }
+    [ -z "$(systemctl list-units --type=timer --state=waiting --plain --no-legend 'worker-throwaway-recheck-*')" ] || exit 0
+    systemd-run --quiet --collect --timer-property=RemainAfterElapse=no --unit="worker-throwaway-recheck-$(date +%s)" --on-active=$((LANGFUSE_RECHECK + 300)) "$SELF" sweep || { echo "worker-throwaway: recheck of $1 not scheduled" >&2; exit 1; }
+  ) 9>"$RECHECK_LOCK"
+}
+
+drop() {
+  local name=$1 created owner deleted present=0
+  [[ $name =~ $NAME ]] || { echo "worker-throwaway: $name is not a throwaway name" >&2; return 64; }
+  [ -s "$STATE/$name" ] || { echo "worker-throwaway: $name was not launched by worker-throwaway" >&2; return 1; }
+  presence "$name" || present=$?
+  case $present in
+    0) remove "$name" || return 1 ;;
+    1) read -r created owner deleted <"$STATE/$name"; [ -n "$deleted" ] || echo "$created $owner $(date +%s)" >"$STATE/$name" ;;
+    *) echo "worker-throwaway: cannot read whether $name exists" >&2; return 1 ;;
+  esac
+  purge "$name"
+}
+
+sweep() {
+  local name names mark created owner deleted present failed=0
+  exec 7>"$SWEEP_LOCK"
+  flock -w 600 7 || { echo "worker-throwaway: another sweep holds $SWEEP_LOCK" >&2; return 1; }
+  names=$(incus_projects list -f csv -c n) || { echo "worker-throwaway: cannot list the instances of projects" >&2; return 1; }
+  for name in $names; do
+    mark=$(mark_of "$name") || { echo "worker-throwaway: cannot read the mark of $name" >&2; failed=1; continue; }
+    [ -n "$mark" ] && ! owner_alive "${mark%:*}" || continue
+    [ -s "$STATE/$name" ] || echo "${mark##*:} ${mark%:*}" >"$STATE/$name"
+    mark=$(mark_of "$name") || { failed=1; continue; }
+    [ -n "$mark" ] && ! owner_alive "${mark%:*}" || continue
+    remove "$name" && purge "$name" && echo "dropped $name" || failed=1
+  done
+  for name in $(ls "$STATE" 2>/dev/null); do
+    [[ $name =~ $NAME ]] || { echo "worker-throwaway: $STATE/$name is not a throwaway state file" >&2; failed=1; continue; }
+    present=0
+    presence "$name" || present=$?
+    case $present in
+      0) continue ;;
+      1) ;;
+      *) echo "worker-throwaway: cannot read whether $name exists, left for the next sweep" >&2; failed=1; continue ;;
+    esac
+    read -r created owner deleted <"$STATE/$name"
+    if [ -z "$deleted" ]; then
+      ! owner_alive "$owner" || continue
+      echo "$created $owner $(date +%s)" >"$STATE/$name"
+    fi
+    purge "$name" && echo "rechecked $name" || failed=1
+  done
+  return "$failed"
+}
+
+case ${1-}:$# in
+  launch:*) [ $# -ge 3 ] || usage; shift; launch "$@" ;;
+  drop:2) drop "$2" ;;
+  sweep:1) sweep ;;
+  *) usage ;;
+esac

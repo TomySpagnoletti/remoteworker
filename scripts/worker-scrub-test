@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+set -uo pipefail
+
+[ "$(id -u)" = 0 ] || { echo "worker-scrub-test: run as root on the host, next to worker-scrub" >&2; exit 2; }
+dir=$(cd "$(dirname "$0")" && pwd)
+work=$(mktemp -d /root/t-scrub.XXXXXX)
+cleanup() {
+  mountpoint -q "$work/mnt" && umount "$work/mnt"
+  rm -rf "$work"
+}
+trap cleanup EXIT
+passed=0
+failed=0
+ok() { if "$@"; then passed=$((passed + 1)); else failed=$((failed + 1)); echo "FAIL: $*" >&2; fi; }
+has() { grep -Eq -- "$1" "$2"; }
+result() { python3 -c 'import json, sys; r = json.load(open(sys.argv[1])); print(r["ok"], r["errors"], r["exit"])' "$work/state/last.json"; }
+
+mkdir "$work/mnt"
+printf '#!/bin/sh\n{ echo "SUBJECT $1"; cat; } >> %s/mails\n' "$work" >"$work/notify"
+chmod 755 "$work/notify"
+sed -e "s#^POOL=.*#POOL=$work/mnt#" -e "s#^STATE=.*#STATE=$work/state#" -e "s#^MAINT_LOCK=.*#MAINT_LOCK=$work/lock#" -e "s#^LOCK_WAIT=.*#LOCK_WAIT=2#" -e "s#^NOTIFY=.*#NOTIFY=$work/notify#" "$dir/worker-scrub" >"$work/worker-scrub"
+chmod 755 "$work/worker-scrub"
+truncate -s 512M "$work/pool.img"
+mkfs.btrfs -q -d single -m dup "$work/pool.img" || exit 1
+mount -o loop "$work/pool.img" "$work/mnt" || exit 1
+python3 -c 'import sys; open(sys.argv[1], "wb").write(b"worker-scrub-test-pattern-" * 40000)' "$work/mnt/data"
+sync
+
+echo "== healthy pool: ok, no mail"
+"$work/worker-scrub" >/dev/null 2>&1
+ok [ $? -eq 0 ]
+ok [ "$(result)" = "True 0 0" ]
+ok [ ! -e "$work/mails" ]
+
+echo "== maintenance lock held: scrub skipped, explicit failure"
+flock "$work/lock" sleep 5 &
+sleep 1
+"$work/worker-scrub" 2>"$work/err" >/dev/null
+ok [ $? -eq 1 ]
+ok has "held by worker-refresh or worker-backup" "$work/err"
+ok has "^SUBJECT scrub of $work/mnt FAILED: .*held by worker-refresh or worker-backup" "$work/mails"
+ok [ "$(result)" = "True 0 0" ]
+wait
+rm "$work/mails"
+
+echo "== data block altered on disk: checksum error, failure recorded and mailed"
+umount "$work/mnt"
+offset=$(grep -obUaF "worker-scrub-test-pattern-" "$work/pool.img" | head -1 | cut -d: -f1)
+printf 'X' | dd of="$work/pool.img" bs=1 seek="$offset" conv=notrunc status=none
+mount -o loop "$work/pool.img" "$work/mnt" || exit 1
+"$work/worker-scrub" >/dev/null 2>&1
+ok [ $? -eq 1 ]
+ok [ "$(result | cut -d' ' -f1)" = False ]
+ok [ "$(result | cut -d' ' -f2)" -ge 1 ]
+ok has "^SUBJECT scrub of $work/mnt FAILED: scrub exited [0-9]+, [1-9][0-9]* errors detected \(csum_errors [0-9]+\), [0-9]+ uncorrectable, 0 corrected" "$work/mails"
+ok has "csum_errors: [1-9]" "$work/mails"
+
+echo "== pool not mounted: explicit failure"
+umount "$work/mnt"
+"$work/worker-scrub" 2>"$work/err" >/dev/null
+ok [ $? -eq 1 ]
+ok has "not mounted" "$work/err"
+ok has "^SUBJECT scrub of $work/mnt FAILED: $work/mnt not mounted, scrub skipped" "$work/mails"
+
+echo "passed $passed, failed $failed"
+[ "$failed" -eq 0 ]

@@ -1,0 +1,9 @@
+[Unit]
+Description=Repeat of recent SigNoz project purges once SigNoz has flushed its usage meter past them
+
+[Timer]
+OnCalendar=*-*-* *:00/5:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

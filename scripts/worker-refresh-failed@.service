@@ -1,0 +1,9 @@
+[Unit]
+Description=Report a %i run that died without reporting (status, mail, copy to admin)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/worker-refresh report-failure %i
+TimeoutStartSec=15min
+MemoryMax=4G
+LimitFSIZE=2G

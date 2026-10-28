@@ -1,0 +1,19 @@
+[Unit]
+Description=Purge again the SigNoz usage meter of deleted projects once a meter flush follows their deletion
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/signoz-purge late
+TimeoutStartSec=10800
+RuntimeDirectory=signoz-purge
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+StateDirectory=signoz-purge
+StateDirectoryMode=0700
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6

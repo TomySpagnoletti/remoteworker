@@ -1,0 +1,9 @@
+[Unit]
+Description=Nightly off-server backup of the host and the Incus database
+
+[Timer]
+OnCalendar=*-*-* 02:30:00
+Unit=worker-backup@nightly.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,8 @@
+[Unit]
+Description=Retry deferred project updates every hour
+
+[Timer]
+OnCalendar=hourly
+
+[Install]
+WantedBy=timers.target

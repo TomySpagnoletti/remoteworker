@@ -1,0 +1,1080 @@
+#!/usr/bin/env bash
+set -uo pipefail
+umask 077
+
+STATE=/var/lib/worker-refresh
+CLI=/usr/local/lib/worker/worker
+VERSION_FILE=/usr/local/lib/worker/VERSION
+THROWAWAY=/usr/local/sbin/worker-throwaway
+COLLECTOR_CONFIG=/usr/local/lib/worker/otelcol-project.yaml
+COLLECTOR_FILES=/usr/local/lib/worker
+ADMIN_COLLECTOR_CONFIG=$COLLECTOR_FILES/otelcol-admin.yaml
+ADMIN_COLLECTOR_FILES=(otelcol-admin.yaml=/etc/otelcol-contrib/config.yaml otelcol-ingress.yaml=/etc/otelcol-ingress/config.yaml otel-redaction.yaml=/etc/otelcol-ingress/redaction.yaml otelcol-ingress.service=/etc/systemd/system/otelcol-ingress.service)
+COLLECTOR_FILE_MAX=1048576
+HOST_COLLECTOR_OPTIONS=/etc/otelcol-contrib/otelcol-contrib.conf
+GUEST_OUTPUT_MAX=4194304
+STATUS_FIELD_MAX=1000
+NO_EXPIRY=0001-01-01T00:00:00Z
+ADMIN_PENDING=$STATE/admin-pending
+TEMPLATE_RECORD=$STATE/template-image
+CONFIG_DIGEST=$STATE/projects-config.sha256
+HOST_DIGESTS=$STATE/host-security.sha256
+LAST_SUCCESS=$STATE/last-success-refresh
+COMPAT_MONTH=$STATE/compatibility-month
+TESTS=/usr/local/lib/worker/tests
+TAILNET_POLICY=/usr/local/lib/worker/tailnet-policy.json
+SSHD_KEYS='pubkeyauthentication|authenticationmethods|passwordauthentication|kbdinteractiveauthentication|permitrootlogin|allowusers|x11forwarding|allowagentforwarding|maxauthtries|authorizedkeysfile|authorizedkeyscommand|authorizedkeyscommanduser|authorizedprincipalsfile|authorizedprincipalscommand|trustedusercakeys|permituserenvironment|hostbasedauthentication|port|listenaddress'
+HARDENING_SYSCTLS='kernel.unprivileged_bpf_disabled kernel.yama.ptrace_scope kernel.kptr_restrict kernel.dmesg_restrict kernel.io_uring_disabled dev.tty.ldisc_autoload net.ipv4.conf.incusbr0.proxy_arp_pvlan'
+STALE_CONTAINERS='platform=$(docker version -f "{{.Server.Os}}/{{.Server.Arch}}"); for c in $(docker ps -q); do name=$(docker inspect -f "{{.Name}}" "$c"); image=$(docker inspect -f "{{.Config.Image}}" "$c"); used=$(docker inspect -f "{{index .Config.Labels \"com.docker.compose.image\"}}" "$c"); current=$(docker image inspect --platform "$platform" -f "{{.Id}}" "$image") || { echo "${name#/}: image $image unreadable"; continue; }; [ "$used" = "$current" ] || echo "${name#/}: runs an older image than $image"; done'
+SECRET_TOOL=/usr/local/sbin/worker-secret
+SITE_CONSTANTS='^(SITE_ENV|ADMIN_SITE|SERVICES_FILE|SERVICE_NAME|SERVICES|RELAY_KEY|URL_FILES)='
+MIN_FREE_PERCENT=15
+NOTIFY=/usr/local/sbin/worker-notify
+ADMIN_STATUS_DIR=/var/lib/worker-refresh
+RUNS=$STATE/runs
+KEEP_RUNS=30
+MAINT_LOCK=/run/lock/worker-refresh.lock
+REPORT_LOCK=/run/lock/worker-refresh-report.lock
+LOCK_WAIT=7200
+INTEGRITY_LOCK_WAIT=21600
+GITHUB_ENV=/etc/worker/github.env
+DEFERRED=$STATE/deferred
+TEMPLATE_OK=$STATE/template-ok
+DEFER_ALERT_SECONDS=$((7 * 86400))
+
+if ! [[ $# -eq 0 || ( $# -eq 1 && $1 =~ ^(init-integrity|check-integrity|retry-deferred)$ ) || ( $# -eq 2 && $1 = report-failure && $2 =~ ^worker-refresh(-retry|-integrity)?$ ) ]]; then
+  echo "usage: worker-refresh [init-integrity|check-integrity|retry-deferred|report-failure worker-refresh|worker-refresh-retry|worker-refresh-integrity]" >&2
+  exit 2
+fi
+exec </dev/null
+mkdir -p "$RUNS" || exit 1
+
+rc=0
+step=start
+template_live=0
+admin_live=0
+probe_instance=
+image_report=
+otelcol_version=
+releases=
+github_token=
+otelcol_deb=
+RUN_DIR=
+RUN=
+relay_url=
+SITE_ENV= ADMIN_SITE= SERVICES_FILE= SERVICE_NAME= SERVICES=() RELAY_KEY= URL_FILES=()
+log_started=
+# guest text reaches status lines and mails, read line by line
+clean() {
+  local LC_ALL=C.UTF-8
+  local text
+  text=$(printf '%s' "$1" | head -c $((4 * STATUS_FIELD_MAX)) | iconv -f UTF-8 -t UTF-8 -c 2>/dev/null)
+  text=${text:0:$STATUS_FIELD_MAX}
+  text=${text//[[:cntrl:]]/ }
+  text=${text//$'\xe2\x80\xa8'/ }
+  text=${text//$'\xe2\x80\xa9'/ }
+  printf '%s' "$text"
+}
+line() { printf '%s %-20s %s\n' "$(date -Is)" "$(clean "$2")" "$(clean "$3")" >>"$1/status"; }
+note() { line "$RUN" "$1" "$2"; }
+fail() { note "$1" "FAILED: $2"; rc=1; }
+begin() { step=$1; printf '== %s %s ==\n' "$(date -Is)" "$1"; }
+finish() {
+  local code=$?
+  trap '' TERM INT HUP
+  rm -rf "$RUN_DIR"
+  [ "$code" -eq 0 ] || [ "$rc" -ne 0 ] || fail run "stopped with exit code $code during $step"
+  if [ "$rc" -eq 0 ]; then
+    note run "COMPLETE"
+    [ "$(cat "$RUN/report")" != status ] || { date +%s >"$LAST_SUCCESS.tmp" && mv "$LAST_SUCCESS.tmp" "$LAST_SUCCESS"; } || note run "FAILED: $LAST_SUCCESS not written"
+  else
+    note run "FAILED${log_started:+, see $LOG}"
+  fi
+  touch "$RUN/finished"
+  report_run "$RUN" || rc=1
+  exit "$rc"
+}
+lines_of() { wc -l <"$1/status"; }
+mail_settled() {
+  local mailed
+  if ! grep -qE ' FAILED|REBOOT NEEDED|ACTION NEEDED' "$1/status"; then
+    [ "$(cat "$1/report" 2>/dev/null)" = status ] && grep -qE ' run +COMPLETE$' "$1/status" || return 0
+  fi
+  [ -s "$1/mail" ] || return 1
+  mailed=$(cut -d' ' -f2 "$1/mail")
+  ! tail -n +"$((mailed + 1))" "$1/status" | grep -q ' FAILED'
+}
+delivered() { [ -e "$1/finished" ] && [ "$(cat "$1/published" 2>/dev/null)" = "$(lines_of "$1")" ] && mail_settled "$1"; }
+owner_alive() {
+  local boot pid
+  read -r boot pid <"$1/owner" 2>/dev/null || return 1
+  [ "$boot" = "$(cat /proc/sys/kernel/random/boot_id)" ] && [ -r "/proc/$pid/cmdline" ] && tr '\0' ' ' <"/proc/$pid/cmdline" | grep -q worker-refresh
+}
+publish() { in_ct default admin 60 sh -c 'set -e; t=$(mktemp "$1/.status.XXXXXX"); cat >"$t"; chown root:adminui "$t"; chmod 0640 "$t"; mv "$t" "$1/$2"' _ "$ADMIN_STATUS_DIR" "$2" <"$1/status"; }
+report_run() {
+  local dir=$1 lock subject preface= out status count name failed=0
+  read -r name <"$dir/report" && [[ $name =~ ^(status|retry-status|integrity-status)$ ]] || { echo "$dir/report does not name status, retry-status or integrity-status" >&2; return 1; }
+  exec {lock}>"$REPORT_LOCK"
+  flock -w 120 "$lock" || { echo "$REPORT_LOCK busy for 120 s, $dir not reported" >&2; exec {lock}>&-; return 1; }
+  count=$(lines_of "$dir")
+  if publish "$dir" "$name"; then
+    echo "$count" >"$dir/published"
+  else
+    grep -q ' publish  *FAILED: ' "$dir/status" || line "$dir" publish "FAILED: status not copied to admin:$ADMIN_STATUS_DIR/$name, copied again at each report until it succeeds"
+    failed=1
+  fi
+  if ! mail_settled "$dir"; then
+    if grep -q ' FAILED' "$dir/status"; then subject="worker-refresh FAILED"; elif grep -q 'REBOOT NEEDED' "$dir/status"; then subject="worker-refresh: reboot needed"; elif grep -q 'ACTION NEEDED' "$dir/status"; then subject="worker-refresh: action needed"; else subject="worker-refresh COMPLETE"; preface='SigNoz sends its alert channel test mail at each full run (signoz-health channel-test): receiving it proves the SigNoz alert channel.'; fi
+    count=$(lines_of "$dir")
+    out=$({ [ -z "$preface" ] || printf '%s\n\n' "$preface"; cat "$dir/status"; } | timeout -k 5 150 "$NOTIFY" "$subject")
+    status=$?
+    case $status in
+      0)
+        echo "${out%% *} $count" >"$dir/mail"
+        echo "mail '$subject' accepted by Resend: $out" ;;
+      3)
+        echo "${out%% *} $count" >"$dir/mail"
+        line "$dir" notify "PENDING: mail ${out%% *} queued, not yet accepted by Resend; worker-notify-flush.timer makes its remaining attempts (10 min, then 1 h later)" ;;
+      4)
+        line "$dir" notify "FAILED: mail ${out%% *} refused or out of attempts, kept in worker-notify failed (worker-notify retry ${out%% *} after fixing the cause)"
+        echo "${out%% *} $(lines_of "$dir")" >"$dir/mail"
+        failed=1 ;;
+      *)
+        line "$dir" notify "FAILED: mail '$subject' not queued (exit $status), see journalctl -t worker-notify"
+        failed=1 ;;
+    esac
+    count=$(lines_of "$dir")
+    if publish "$dir" "$name"; then
+      echo "$count" >"$dir/published"
+    else
+      failed=1
+    fi
+  fi
+  cp "$dir/status" "$STATE/$name.new" && mv "$STATE/$name.new" "$STATE/$name" || failed=1
+  exec {lock}>&-
+  return "$failed"
+}
+report_orphans() {
+  local dir lock failed=0
+  for dir in "$RUNS"/*/; do
+    dir=${dir%/}
+    [ -d "$dir" ] && [ "$dir" != "$RUN" ] || continue
+    delivered "$dir" && continue
+    owner_alive "$dir" && continue
+    if [ ! -e "$dir/finished" ]; then
+      exec {lock}>"$REPORT_LOCK"
+      flock -w 120 "$lock" || { echo "$REPORT_LOCK busy for 120 s, $dir not reported" >&2; exec {lock}>&-; failed=1; continue; }
+      if [ ! -e "$dir/finished" ]; then
+        line "$dir" run "FAILED: worker-refresh died without report (killed, timed out or power loss), see journalctl -u worker-refresh"
+        touch "$dir/finished"
+      fi
+      exec {lock}>&-
+    fi
+    report_run "$dir" || failed=1
+  done
+  for dir in $(ls -1d "$RUNS"/*/ | sort | head -n -"$KEEP_RUNS"); do
+    delivered "${dir%/}" && rm -rf "${dir%/}"
+  done
+  return "$failed"
+}
+report_failure() {
+  local unit=$1 invocation found report
+  case $unit in
+    worker-refresh) report=status ;;
+    worker-refresh-retry) report=retry-status ;;
+    worker-refresh-integrity) report=integrity-status ;;
+  esac
+  invocation=$(systemctl show -p InvocationID --value "$unit.service")
+  [[ $invocation =~ ^[0-9a-f]{32}$ ]] || { echo "cannot read the invocation id of $unit.service" >&2; return 1; }
+  found=$(ls -1d "$RUNS"/*-"$invocation" 2>/dev/null)
+  if [ -z "$found" ]; then
+    found=$RUNS/$(date +%Y%m%dT%H%M%S)-$invocation
+    mkdir "$found" && echo "$report" >"$found/report" || return 1
+    line "$found" run "FAILED: $unit.service failed before creating its run record, see journalctl -u $unit"
+    touch "$found/finished"
+  fi
+  report_orphans
+}
+interrupted() {
+  trap '' TERM INT HUP
+  fail run "interrupted during $step"
+  [ "$template_live" -eq 0 ] || restore_template "interrupted during $step"
+  [ "$admin_live" -eq 0 ] || admin_failed "interrupted during $step"
+  [ -z "$probe_instance" ] || "$THROWAWAY" drop "$probe_instance" || fail "$probe_instance" "throwaway not deleted or its SigNoz or Langfuse data not purged"
+  exit 1
+}
+
+NEUTRALIZE='apt-get clean; systemctl stop tailscaled; rm -rf /var/lib/tailscale/*; rm -f /etc/ssh/ssh_host_* /var/lib/dbus/machine-id; echo uninitialized > /etc/machine-id; f=/home/dev/.claude.json; jq "del(.userID, .machineID)" "$f" > "$f.new"; chown dev:dev "$f.new"; chmod 600 "$f.new"; mv "$f.new" "$f"; rm -rf /home/dev/.supabase/telemetry.json /home/dev/.supabase/traces; h=/home/dev/.happier; rm -f "$h/installation-identity.json" "$h/access.key"; find "$h/servers" -mindepth 2 -delete; find "$h/logs" -mindepth 1 -delete; s=$h/settings.json; jq -e --arg url "$1" --arg name "$3" "$2" "$s" >/dev/null || { echo "Happier settings in $s do not match the expected relay profile $3 at $1" >&2; exit 1; }; jq "{schemaVersion, onboardingCompleted, activeServerId, servers}" "$s" > "$s.new"; chown dev:dev "$s.new"; chmod 600 "$s.new"; mv "$s.new" "$s"'
+NEUTRALIZED='user_systemctl() { runuser -u dev -- env XDG_RUNTIME_DIR="/run/user/$(id -u dev)" systemctl --user "$@"; }; no_happier_unit() { f=$("$1" list-unit-files --no-legend --plain) && ! printf "%s\n" "$f" | grep -q "^happier" && u=$("$1" list-units --all --no-legend --plain) && ! printf "%s\n" "$u" | grep -q "^happier"; }; ! systemctl is-active --quiet tailscaled && [ -z "$(ls -A /var/lib/tailscale)" ] && ! ls /etc/ssh/ssh_host_* >/dev/null 2>&1 && [ "$(cat /etc/machine-id)" = uninitialized ] && [ "$(jq "has(\"userID\") or has(\"machineID\")" /home/dev/.claude.json)" = false ] && [ ! -e /home/dev/.supabase/telemetry.json ] && [ ! -e /home/dev/.supabase/traces ] && ! getent passwd ubuntu >/dev/null && [ ! -e /etc/sudoers.d/90-incus ] && h=/home/dev/.happier && [ ! -e "$h/installation-identity.json" ] && [ ! -e "$h/access.key" ] && f=$(find "$h/servers" -mindepth 2) && [ -z "$f" ] && f=$(ls -A "$h/logs") && [ -z "$f" ] && [ "$(jq -c keys "$h/settings.json")" = "[\"activeServerId\",\"onboardingCompleted\",\"schemaVersion\",\"servers\"]" ] && jq -e --arg url "$1" --arg name "$3" "$2" "$h/settings.json" >/dev/null && no_happier_unit systemctl && no_happier_unit user_systemctl'
+SIGNOZ_UPDATE='if [ -n "$1" ]; then worker fetch https://signoz.io/foundry.sh /root/foundry.sh; for attempt in 1 2 3; do FOUNDRY_VERSION=$1 FOUNDRY_ASSUME_YES=true FOUNDRY_INSTALL_DIR=/usr/local/bin bash /root/foundry.sh && break; [ "$attempt" -lt 3 ] || { rm -f /root/foundry.sh; exit 1; }; sleep $((attempt * 30)); done; rm -f /root/foundry.sh; fi; cd /opt/worker/signoz; foundryctl forge -f casting.yaml; docker compose -f pours/deployment/compose.yaml pull; foundryctl cast --no-forge -f casting.yaml'
+SIGNOZ_MIGRATED='code=$(docker wait signoz-telemetrystore-migrator) && restarts=$(docker inspect -f "{{.RestartCount}}" signoz-telemetrystore-migrator) && echo "migrator exit $code, restarts $restarts" && [ "$code" = 0 ] && [ "$restarts" = 0 ]'
+COMPOSE_UPDATE='cd "$1"; docker compose pull; docker compose up -d'
+COMPOSE_VALID='for f in "$@"; do docker compose -f "$f" config --quiet; done'
+ADMIN_COMPOSE=(/opt/worker/signoz/pours/deployment/compose.yaml /opt/worker/langfuse/docker-compose.yml /opt/worker/happier/docker-compose.yml)
+COMPOSE_SETTLED='want=$(docker compose -f "$1" config --services | sort -u); for _ in $(seq 36); do got=$(docker compose -f "$1" ps -a --format json | jq -r --arg oneshot "$2" "$3" | sort -u) || got=; [ "$got" = "$want" ] && exit 0; sleep 5; done; echo "not settled, expected: $want; ok: $got"; docker compose -f "$1" ps -a; exit 1'
+SETTLED_FILTER='($oneshot | split(" ")) as $allowed | select((.State == "running" and (.Health == "" or .Health == "healthy")) or (.State == "exited" and .ExitCode == 0 and (.Service | IN($allowed[])))) | .Service'
+URLS_APPLIED='for pair in "$@"; do [ -r "${pair#*=}" ] || { echo "${pair#*=} missing"; continue; }; env=$(docker inspect -f "{{range .Config.Env}}{{println .}}{{end}}" "${pair%%=*}") || { echo "${pair%%=*}: not inspectable"; continue; }; while IFS= read -r want; do printf "%s\n" "$env" | grep -qxF "$want" || echo "${pair%%=*} does not run with $want of ${pair#*=}"; done <"${pair#*=}"; done'
+VENDOR_ENV=(signoz-signoz-0=SIGNOZ_STATSREPORTER_ENABLED=false langfuse-langfuse-web-1=TELEMETRY_ENABLED=false langfuse-langfuse-worker-1=TELEMETRY_ENABLED=false)
+CLICKHOUSE_CONTAINERS=(langfuse-clickhouse-1 signoz-telemetrystore-clickhouse-0-0)
+VENDOR_QUIET='for pair in "$@"; do case $pair in *=*=*) env=$(docker inspect -f "{{range .Config.Env}}{{println .}}{{end}}" "${pair%%=*}") || { echo "${pair%%=*}: not inspectable"; continue; }; printf "%s\n" "$env" | grep -qxF "${pair#*=}" || echo "${pair%%=*} does not run with ${pair#*=}" ;; *) block=$(docker exec "$pair" sh -c "sed -n \"/<send_crash_reports>/,/<\\/send_crash_reports>/p\" /var/lib/clickhouse/preprocessed_configs/config*.xml") || { echo "$pair: preprocessed configuration unreadable"; continue; }; printf "%s\n" "$block" | grep -q "<enabled>false</enabled>" && ! printf "%s\n" "$block" | grep -q "<enabled>true</enabled>" || echo "$pair still sends crash reports" ;; esac; done'
+SIGNOZ_ONESHOTS='signoz-telemetrystore-migrator signoz-telemetrystore-clickhouse-user-scripts'
+LANGFUSE_PROBE_READ='since=$(date -u -d "-2 hours" +%Y-%m-%dT%H:%M:%SZ); for _ in $(seq 36); do n=$(langfuse-api GET "/api/public/v2/observations?traceId=$1&fromStartTime=$since" | jq --arg env "$2" "[.data[] | select(.environment == \$env)] | length") && [ "$n" -gt 0 ] && exit 0; sleep 5; done; exit 1'
+ADMIN_ROLLBACK='pre-refresh snapshots kept for manual rollback (docs/admin.md section 10)'
+UPDATE_BUDGET=2400
+OTELCOL_RELEASES=https://github.com/open-telemetry/opentelemetry-collector-releases/releases
+OTELCOL_SIGNER=https://github.com/open-telemetry/opentelemetry-collector-releases/.github/workflows/base-release.yaml
+TEMPLATE_IMAGE=template
+HAPPIER_E2EE='.capabilities.encryption.storagePolicy == "required_e2ee" and .capabilities.encryption.allowAccountOptOut == false and .features.encryption.plaintextStorage.enabled == false and .features.encryption.accountOptOut.enabled == false'
+HAPPIER_PROXY='cd "$1"; config=$(docker compose config --format json); want=$(jq -er ".services.relay.environment.HAPPIER_SERVER_TRUST_PROXY" <<<"$config"); net=$(jq -er ".networks.default.name" <<<"$config"); got=$(docker network inspect -f "{{range .IPAM.Config}}{{.Gateway}}{{end}}" "$net"); [ -n "$want" ] && [ "$got" = "$want" ] || { echo "network $net gateway ${got:-empty}, trusted ${want:-empty}"; exit 1; }'
+HAPPIER_SETTINGS='(.schemaVersion | type) == "number" and (.onboardingCompleted | type) == "boolean" and .activeServerId == $name and (.servers | keys) == (["cloud", $name] | sort) and all(.servers[]; keys == ["createdAt", "id", "lastUsedAt", "name", "serverUrl", "updatedAt", "webappUrl"]) and .servers[$name].id == $name and .servers[$name].serverUrl == $url and .servers[$name].webappUrl == $url'
+
+incus_projects() { incus --project projects "$@"; }
+incus_default() { incus --project default "$@"; }
+capped() { head -c "$GUEST_OUTPUT_MAX"; [ "$(head -c 1 | wc -c)" = 0 ] || { printf '\nworker-refresh: %s over %d bytes, cut\n' "$1" "$GUEST_OUTPUT_MAX" >&2; return 1; }; }
+capped_run() {
+  local label=$1 status=0 errors reader
+  shift
+  exec {errors}> >(capped "standard error of $label" >&2)
+  reader=$!
+  "$@" 2>&"$errors" | capped "standard output of $label" || status=$?
+  exec {errors}>&-
+  wait "$reader" || [ "$status" != 0 ] || status=1
+  return "$status"
+}
+in_ct() { local project=$1 name=$2 budget=$3; shift 3; capped_run "$name" timeout -k 10 $((budget + 60)) incus --project "$project" exec "$name" -- timeout -k 30 "$budget" "$@"; }
+install_cli() { incus --project "$1" file push --uid 0 --gid 0 --mode 0755 "$CLI" "$2/usr/local/sbin/worker.new" && incus --project "$1" file push --create-dirs --uid 0 --gid 0 --mode 0644 "$VERSION_FILE" "$2/usr/local/lib/worker/VERSION.new" && in_ct "$1" "$2" 30 sh -c 'mv -f /usr/local/sbin/worker.new /usr/local/sbin/worker && mv -f /usr/local/lib/worker/VERSION.new /usr/local/lib/worker/VERSION'; }
+release_of() { python3 -c 'import json, sys; print(json.loads(sys.argv[1])[sys.argv[2]] or "")' "$releases" "$1"; }
+exit_code_vars() {
+  local codes
+  codes=$(bash "$CLI" exit-codes) && python3 -c 'import json, sys; c = json.loads(sys.argv[1]); s = c["agent_status"]; print("LOCK_BUSY_EXIT=%d AGENT_BUSY_EXIT=%d TRACKING_BROKEN_EXIT=%d STATUS_BUSY=%d STATUS_IDLE=%d STATUS_BROKEN=%d" % (c["lock_busy"], c["agent_busy"], c["tracking_broken"], s["busy"], s["idle"], s["broken"]))' "$codes"
+}
+update() {
+  local input=$releases$'\n'$github_token
+  [ "$3" = admin ] || input+=$'\n'$relay_url
+  install_cli "$1" "$2" && in_ct "$1" "$2" "$UPDATE_BUDGET" worker update "$3" <<<"$input"
+}
+verify() { in_ct "$1" "$2" 900 worker check; }
+install_otelcol() {
+  local installed
+  [ -n "$otelcol_deb" ] || return 0
+  installed=$(in_ct "$1" "$2" 30 dpkg-query -W -f='${Version}' otelcol-contrib) || return 1
+  dpkg --compare-versions "$installed" lt "$otelcol_version" || return 0
+  incus --project "$1" file push --mode 0600 "$otelcol_deb" "$2/root/otelcol-contrib.deb" &&
+    in_ct "$1" "$2" 600 sh -c 'DEBIAN_FRONTEND=noninteractive dpkg -i --force-confdef --force-confold /root/otelcol-contrib.deb && rm /root/otelcol-contrib.deb && systemctl restart $(systemctl list-units --plain --no-legend --type=service "otelcol*" | cut -d" " -f1)'
+}
+defer() {
+  local name=$1 reason since alerted now suffix=
+  reason=$(clean "$2")
+  now=$(date +%s)
+  install -d -m 700 "$DEFERRED"
+  if [ -s "$DEFERRED/$name" ]; then read -r since alerted <"$DEFERRED/$name"; else since=$now alerted=0; fi
+  if [ "$alerted" = 0 ] && [ $((now - since)) -ge "$DEFER_ALERT_SECONDS" ]; then
+    note "$name" "ACTION NEEDED: not updated since $(date -d "@$since" -Is), an agent keeps it busy: $reason"
+    logger -t worker-refresh -p user.err -- "$name not updated since $(date -d "@$since" -Is): $reason"
+    alerted=$now
+  else
+    [ "$alerted" = 0 ] || suffix=", alert sent $(date -d "@$alerted" -Is)"
+    note "$name" "skipped: $reason; deferred since $(date -d "@$since" -Is), retried hourly$suffix"
+  fi
+  echo "$since $alerted" >"$DEFERRED/$name"
+}
+undefer() { rm -f "$DEFERRED/$1"; }
+
+# the service names, admin site paths and URL files are defined once, in worker-secret
+site_constants() {
+  local found
+  found=$(grep -E "$SITE_CONSTANTS" "$SECRET_TOOL" 2>/dev/null) && [ "$(grep -c . <<<"$found")" = 7 ] || { echo "$SECRET_TOOL does not define SITE_ENV, ADMIN_SITE, SERVICES_FILE, SERVICE_NAME, SERVICES, RELAY_KEY and URL_FILES once each"; return 1; }
+  eval "$found"
+}
+relay_file() { local entry; for entry in "${URL_FILES[@]}"; do [[ ${entry#*=} == *":$RELAY_KEY:"* ]] && { echo "$ADMIN_SITE/${entry%%=*}"; return 0; }; done; echo "no URL file for $RELAY_KEY in URL_FILES of $SECRET_TOOL"; return 1; }
+read_relay_url() {
+  local file url
+  local pattern
+  pattern=$(sed -n 's/^RELAY_URL_PATTERN=//p' "$CLI") && [ -n "$pattern" ] || return 1
+  file=$(relay_file) && url=$(in_ct default admin 30 sed -n 's/^[A-Z_]*=//p' "$file" | sort -u) && [[ $url =~ $pattern ]] && relay_url=$url
+}
+
+update_project() {
+  local name=$1 output status=0 notices
+  if [ -z "$relay_url" ] && ! read_relay_url; then
+    undefer "$name"
+    fail "$name" "cannot read the Happier relay URL from admin ($(relay_file)), not updated"
+    return
+  fi
+  output=$(update projects "$name" project) || status=$?
+  printf '%s\n' "$output"
+  if [ "$status" -eq "$AGENT_BUSY_EXIT" ]; then
+    defer "$name" "agent turn started during its update"
+    return
+  elif [ "$status" -eq "$LOCK_BUSY_EXIT" ]; then
+    defer "$name" "another update holds the container lock"
+    return
+  fi
+  undefer "$name"
+  if [ "$status" -eq "$TRACKING_BROKEN_EXIT" ]; then
+    fail "$name" "agent tracking broken, not updated"
+  elif [ "$status" -eq 0 ] && install_otelcol projects "$name" && install_collector_config projects "$name" && verify projects "$name"; then
+    notices=$(sed -n 's/^worker-notice: //p' <<<"$output" | paste -sd ';' | sed 's/;/; /g')
+    note "$name" "ok (guest-reported)${notices:+, $notices}"
+  else
+    case $(deletion_state "$name") in
+      absent | deleting) note "$name" "deleted during its update" ;;
+      present) fail "$name" "update failed" ;;
+      *) fail "$name" "update failed, and its deletion state (user.worker-state) is unreadable" ;;
+    esac
+  fi
+}
+
+install_collector_config() {
+  incus --project "$1" file push --uid 0 --gid 0 --mode 0644 "$COLLECTOR_CONFIG" "$2/etc/otelcol-contrib/config.yaml.new" &&
+    in_ct "$1" "$2" 120 sh -c 'set -e; f=/etc/otelcol-contrib/config.yaml; if cmp -s "$f.new" "$f"; then rm "$f.new"; exit 0; fi; otelcol-contrib validate --config="$f.new"; mv "$f.new" "$f"; systemctl restart otelcol-contrib; sleep 3; systemctl is-active --quiet otelcol-contrib; echo "collector configuration replaced"'
+}
+is_count() { [[ $1 =~ ^[0-9]+$ ]]; }
+admin_sh() { local budget=$1 script=$2; shift 2; in_ct default admin "$budget" bash -c "set -euo pipefail; $script" _ "$@"; }
+admin_healthy() { in_ct default admin 180 sh -c 'until curl -fs -o /dev/null "$1"; do sleep 5; done' _ "$1"; }
+compose_settled() { admin_sh 240 "$COMPOSE_SETTLED" "$1" "$2" "$SETTLED_FILTER"; }
+wait_ready() { in_ct "$1" "$2" 120 sh -c 'until docker info >/dev/null 2>&1 && getent hosts deb.debian.org >/dev/null; do sleep 2; done'; }
+alias_target() { incus query "/1.0/images/aliases/$TEMPLATE_IMAGE" 2>/dev/null | grep -o '"target": *"[0-9a-f]*"' | grep -o '[0-9a-f]\{64\}'; }
+config_digest() { { incus_projects profile show default && incus_projects profile show project && incus project show projects; } | awk '/^used_by:/ {skip = 1; next} skip && /^[- ]/ {next} {skip = 0; print}' | sha256sum | cut -d' ' -f1; }
+random_hex() { od -An -N"$1" -tx1 /dev/urandom | tr -d ' \n'; }
+state_of() { incus --project "$1" list "^$2\$" -f csv -c s; }
+clickhouse() { in_ct default admin 300 signoz-sql -q "$1"; }
+deletion_state() {
+  local out
+  if out=$(timeout -k 5 30 incus query "/1.0/instances/$1?project=projects" 2>&1 </dev/null); then
+    python3 -c 'import json, sys; print("deleting" if json.load(sys.stdin)["config"].get("user.worker-state") == "deleting" else "present")' <<<"$out" 2>/dev/null || echo error
+  elif [[ $out == *"Instance not found"* ]]; then
+    echo absent
+  else
+    echo error
+  fi
+}
+free_slot() { local used limit; used=$(incus_projects list -f csv -c n | grep -c .); limit=$(incus project get projects limits.instances); is_count "$limit" && [ "$used" -lt "$limit" ]; }
+has_snapshot() { incus_default snapshot list template -f csv -c n | grep -qx "$1"; }
+snapshot_expiry() { incus query "/1.0/instances/template/snapshots/$1?project=default" | grep -o '"expires_at": *"[^"]*"' | grep -o '[0-9][^"]*'; }
+
+reconcile_snapshots() {
+  local expiry
+  if has_snapshot current; then
+    ! has_snapshot candidate || incus_default snapshot delete template candidate
+  elif has_snapshot candidate; then
+    incus_default snapshot rename template candidate current
+  elif has_snapshot previous; then
+    incus_default snapshot rename template previous current
+  else
+    fail template "no usable snapshot, left untouched"
+    return 1
+  fi
+  expiry=$(snapshot_expiry current)
+  if [ "$expiry" != "$NO_EXPIRY" ]; then
+    fail template "snapshot current has expiry '$expiry' (inherited snapshots.expiry?), left untouched"
+    return 1
+  fi
+}
+
+rotate_snapshots() {
+  incus_default snapshot create template candidate --no-expiry || return 1
+  ! has_snapshot previous || incus_default snapshot delete template previous || return 1
+  incus_default snapshot rename template current previous || return 1
+  incus_default snapshot rename template candidate current
+}
+
+restore_template() {
+  incus_default stop -f template 2>/dev/null
+  if incus_default snapshot restore template current; then
+    fail template "$1, restored snapshot current"
+  else
+    fail template "$1 AND restore of snapshot current failed"
+  fi
+  template_live=0
+}
+
+test_template_image() {
+  local status=0
+  probe_instance=$("$THROWAWAY" launch t-img $$ --image "$1" --memory 2GiB) || return 1
+  in_ct projects "$probe_instance" 180 sh -c 'until systemctl is-active --quiet tailscaled; do sleep 2; done' &&
+    in_ct projects "$probe_instance" 60 sudo -H -u dev bash -c '. "$HOME/.bashrc"; node -v' || status=1
+  if "$THROWAWAY" drop "$probe_instance"; then
+    probe_instance=
+  else
+    fail "$probe_instance" "throwaway not deleted or its SigNoz or Langfuse data not purged"
+    status=1
+  fi
+  return "$status"
+}
+
+refresh_template_image() {
+  local new fp
+  new=$(incus_default publish template/current worker.image="$TEMPLATE_IMAGE" | grep -o 'fingerprint: [0-9a-f]*' | cut -d' ' -f2)
+  if [ -z "$new" ]; then
+    image_report="publishing image $TEMPLATE_IMAGE failed"
+    return 1
+  fi
+  if ! free_slot; then
+    incus_default image delete "$new"
+    image_report="no free instance slot in project projects for the launch test, new image deleted, $TEMPLATE_IMAGE unchanged"
+    return 1
+  fi
+  if ! test_template_image "$new"; then
+    incus_default image delete "$new"
+    image_report="new image ${new:0:12} failed its launch test and was deleted, $TEMPLATE_IMAGE unchanged"
+    return 1
+  fi
+  if ! incus query -X PUT "/1.0/images/aliases/$TEMPLATE_IMAGE" -d "{\"target\": \"$new\", \"description\": \"\"}" >/dev/null; then
+    image_report="cannot point $TEMPLATE_IMAGE to new image ${new:0:12}"
+    return 1
+  fi
+  if ! { echo "$new" >"$TEMPLATE_RECORD.tmp" && mv "$TEMPLATE_RECORD.tmp" "$TEMPLATE_RECORD"; }; then
+    image_report="image $TEMPLATE_IMAGE ${new:0:12} published but its fingerprint could not be recorded"
+    return 1
+  fi
+  for fp in $(incus_default image list worker.image="$TEMPLATE_IMAGE" -f csv -c lF | awk -F, '$1 == "" {print $2}'); do
+    incus_default image delete "$fp" || { image_report="image $TEMPLATE_IMAGE ${new:0:12}, previous image ${fp:0:12} not deleted"; return 1; }
+  done
+  image_report="image $TEMPLATE_IMAGE ${new:0:12}"
+}
+
+refresh_template() {
+  local state host
+  begin template
+  state=$(state_of default template)
+  if [ "$state" != STOPPED ]; then
+    fail template "state is '$state', expected STOPPED (manual maintenance in progress?), left untouched"
+    return 1
+  fi
+  host=$(hostname)
+  if ! read_relay_url; then
+    fail template "cannot read the Happier relay URL from admin ($(relay_file); worker-secret sync-site), left untouched"
+    return 1
+  fi
+  reconcile_snapshots || return 1
+
+  template_live=1
+  if incus_default start template && wait_ready default template && update default template project && install_otelcol default template && install_collector_config default template &&
+    begin "template validation" &&
+    verify default template &&
+    in_ct default template 300 sh -ec "$NEUTRALIZE" _ "$relay_url" "$HAPPIER_SETTINGS" "$host" &&
+    in_ct default template 300 sh -c "$NEUTRALIZED" _ "$relay_url" "$HAPPIER_SETTINGS" "$host" &&
+    incus_default stop template --timeout 120; then
+    template_live=0
+    begin "template snapshot rotation"
+    rotate_snapshots || { fail template "snapshot rotation incomplete, reconciled at next run"; return 1; }
+    begin "template image"
+    if refresh_template_image; then
+      note template "ok, $image_report"
+    else
+      fail template "snapshots rotated, $image_report"
+    fi
+    return 0
+  fi
+  restore_template "update or validation failed during $step"
+  return 1
+}
+
+guard_log_retention() {
+  local defaults after t n key msg drift=() report=()
+  defaults=$(clickhouse "SELECT table FROM system.columns WHERE database = 'signoz_logs' AND name = '_retention_days' AND default_expression = '3650'") || { echo "cannot read SigNoz log retention"; return 1; }
+  for t in logs_v2 logs_v2_resource distributed_logs_v2 distributed_logs_v2_resource; do
+    grep -qx "$t" <<<"$defaults" || drift+=("$t")
+  done
+  if [ ${#drift[@]} -gt 0 ]; then
+    for t in "${drift[@]}"; do
+      clickhouse "ALTER TABLE signoz_logs.$t MODIFY COLUMN _retention_days DEFAULT 3650" >&2
+    done
+    after=$(clickhouse "SELECT count() FROM system.columns WHERE database = 'signoz_logs' AND name = '_retention_days' AND default_expression = '3650' AND table IN ('logs_v2', 'logs_v2_resource', 'distributed_logs_v2', 'distributed_logs_v2_resource')")
+    if is_count "$after" && [ "$after" = 4 ]; then
+      report+=("default reset on ${drift[*]}, 3650 re-applied")
+    else
+      report+=("default reset on ${drift[*]}, re-applying 3650 failed")
+    fi
+  fi
+  for t in logs_v2 logs_v2_resource; do
+    n=$(clickhouse "SELECT count() FROM signoz_logs.$t WHERE _retention_days != 3650")
+    if ! is_count "$n"; then
+      report+=("cannot count rows of $t")
+      continue
+    fi
+    [ "$n" = 0 ] && continue
+    key=$(clickhouse "SELECT is_in_partition_key OR is_in_sorting_key OR is_in_primary_key FROM system.columns WHERE database = 'signoz_logs' AND table = '$t' AND name = '_retention_days'")
+    if [ "$key" != 0 ] && [ "$key" != 1 ]; then
+      report+=("$n rows of $t with _retention_days != 3650, key status unreadable")
+    elif [ "$key" = 1 ]; then
+      report+=("$n rows of $t with _retention_days != 3650, not repairable (key column)")
+    elif clickhouse "ALTER TABLE signoz_logs.$t UPDATE _retention_days = 3650 WHERE _retention_days != 3650 SETTINGS mutations_sync = 2" >&2; then
+      report+=("$n rows of $t with _retention_days != 3650, updated to 3650")
+    else
+      report+=("$n rows of $t with _retention_days != 3650, update failed")
+    fi
+  done
+  [ ${#report[@]} -eq 0 ] && return 0
+  printf -v msg '%s; ' "${report[@]}"
+  echo "log retention drift: ${msg%; }"
+  return 1
+}
+
+mark_admin_pending() {
+  printf '%s %s\n' "$(date -Is)" "$1" >"$ADMIN_PENDING.tmp" && sync "$ADMIN_PENDING.tmp" && mv "$ADMIN_PENDING.tmp" "$ADMIN_PENDING" && sync "$STATE"
+}
+
+admin_failed() {
+  mark_admin_pending "$1"
+  fail admin "$1; $ADMIN_ROLLBACK"
+}
+
+refresh_admin() {
+  local state retention report problems=()
+  begin "admin snapshots"
+  state=$(state_of default admin)
+  if [ "$state" != RUNNING ]; then
+    fail admin "state is '$state', expected RUNNING, not updated"
+    return 1
+  fi
+  if [ -e "$ADMIN_PENDING" ]; then
+    fail admin "previous admin update unresolved ($(head -c 300 "$ADMIN_PENDING" | tr '\n' ' ')), pre-refresh kept, not updated; after rollback or fix: rm $ADMIN_PENDING"
+    return 1
+  fi
+  begin "admin compose validation"
+  if ! report=$(admin_sh 120 "$COMPOSE_VALID" "${ADMIN_COMPOSE[@]}"); then
+    fail admin "compose configuration invalid, not updated: $(printf '%s' "$report" | tr '\n' ' ' | head -c 500)"
+    return 1
+  fi
+  if ! incus_default snapshot create admin pre-refresh --reuse --no-expiry; then
+    fail admin "cannot create pre-refresh snapshot of admin, not updated"
+    return 1
+  fi
+  if ! incus_default storage volume snapshot create incus admin-docker pre-refresh --reuse --no-expiry; then
+    incus_default snapshot delete admin pre-refresh
+    fail admin "cannot create pre-refresh snapshot of admin-docker, admin snapshot removed, not updated"
+    return 1
+  fi
+  if ! mark_admin_pending "update in progress, not validated"; then
+    fail admin "cannot write $ADMIN_PENDING, not updated"
+    return 1
+  fi
+  admin_live=1
+  begin "admin tools"
+  update default admin admin || problems+=("system update failed")
+  install_otelcol default admin || problems+=("otelcol-contrib update failed")
+  begin "admin alerting"
+  capped_run "worker-secret sync-alerting" timeout -k 5 120 "$SECRET_TOOL" sync-alerting || problems+=("alerting configuration not delivered to admin")
+  begin "admin SigNoz"
+  admin_sh 1800 "$SIGNOZ_UPDATE" "$(release_of foundry)" || problems+=("SigNoz update failed")
+  begin "admin SigNoz migrator"
+  in_ct default admin 900 sh -c "$SIGNOZ_MIGRATED" || problems+=("SigNoz migrator failed")
+  begin "admin log retention"
+  retention=$(guard_log_retention) || problems+=("$retention")
+  begin "admin Langfuse"
+  admin_sh 1200 "$COMPOSE_UPDATE" /opt/worker/langfuse || problems+=("Langfuse update failed")
+  begin "admin Happier"
+  admin_sh 1200 "$COMPOSE_UPDATE" /opt/worker/happier || problems+=("Happier relay update failed")
+  begin "admin health"
+  admin_healthy http://127.0.0.1:8080/api/v1/health || problems+=("SigNoz unhealthy")
+  in_ct default admin 180 /opt/worker/signoz/alerts.sh || problems+=("SigNoz alert channel or rules not reconciled with ALERT_TO of $SITE_ENV and signoz-alerts.sh")
+  admin_healthy http://127.0.0.1:3000/api/public/health || problems+=("Langfuse web unhealthy")
+  admin_healthy http://127.0.0.1:3030/api/health || problems+=("Langfuse worker unhealthy")
+  admin_healthy http://127.0.0.1:3005/ || problems+=("Happier relay unhealthy")
+  in_ct default admin 30 sh -c "curl -fsS --max-time 20 http://127.0.0.1:3005/v1/features | jq -e '$HAPPIER_E2EE' >/dev/null" || problems+=("Happier relay does not enforce required_e2ee storage")
+  admin_healthy http://127.0.0.1:13133/ || problems+=("OTLP ingress unhealthy")
+  in_ct default admin 30 sh -c "case \"\$(curl -s -o /dev/null -w '%{http_code}' http://10.10.0.10:3000/api/public/projects)\" in 404 | 405) ;; *) exit 1 ;; esac" || problems+=("OTLP ingress does not refuse Langfuse reads")
+  compose_settled /opt/worker/signoz/pours/deployment/compose.yaml "$SIGNOZ_ONESHOTS" || problems+=("SigNoz services not all up")
+  compose_settled /opt/worker/langfuse/docker-compose.yml "" || problems+=("Langfuse services not all up")
+  compose_settled /opt/worker/happier/docker-compose.yml "" || problems+=("Happier services not all up")
+  report=$(admin_sh 60 "$HAPPIER_PROXY" /opt/worker/happier) || problems+=("Happier relay network gateway is not its trusted proxy${report:+ ($report)}")
+  report=$(admin_sh 120 "$VENDOR_QUIET" "${VENDOR_ENV[@]}" "${CLICKHOUSE_CONTAINERS[@]}") && [ -z "$report" ] || problems+=("admin stacks still report to their vendors: $(tr '\n' ';' <<<"$report")")
+  report=$(admin_sh 60 "$URLS_APPLIED" $(for entry in "${URL_FILES[@]}"; do rest=${entry#*=}; echo "${rest%%:*}=$ADMIN_SITE/${entry%%=*}"; done)) && [ -z "$report" ] || problems+=("admin stacks not on the URLs of worker-secret sync-site: $(tr '\n' ';' <<<"$report")")
+  if [ ${#problems[@]} -eq 0 ]; then
+    begin "admin image prune"
+    admin_sh 600 'docker image prune -f' || problems+=("image prune failed")
+  fi
+  admin_live=0
+  if [ ${#problems[@]} -gt 0 ]; then
+    printf -v report '%s; ' "${problems[@]}"
+    admin_failed "${report%; }"
+    return 1
+  fi
+  rm -f "$ADMIN_PENDING"
+  note admin "ok"
+}
+
+host_security() {
+  local part text
+  for part in nft-inet-filter nftables-override pvlan-udev-rule incus-trust sshd root-authorized-keys sysctls; do
+    text=$(host_part "$part") && [ -n "$text" ] || { echo "$part"; return 1; }
+    printf '%s %s\n' "$part" "$(sha256sum <<<"$text" | cut -d' ' -f1)"
+  done
+}
+host_part() {
+  case $1 in
+    nft-inet-filter) nft -s list table inet filter ;;
+    nftables-override) grep -r . /etc/systemd/system/nftables.service.d ;;
+    pvlan-udev-rule) cat /etc/udev/rules.d/90-incusbr0-pvlan.rules ;;
+    incus-trust) incus query "/1.0/certificates?recursion=1" | python3 -c 'import json, sys; print(json.dumps(sorted((c["fingerprint"], c["name"], c["type"], c["restricted"], sorted(c["projects"])) for c in json.load(sys.stdin))))' ;;
+    sshd) sshd -T | grep -E "^($SSHD_KEYS) " | sort ;;
+    root-authorized-keys) cat /root/.ssh/authorized_keys ;;
+    sysctls) sysctl $HARDENING_SYSCTLS ;;
+  esac
+}
+check_integrity() {
+  local current recorded digest host changed failed=0
+  begin integrity
+  current=$(alias_target)
+  if [ ! -s "$TEMPLATE_RECORD" ] || [ ! -s "$CONFIG_DIGEST" ] || [ ! -s "$HOST_DIGESTS" ]; then
+    fail integrity "$TEMPLATE_RECORD, $CONFIG_DIGEST or $HOST_DIGESTS missing, run stopped before any change; after checking the alias, project projects and the host security settings: worker-refresh init-integrity"
+    return 1
+  fi
+  recorded=$(cat "$TEMPLATE_RECORD")
+  if [ "$current" != "$recorded" ]; then
+    fail integrity "image alias $TEMPLATE_IMAGE points to '${current:0:12}', worker-refresh published '${recorded:0:12}'; run stopped before any change"
+    failed=1
+  fi
+  if ! digest=$(config_digest); then
+    fail integrity "cannot read the profiles of project projects; run stopped before any change"
+    return 1
+  fi
+  if [ "$digest" != "$(cat "$CONFIG_DIGEST")" ]; then
+    fail integrity "config or profiles of project projects changed since the recorded state, run stopped before any change; if intentional: worker-refresh init-integrity"
+    failed=1
+  fi
+  if ! host=$(host_security); then
+    fail integrity "cannot read the host security setting $(tail -1 <<<"$host"), run stopped before any change"
+    return 1
+  fi
+  changed=$(diff <(sort "$HOST_DIGESTS") <(sort <<<"$host") | sed -n 's/^> \([^ ]*\) .*/\1/p' | paste -sd' ')
+  if [ -n "$changed" ]; then
+    fail integrity "host security settings changed since the recorded state: $changed; run stopped before any change; if intentional: worker-refresh init-integrity"
+    failed=1
+  fi
+  [ "$failed" -eq 0 ] || return 1
+  note integrity "ok"
+}
+
+init_integrity() {
+  local target digest host
+  target=$(alias_target) && [ -n "$target" ] || { echo "image alias $TEMPLATE_IMAGE not found" >&2; return 1; }
+  digest=$(config_digest) || { echo "cannot read the profiles of project projects" >&2; return 1; }
+  host=$(host_security) || { echo "cannot read the host security setting $(tail -1 <<<"$host")" >&2; return 1; }
+  echo "previous: image $(cat "$TEMPLATE_RECORD" 2>/dev/null || echo none), projects config $(cat "$CONFIG_DIGEST" 2>/dev/null || echo none), host security $(paste -sd' ' "$HOST_DIGESTS" 2>/dev/null || echo none)"
+  { echo "$target" >"$TEMPLATE_RECORD.tmp" && mv "$TEMPLATE_RECORD.tmp" "$TEMPLATE_RECORD" && echo "$digest" >"$CONFIG_DIGEST.tmp" && mv "$CONFIG_DIGEST.tmp" "$CONFIG_DIGEST" && echo "$host" >"$HOST_DIGESTS.tmp" && mv "$HOST_DIGESTS.tmp" "$HOST_DIGESTS"; } || return 1
+  echo "recorded: image $target, projects config $digest, host security $(paste -sd' ' <<<"$host")"
+}
+
+free_percent() { is_count "$1" && is_count "$2" && [ "$2" -gt 0 ] && echo $(( $1 * 100 / $2 )); }
+
+probe_otel() {
+  local probe=$1 marker=$2 trace=$3
+  in_ct projects "$probe" 120 sudo -H -u dev env MARKER="$marker" TRACE="$trace" NOW="$(date +%s%N)" sh -s <<'PROBE'
+set -eu
+cd "$HOME"
+log() { printf '{"resourceLogs":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"%s"}},{"key":"host.name","value":{"stringValue":"%s"}}]},"scopeLogs":[{"logRecords":[{"timeUnixNano":"%s","severityText":"INFO","body":{"stringValue":"%s"}}]}]}]}' "$1" "$(hostname)" "$NOW" "$2"; }
+cat >/tmp/probe-sender.yaml <<'SENDER'
+receivers:
+  otlp/claude: { protocols: { http: { endpoint: 127.0.0.1:24401 } } }
+  otlp/codex: { protocols: { http: { endpoint: 127.0.0.1:24402 } } }
+exporters:
+  otlp_grpc/claude: { endpoint: 127.0.0.1:14318, tls: { insecure: true } }
+  otlp_grpc/codex: { endpoint: 127.0.0.1:14317, tls: { insecure: true } }
+service:
+  telemetry: { metrics: { level: none } }
+  pipelines:
+    logs/claude: { receivers: [otlp/claude], exporters: [otlp_grpc/claude] }
+    logs/codex: { receivers: [otlp/codex], exporters: [otlp_grpc/codex] }
+SENDER
+otelcol-contrib --config=/tmp/probe-sender.yaml >/tmp/probe-sender.log 2>&1 &
+sender=$!
+trap 'status=$?; kill "$sender" 2>/dev/null; wait "$sender" 2>/dev/null; rm -f /tmp/probe-sender.yaml; exit "$status"' EXIT
+timeout 30 sh -c 'until ss -Hltn "sport = :24401" | grep -q . && ss -Hltn "sport = :24402" | grep -q .; do sleep 1; done'
+curl -fsS --max-time 20 -o /dev/null -H "Content-Type: application/json" -d "$(log worker-refresh-probe "$MARKER")" http://10.10.0.10:4318/v1/logs
+curl -fsS --max-time 20 -o /dev/null -H "Content-Type: application/json" -d "$(log claude-code "$MARKER-claude")" http://127.0.0.1:24401/v1/logs
+curl -fsS --max-time 20 -o /dev/null -H "Content-Type: application/json" -d "$(log codex_exec "$MARKER-codex")" http://127.0.0.1:24402/v1/logs
+curl -fsS --max-time 20 -o /dev/null -H "Content-Type: application/json" -d "{\"resourceSpans\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"worker-refresh-probe\"}}]},\"scopeSpans\":[{\"scope\":{\"name\":\"worker-refresh\"},\"spans\":[{\"traceId\":\"$TRACE\",\"spanId\":\"0000000000000001\",\"name\":\"$MARKER\",\"kind\":1,\"startTimeUnixNano\":\"$NOW\",\"endTimeUnixNano\":\"$NOW\"}]}]}]}" http://127.0.0.1:14319/api/public/otel/v1/traces
+PROBE
+}
+
+signoz_count() { local n; n=$(clickhouse "$1") && is_count "$n" && echo "$n"; }
+
+tailscale_checks() { in_ct default admin 90 tailscale-health "$ADMIN_SITE/$SERVICES_FILE" <"$TAILNET_POLICY"; }
+# prints {"<service name>": "<target>"} from the SERVICES keys of worker-secret, named in site.env
+services() {
+  [ ${#SERVICES[@]} -gt 0 ] || { echo "SERVICES not loaded from $SECRET_TOOL"; return 1; }
+  python3 - "$SITE_ENV" "$SERVICE_NAME" "${SERVICES[@]}" <<'PY'
+import re, json, sys
+path, pattern = sys.argv[1], sys.argv[2]
+targets = dict(entry.split("=", 1) for entry in sys.argv[3:])
+try:
+    lines = open(path).read().splitlines()
+except OSError as error:
+    sys.exit(f"{path} unreadable: {error}")
+names = {}
+for key in targets:
+    values = [line.split("=", 1)[1] for line in lines if line.startswith(key + "=")]
+    if len(values) != 1 or not re.search(pattern, values[0]):
+        sys.exit(f"{key} missing, set more than once or not a service name in {path}")
+    names[values[0]] = targets[key]
+if len(names) != len(targets):
+    sys.exit(f"service names of {path} not distinct")
+print(json.dumps(names))
+PY
+}
+
+serve_mismatch() {
+  python3 -c '
+import json, sys
+domain, want = sys.argv[1], json.loads(sys.argv[2])
+expected = {"Services": {f"svc:{name}": {"TCP": {"443": {"HTTPS": True}}, "Web": {f"{name}.{domain}:443": {"Handlers": {"/": {"Proxy": url}}}}} for name, url in want.items()}}
+try:
+    got = json.load(sys.stdin)
+except ValueError as error:
+    sys.exit(print(f"tailscale serve status of admin unreadable: {error}") or 1)
+if not domain or got != expected:
+    print(f"tailscale serve of admin is {json.dumps(got, sort_keys=True)}, expected {json.dumps(expected, sort_keys=True)}")
+    sys.exit(1)' "$1" "$2"
+}
+final_checks() {
+  local problems=() report probe marker trace login code n used total avail pct mount found name want target abandoned query domain names
+  begin checks
+  target=$(alias_target)
+  [ -n "$target" ] && [ "$target" = "$(cat "$TEMPLATE_RECORD" 2>/dev/null)" ] || problems+=("image alias $TEMPLATE_IMAGE missing or not matching the recorded fingerprint")
+  for mount in /mnt/incus /; do
+    read -r avail total < <(df -B1 --output=avail,size "$mount" | tail -1)
+    pct=$(free_percent "$avail" "$total") || { problems+=("cannot read free space of $mount"); continue; }
+    [ "$pct" -ge "$MIN_FREE_PERCENT" ] || problems+=("$mount only $pct% free")
+  done
+  read -r used total < <(btrfs qgroup show -rf --raw /mnt/incus/custom/default_admin-docker 2>/dev/null | awk '$NF == "custom/default_admin-docker" {print $2, $4}')
+  if is_count "$used" && is_count "$total" && pct=$(free_percent $((total - used)) "$total"); then
+    [ "$pct" -ge "$MIN_FREE_PERCENT" ] || problems+=("admin-docker only $pct% free")
+  else
+    problems+=("cannot read usage of admin-docker")
+  fi
+  if abandoned=$("$NOTIFY" failed); then
+    [ -z "$abandoned" ] || problems+=("$(grep -c . <<<"$abandoned") alert mails abandoned (worker-notify failed)")
+  else
+    problems+=("cannot list abandoned alert mails")
+  fi
+  for name in current previous; do
+    [ "$(snapshot_expiry "$name")" = "$NO_EXPIRY" ] || problems+=("snapshot $TEMPLATE_IMAGE/$name missing or expiring")
+  done
+  incus_default snapshot list admin -f csv -c n | grep -qx pre-refresh || problems+=("snapshot admin/pre-refresh missing")
+  incus_default storage volume snapshot list incus admin-docker -f csv -c n 2>/dev/null | grep -qx pre-refresh || problems+=("snapshot admin-docker/pre-refresh missing")
+  tailscale status --json 2>/dev/null | python3 -c 'import json, sys; sys.exit(0 if json.load(sys.stdin)["Self"]["Online"] else 1)' || problems+=("host offline in Tailscale")
+  in_ct default admin 30 sh -c 'tailscale status --json | jq -e .Self.Online' >/dev/null || problems+=("admin offline in Tailscale")
+  in_ct default admin 30 sh -c 'curl --http1.1 -s -i -N --max-time 5 -H "Connection: Upgrade" -H "Upgrade: websocket" -H "Sec-WebSocket-Version: 13" -H "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==" "http://127.0.0.1:3005/v1/updates/?EIO=4&transport=websocket" | head -1 | grep -q " 101 "' || problems+=("Happier relay WebSocket upgrade refused")
+  login=$(in_ct default admin 30 sed -n 's/^ADMIN_TAILSCALE_LOGIN=//p' /home/adminui/admin-ui/.env.local)
+  code=$(in_ct default admin 30 curl -s --max-time 10 -o /dev/null -w '%{http_code}' http://127.0.0.1:3100/login)
+  [ "$code" = 403 ] || problems+=("admin UI answers $code without Tailscale-User-Login")
+  if [ -z "$login" ]; then
+    problems+=("ADMIN_TAILSCALE_LOGIN missing from /home/adminui/admin-ui/.env.local in admin")
+  else
+    code=$(in_ct default admin 30 curl -s --max-time 10 -o /dev/null -w '%{http_code}' -H "Tailscale-User-Login: $login" http://127.0.0.1:3100/login)
+    [ "$code" = 200 ] || problems+=("admin UI answers $code with Tailscale-User-Login")
+  fi
+  marker=worker-refresh-probe-$(random_hex 8)
+  trace=$(random_hex 16)
+  if ! free_slot; then
+    problems+=("no free instance slot in project projects for the probe")
+  elif ! probe=$("$THROWAWAY" launch t-check $$ --memory 2GiB); then
+    problems+=("probe instance did not start")
+  else
+    probe_instance=$probe
+    if ! in_ct projects "$probe" 180 sh -c 'until ip -4 route show default | grep -q . && ss -Hltn "sport = :14319" | grep -q .; do sleep 2; done'; then
+      problems+=("probe instance $probe without network or Langfuse relay")
+    elif ! probe_otel "$probe" "$marker" "$trace"; then
+      problems+=("probe could not send to SigNoz OTLP/HTTP, to the agent entries 14317/14318 or to Langfuse through its collector relay")
+    else
+      found=
+      for _ in $(seq 36); do
+        want=0
+        for query in "SELECT count() FROM signoz_metrics.time_series_v4 WHERE unix_milli >= (toUnixTimestamp(now()) - 7200) * 1000 AND resource_attrs['service.name'] = 'project:$probe'" \
+          "SELECT count() FROM signoz_logs.logs_v2 WHERE ts_bucket_start >= toUnixTimestamp(now()) - 7200 AND body = '$marker' AND resources_string['host.name'] = '$probe'" \
+          "SELECT count() FROM signoz_logs.logs_v2 WHERE ts_bucket_start >= toUnixTimestamp(now()) - 7200 AND body = '$marker-claude' AND resources_string['service.name'] = 'project:$probe:claude'" \
+          "SELECT count() FROM signoz_logs.logs_v2 WHERE ts_bucket_start >= toUnixTimestamp(now()) - 7200 AND body = '$marker-codex' AND resources_string['service.name'] = 'project:$probe:codex'"; do
+          n=$(signoz_count "$query") || { found=error; break 2; }
+          [ "$n" -eq 0 ] || want=$((want + 1))
+        done
+        [ "$want" -eq 4 ] && { found=1; break; }
+        sleep 5
+      done
+      case $found in
+        1) ;;
+        error) problems+=("SigNoz query failed while looking for the probe data of $probe") ;;
+        *) problems+=("OTLP from $probe not found in SigNoz (collector metrics as project:$probe, probe log on 4318, logs through the agent entries 14318 as project:$probe:claude and 14317 as project:$probe:codex)") ;;
+      esac
+      admin_sh 200 "$LANGFUSE_PROBE_READ" "$trace" "$probe" || problems+=("probe trace sent through the collector relay and the Langfuse ingress not readable on 127.0.0.1:3000 with environment $probe")
+    fi
+    if "$THROWAWAY" drop "$probe"; then
+      probe_instance=
+    else
+      problems+=("throwaway $probe not deleted or its SigNoz or Langfuse data not purged")
+    fi
+  fi
+  report=$(in_ct default admin 600 signoz-health rules) || problems+=("SigNoz rules: $(tr '\n' ';' <<<"$report")")
+  report=$(in_ct default admin 120 signoz-health channel-test) || problems+=("SigNoz channel test: $(tr '\n' ';' <<<"$report")")
+  domain=$(in_ct default admin 30 tailscale status --json </dev/null | python3 -c 'import json, sys; print(json.load(sys.stdin)["MagicDNSSuffix"])') || problems+=("cannot read the tailnet domain of admin")
+  if names=$(services 2>&1); then
+    report=$(in_ct default admin 60 tailscale serve status --json </dev/null | serve_mismatch "$domain" "$names") || problems+=("$report")
+    for name in $(python3 -c 'import json, sys; print(" ".join(json.loads(sys.argv[1])))' "$names"); do
+      code=$(curl -s --max-time 15 -o /dev/null -w '%{http_code}' "https://$name.$domain/")
+      [[ $code =~ ^[1-5][0-9][0-9]$ ]] || problems+=("https://$name.$domain/ not reachable from the host over the tailnet (curl $code)")
+    done
+  else
+    problems+=("admin services not checked: $names")
+  fi
+  report=$(tailscale_checks 2>&1) || problems+=("Tailscale: $(tr '\n' ';' <<<"$report")")
+  report=$(admin_sh 120 "$STALE_CONTAINERS") && [ -z "$report" ] || problems+=("admin containers not on their current image: $(tr '\n' ';' <<<"$report")")
+  report=$(awk -v now="$(date +%s)" -v limit=7200 'NF == 3 && $3 ~ /^[0-9]+$/ && now - $3 > limit {print FILENAME}' /var/lib/worker-throwaway/* 2>/dev/null | xargs -r -n1 basename)
+  [ -z "$report" ] || problems+=("Langfuse recheck of dropped throwaways overdue (worker-throwaway sweep): $(paste -sd' ' <<<"$report")")
+  report=$(incus_default image list worker.image="$TEMPLATE_IMAGE" -f csv -c lF | awk -F, '$1 == "" {print $2}')
+  [ -z "$report" ] || problems+=("previous $TEMPLATE_IMAGE images left in project default: $(paste -sd' ' <<<"$report")")
+  for name in host container:admin; do
+    if n=$(signoz_count "SELECT count() FROM signoz_metrics.time_series_v4 WHERE unix_milli >= (toUnixTimestamp(now()) - 7200) * 1000 AND resource_attrs['service.name'] = '$name'"); then
+      [ "$n" -gt 0 ] || problems+=("no recent metrics from service.name $name in SigNoz")
+    else
+      problems+=("SigNoz query failed while counting metrics of $name")
+    fi
+  done
+  if [ ${#problems[@]} -gt 0 ]; then
+    printf -v report '%s; ' "${problems[@]}"
+    fail checks "${report%; }"
+    return 1
+  fi
+  note checks "ok"
+}
+
+fetch_otelcol() {
+  local deb
+  deb=otelcol-contrib_${otelcol_version}_linux_$(dpkg --print-architecture).deb
+  command -v cosign >/dev/null || { echo "cosign missing, signature not verifiable" >&2; return 1; }
+  bash "$CLI" fetch "$OTELCOL_RELEASES/download/v$otelcol_version/$deb" "$RUN_DIR/$deb" &&
+    bash "$CLI" fetch "$OTELCOL_RELEASES/download/v$otelcol_version/$deb.sigstore.json" "$RUN_DIR/$deb.sigstore.json" &&
+    cosign verify-blob --bundle "$RUN_DIR/$deb.sigstore.json" --certificate-identity "$OTELCOL_SIGNER@refs/tags/v$otelcol_version" --certificate-oidc-issuer https://token.actions.githubusercontent.com "$RUN_DIR/$deb" >&2 &&
+    otelcol_deb=$RUN_DIR/$deb
+}
+
+validate_otelcol() {
+  local new=$RUN_DIR/otelcol-new options config drift
+  dpkg-deb -x "$otelcol_deb" "$new" || { echo "cannot unpack $otelcol_deb"; return 1; }
+  options=$(sed -n 's/^OTELCOL_OPTIONS="\(.*\)"$/\1/p' "$HOST_COLLECTOR_OPTIONS") && [ -n "$options" ] || { echo "cannot read OTELCOL_OPTIONS of $HOST_COLLECTOR_OPTIONS"; return 1; }
+  # shellcheck disable=SC2086
+  "$new/usr/bin/otelcol-contrib" validate $options >&2 || { echo "otelcol-contrib $otelcol_version rejects the configuration of the host collector ($options)"; return 1; }
+  for config in "$COLLECTOR_CONFIG" "$ADMIN_COLLECTOR_CONFIG"; do
+    "$new/usr/bin/otelcol-contrib" validate --config="$config" >&2 || { echo "otelcol-contrib $otelcol_version rejects $config"; return 1; }
+  done
+  PATH=$new/usr/bin:$PATH bash "$TESTS/otel-redaction-test" "$COLLECTOR_FILES" >&2 || { echo "otelcol-contrib $otelcol_version fails the redaction test of the ingress configuration of $COLLECTOR_FILES"; return 1; }
+  drift=$(admin_collector_drift) || return 1
+  [ -z "$drift" ] || { echo "admin does not run the validated host copies of $COLLECTOR_FILES: $drift differ (docs/admin.md section 1)"; return 1; }
+}
+
+# only a hash of what admin holds is compared, never written to a host path
+admin_collector_drift() {
+  local entry want got drift=()
+  for entry in "${ADMIN_COLLECTOR_FILES[@]}"; do
+    want=$(sha256sum <"$COLLECTOR_FILES/${entry%%=*}" | cut -d' ' -f1) || { echo "cannot hash $COLLECTOR_FILES/${entry%%=*}"; return 1; }
+    got=$(timeout -k 5 60 incus --project default file pull "admin${entry#*=}" - </dev/null 2>/dev/null | head -c "$COLLECTOR_FILE_MAX" | sha256sum | cut -d' ' -f1)
+    [ "$got" = "$want" ] || drift+=("admin:${entry#*=}")
+  done
+  echo "${drift[*]}"
+}
+
+update_host_otelcol() {
+  local installed
+  installed=$(dpkg-query -W -f='${Version}' otelcol-contrib) || { echo "otelcol-contrib not installed on the host"; return 1; }
+  if [ -z "$otelcol_deb" ] || ! dpkg --compare-versions "$installed" lt "$otelcol_version"; then
+    echo "otelcol-contrib $installed"
+    return 0
+  fi
+  if DEBIAN_FRONTEND=noninteractive dpkg -i --force-confdef --force-confold "$otelcol_deb" >&2 && systemctl restart otelcol-contrib && systemctl is-active --quiet otelcol-contrib; then
+    echo "otelcol-contrib $installed -> $otelcol_version (signature verified)"
+  else
+    echo "otelcol-contrib $otelcol_version install failed"
+    return 1
+  fi
+}
+
+refresh_project() {
+  local name=$1 state=$2 probe=0 activity
+  case $(deletion_state "$name") in
+    present) ;;
+    absent | deleting) undefer "$name"; note "$name" "skipped: being deleted"; return ;;
+    *) undefer "$name"; fail "$name" "deletion state (user.worker-state) unreadable, not updated"; return ;;
+  esac
+  if [ "$(incus_projects config get "$name" user.worker-refresh)" = skip ]; then
+    undefer "$name"
+    note "$name" "skipped: excluded"
+    return
+  fi
+  if [ "$state" != RUNNING ]; then
+    undefer "$name"
+    note "$name" "skipped: $state"
+    return
+  fi
+  begin "$name"
+  if ! install_cli projects "$name"; then
+    undefer "$name"
+    fail "$name" "cannot install the worker CLI, not updated"
+    return
+  fi
+  activity=$(in_ct projects "$name" 60 worker agent-status) || probe=$?
+  case $probe in
+    "$STATUS_BUSY") defer "$name" "agent working: $activity" ;;
+    "$STATUS_BROKEN") undefer "$name"; fail "$name" "agent tracking broken, not updated: $activity" ;;
+    "$STATUS_IDLE")
+      if ! wait_ready projects "$name"; then
+        undefer "$name"
+        fail "$name" "not ready (Docker or DNS), not updated"
+      else
+        case $(deletion_state "$name") in
+          present) update_project "$name" ;;
+          absent | deleting) undefer "$name"; note "$name" "skipped: being deleted" ;;
+          *) undefer "$name"; fail "$name" "deletion state (user.worker-state) unreadable, not updated" ;;
+        esac
+      fi ;;
+    *) undefer "$name"; fail "$name" "worker agent-status failed (exit $probe), not updated" ;;
+  esac
+}
+
+compatibility_tests() {
+  local month test log
+  month=$(date +%Y-%m)
+  [ "$(cat "$COMPAT_MONTH" 2>/dev/null)" != "$month" ] || return 0
+  begin compatibility
+  for test in agent-hooks-test signoz-alerts-test; do
+    log=$STATE/compatibility-$test.log
+    if [ "$test" = agent-hooks-test ] && ! free_slot; then
+      fail compatibility "$test not run: no free instance slot in project projects"
+    elif timeout -k 600 5400 "$TESTS/$test" >"$log" 2>&1; then
+      note compatibility "$test ok"
+    else
+      fail compatibility "$test failed: $(grep '^FAIL' "$log" | head -5 | paste -sd';'), see $log"
+    fi
+  done
+  echo "$month" >"$COMPAT_MONTH.tmp" && mv "$COMPAT_MONTH.tmp" "$COMPAT_MONTH" || fail compatibility "$COMPAT_MONTH not written"
+}
+
+start_run() {
+  local tmp
+  RUN=$RUNS/$(date +%Y%m%dT%H%M%S)-${INVOCATION_ID:-manual$$}
+  tmp=$(mktemp -d "$STATE/run.XXXXXX") && echo "$(cat /proc/sys/kernel/random/boot_id) $$" >"$tmp/owner" && echo "$2" >"$tmp/report" && mv "$tmp" "$RUN" || exit 1
+  LOG=$STATE/$3
+  note run "$1"
+  trap finish EXIT
+  trap interrupted TERM INT HUP
+  report_orphans || echo "report of an earlier run incomplete, see $RUNS" >&2
+}
+
+resolve_releases() {
+  local report=$1
+  if ! incus_projects list -f csv -c n >/dev/null; then
+    fail host "incus unavailable (pool locked?)"
+    exit 1
+  fi
+  github_token=$(sed -n 's/^GITHUB_TOKEN=//p' "$GITHUB_ENV" 2>/dev/null)
+  [ -n "$github_token" ] || "$report" releases "no GITHUB_TOKEN in $GITHUB_ENV (worker-secret set github-token)"
+  if ! releases=$(GITHUB_TOKEN=$github_token bash "$CLI" releases 2>"$RUN_DIR/releases.err"); then
+    fail host "worker releases failed: $(tail -3 "$RUN_DIR/releases.err" | tr '\n' ' ')"
+    exit 1
+  fi
+  unresolved=$(python3 -c 'import json, sys; print(" ".join(n for n, v in json.loads(sys.argv[1]).items() if v is None))' "$releases")
+  [ -z "$unresolved" ] || "$report" releases "not resolved: $unresolved, skipped in this run (otelcol: collectors; foundry: SigNoz installer; others: in every worker update) - $(sed 's/^worker: release //' "$RUN_DIR/releases.err" | tr '\n' ';')"
+  if ! code_vars=$(exit_code_vars); then
+    fail host "cannot read the exit codes of $CLI"
+    exit 1
+  fi
+  eval "$code_vars"
+}
+
+case ${1-} in
+  init-integrity)
+    exec 9>"$MAINT_LOCK"
+    flock -n 9 || { echo "$MAINT_LOCK held by worker-refresh or worker-backup" >&2; exit 1; }
+    init_integrity
+    exit ;;
+  report-failure) report_failure "$2"; exit ;;
+  check-integrity)
+    exec 9>"$MAINT_LOCK"
+    start_run "started: integrity check" integrity-status integrity.log
+    flock -w "$INTEGRITY_LOCK_WAIT" 9 || { fail run "maintenance lock $MAINT_LOCK held for $((INTEGRITY_LOCK_WAIT / 3600)) h by worker-refresh or worker-backup, longer than their budgets, integrity not checked"; exit 1; }
+    exec >"$LOG" 2>&1 </dev/null
+    log_started=1
+    check_integrity
+    exit ;;
+  retry-deferred)
+    [ -n "$(ls -A "$DEFERRED" 2>/dev/null)" ] && [ -e "$TEMPLATE_OK" ] || exit 0
+    exec 9>"$MAINT_LOCK"
+    flock -n 9 || exit 0
+    start_run "started: retry of the projects deferred because an agent was busy" retry-status retry.log
+    exec >"$LOG" 2>&1 </dev/null
+    log_started=1
+    RUN_DIR=$(mktemp -d) || exit 1
+    check_integrity || { rm -f "$TEMPLATE_OK"; exit 1; }
+    site_constants >"$RUN_DIR/site.err" || { fail site "$(cat "$RUN_DIR/site.err")"; exit 1; }
+    begin resolve
+    resolve_releases note
+    instances=$(incus_projects list -f csv -c ns) || { fail host "cannot list instances of project projects"; exit 1; }
+    for name in $(ls "$DEFERRED"); do
+      state=$(awk -F, -v n="$name" '$1 == n {print $2}' <<<"$instances")
+      if [ -z "$state" ]; then
+        undefer "$name"
+        note "$name" "no longer deferred: instance gone"
+      else
+        refresh_project "$name" "$state"
+      fi
+    done
+    exit ;;
+esac
+start_run started status last.log
+exec 9>"$MAINT_LOCK"
+if ! flock -w "$LOCK_WAIT" 9; then
+  fail run "maintenance lock $MAINT_LOCK held by worker-backup or another worker-refresh for $((LOCK_WAIT / 60)) min, nothing done"
+  exit 1
+fi
+exec >"$LOG" 2>&1 </dev/null
+log_started=1
+RUN_DIR=$(mktemp -d) || exit 1
+rm -f "$TEMPLATE_OK"
+begin resolve
+resolve_releases fail
+otelcol_version=$(release_of otelcol)
+otelcol_version=${otelcol_version#v}
+if [ -n "$otelcol_version" ]; then
+  if ! fetch_otelcol; then
+    fail host "otelcol-contrib $otelcol_version download or signature verification failed, collectors not updated in this run"
+  elif ! report=$(validate_otelcol); then
+    fail host "$report, collectors not updated in this run"
+    otelcol_deb=
+  fi
+fi
+check_integrity || exit 1
+begin sweep
+"$THROWAWAY" sweep || fail sweep "leftover throwaways not all deleted and purged (worker-throwaway sweep)"
+
+begin site
+report=
+if ! site_constants >"$RUN_DIR/site.err" || ! report=$(capped_run "worker-secret sync-site" timeout -k 5 120 "$SECRET_TOOL" sync-site 2>&1); then
+  fail site "site values not delivered to admin (worker-secret sync-site): $(cat "$RUN_DIR/site.err" - <<<"$report" | tr '\n' ' ' | head -c 500)"
+  note template "skipped: site values not delivered"
+  note admin "skipped: site values not delivered"
+  note projects "skipped: site values not delivered"
+elif refresh_template; then
+  touch "$TEMPLATE_OK"
+  refresh_admin
+  instances=$(incus_projects list -f csv -c ns) || { fail host "cannot list instances of project projects"; exit 1; }
+  while IFS=, read -r -u 3 name state; do
+    [ -n "$name" ] || continue
+    refresh_project "$name" "$state"
+  done 3<<<"$instances"
+  compatibility_tests
+else
+  note admin "skipped: template refresh failed"
+  note projects "skipped: template refresh failed"
+fi
+begin host
+otelcol=$(update_host_otelcol) || { fail host "$otelcol"; otelcol=; }
+newest=$(ls /boot/vmlinuz-* 2>/dev/null | sort -V | tail -1 | sed 's|/boot/vmlinuz-||')
+if [ -z "$newest" ]; then
+  fail host "cannot determine installed kernel"
+elif [ "$newest" = "$(uname -r)" ]; then
+  note host "ok: kernel $newest${otelcol:+, $otelcol}"
+else
+  note host "REBOOT NEEDED: running $(uname -r), installed $newest${otelcol:+, $otelcol}"
+fi
+
+final_checks

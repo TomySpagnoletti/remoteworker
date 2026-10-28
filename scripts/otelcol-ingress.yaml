@@ -1,0 +1,49 @@
+extensions:
+  health_check:
+    endpoint: 127.0.0.1:13133
+  headers_setter:
+    headers:
+      - { action: upsert, key: x-langfuse-ingestion-version, from_context: x-langfuse-ingestion-version }
+receivers:
+  otlp/langfuse:
+    protocols:
+      http:
+        endpoint: 10.10.0.10:3000
+        include_metadata: true
+        traces_url_path: /api/public/otel/v1/traces
+  otlp/signoz:
+    protocols:
+      grpc: { endpoint: 10.10.0.10:4317 }
+      http: { endpoint: 10.10.0.10:4318 }
+  otlp/host:
+    protocols:
+      http: { endpoint: 10.10.0.10:4319 }
+processors:
+  batch: {}
+  resource/origin_host:
+    attributes:
+      - { key: worker.origin, value: host, action: upsert }
+  resource/origin_strip:
+    attributes:
+      - { key: worker.origin, action: delete }
+exporters:
+  otlp_http/langfuse:
+    endpoint: http://127.0.0.1:3000/api/public/otel
+    headers: { Authorization: "${env:LANGFUSE_AUTHORIZATION}" }
+    auth: { authenticator: headers_setter }
+    sending_queue: { enabled: false }
+    retry_on_failure: { enabled: false }
+  otlp_grpc/signoz:
+    endpoint: 127.0.0.1:4317
+    tls: { insecure: true }
+service:
+  telemetry:
+    metrics: { level: none }
+  extensions: [health_check, headers_setter]
+  pipelines:
+    traces/langfuse: { receivers: [otlp/langfuse], processors: [transform/redact, redaction/keys, transform/redact_marker], exporters: [otlp_http/langfuse] }
+    traces/signoz: { receivers: [otlp/signoz], processors: [resource/origin_strip, transform/redact, redaction/keys, transform/redact_marker, batch], exporters: [otlp_grpc/signoz] }
+    logs/signoz: { receivers: [otlp/signoz], processors: [resource/origin_strip, transform/redact, redaction/keys, transform/redact_marker, batch], exporters: [otlp_grpc/signoz] }
+    metrics/signoz: { receivers: [otlp/signoz], processors: [resource/origin_strip, transform/redact, redaction/keys, transform/redact_marker, batch], exporters: [otlp_grpc/signoz] }
+    logs/host: { receivers: [otlp/host], processors: [resource/origin_host, transform/redact, redaction/keys, transform/redact_marker, batch], exporters: [otlp_grpc/signoz] }
+    metrics/host: { receivers: [otlp/host], processors: [resource/origin_host, transform/redact, redaction/keys, transform/redact_marker, batch], exporters: [otlp_grpc/signoz] }

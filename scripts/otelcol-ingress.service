@@ -1,0 +1,15 @@
+[Unit]
+Description=OTLP ingress of admin: secret redaction, then SigNoz and Langfuse
+Wants=network-online.target
+After=network-online.target docker.service
+
+[Service]
+User=otelcol-contrib
+Group=otelcol-contrib
+EnvironmentFile=/etc/otelcol-ingress/langfuse.env
+ExecStart=/usr/bin/otelcol-contrib --feature-gates=ottl.functions.enableLambda --config=/etc/otelcol-ingress/config.yaml --config=/etc/otelcol-ingress/redaction.yaml
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

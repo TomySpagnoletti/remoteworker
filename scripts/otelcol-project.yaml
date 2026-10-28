@@ -1,0 +1,87 @@
+receivers:
+  host_metrics:
+    collection_interval: 30s
+    scrapers: { cpu: {}, load: {}, memory: {}, disk: {}, filesystem: {}, network: {}, processes: {} }
+  journald:
+    priority: warning
+  journald/collector:
+    units: [otelcol-contrib.service]
+    priority: info
+  otlp/codex:
+    protocols:
+      grpc: { endpoint: 127.0.0.1:14317 }
+  otlp/claude:
+    protocols:
+      grpc: { endpoint: 127.0.0.1:14318 }
+  otlp/langfuse:
+    protocols:
+      http:
+        endpoint: 127.0.0.1:14319
+        include_metadata: true
+        traces_url_path: /api/public/otel/v1/traces
+processors:
+  resource_detection:
+    detectors: [system]
+    system: { hostname_sources: [os] }
+  transform/instance:
+    error_mode: propagate
+    metric_statements: &instance
+      - context: resource
+        statements:
+          - set(attributes["service.name"], Concat(["project", attributes["host.name"]], ":")) where attributes["host.name"] != "template"
+          - set(attributes["service.name"], "container:template") where attributes["host.name"] == "template"
+    log_statements: *instance
+  transform/claude:
+    error_mode: propagate
+    metric_statements: &claude
+      - context: resource
+        statements:
+          - set(cache["rejected"], ParseJSON("resource without service.name rejected")) where attributes["service.name"] == nil
+          - set(attributes["service.name"], "claude") where attributes["service.name"] == "claude-code"
+          - set(attributes["service.name"], Concat(["project", attributes["host.name"], attributes["service.name"]], ":")) where attributes["host.name"] != "template"
+          - set(attributes["service.name"], Concat(["container:template", attributes["service.name"]], ":")) where attributes["host.name"] == "template"
+    log_statements: *claude
+    trace_statements: *claude
+  transform/codex:
+    error_mode: propagate
+    log_statements: &codex
+      - context: resource
+        statements:
+          - set(attributes["service.name"], Concat(["project", attributes["host.name"], "codex"], ":")) where attributes["host.name"] != "template"
+          - set(attributes["service.name"], "container:template:codex") where attributes["host.name"] == "template"
+    trace_statements: *codex
+  transform/langfuse:
+    error_mode: propagate
+    trace_statements:
+      - context: span
+        statements:
+          - set(attributes["langfuse.environment"], resource.attributes["host.name"])
+          - set(attributes["user.id"], resource.attributes["host.name"])
+          - set(attributes["langfuse.observation.metadata.project"], resource.attributes["host.name"]) where attributes["langfuse.observation.metadata.project"] != nil
+  batch: {}
+extensions:
+  headers_setter:
+    headers:
+      - { action: upsert, key: x-langfuse-ingestion-version, from_context: x-langfuse-ingestion-version }
+exporters:
+  otlp_grpc:
+    endpoint: 10.10.0.10:4317
+    tls: { insecure: true }
+  otlp_http/langfuse:
+    endpoint: http://10.10.0.10:3000/api/public/otel
+    auth: { authenticator: headers_setter }
+    sending_queue: { enabled: false }
+    retry_on_failure: { enabled: false }
+service:
+  telemetry:
+    logs: { level: warn }
+  extensions: [headers_setter]
+  pipelines:
+    metrics: { receivers: [host_metrics], processors: [resource_detection, transform/instance, batch], exporters: [otlp_grpc] }
+    logs: { receivers: [journald, journald/collector], processors: [resource_detection, transform/instance, batch], exporters: [otlp_grpc] }
+    metrics/claude: { receivers: [otlp/claude], processors: [resource_detection, transform/claude, batch], exporters: [otlp_grpc] }
+    logs/claude: { receivers: [otlp/claude], processors: [resource_detection, transform/claude, batch], exporters: [otlp_grpc] }
+    traces/claude: { receivers: [otlp/claude], processors: [resource_detection, transform/claude, batch], exporters: [otlp_grpc] }
+    logs/codex: { receivers: [otlp/codex], processors: [resource_detection, transform/codex, batch], exporters: [otlp_grpc] }
+    traces/codex: { receivers: [otlp/codex], processors: [resource_detection, transform/codex, batch], exporters: [otlp_grpc] }
+    traces/langfuse: { receivers: [otlp/langfuse], processors: [resource_detection, transform/langfuse], exporters: [otlp_http/langfuse] }

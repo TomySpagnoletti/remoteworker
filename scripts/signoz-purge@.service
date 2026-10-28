@@ -1,0 +1,22 @@
+[Unit]
+Description=SigNoz purge requested by the admin UI
+After=docker.service
+Requires=docker.service
+CollectMode=inactive-or-failed
+
+[Service]
+ExecStart=/usr/local/sbin/signoz-purge serve
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+RuntimeMaxSec=1800
+RuntimeDirectory=signoz-purge
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+StateDirectory=signoz-purge
+StateDirectoryMode=0700
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX

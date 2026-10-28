@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+set -uo pipefail
+CONFIG=${1:-$(dirname "$(readlink -f "$0")")/otelcol-project.yaml}
+dir=$(dirname "$(readlink -f "$0")")
+. "$dir/test-lib.sh"
+in_ct() { incus --project projects exec "$NAME" -- "$@"; }
+NAME=$(/usr/local/sbin/worker-throwaway launch t-otel $$ --memory 2GiB) || exit 1
+trap '/usr/local/sbin/worker-throwaway drop "$NAME" || { echo "FAIL $NAME not deleted or its data not purged"; exit 1; }' EXIT
+incus --project projects file push --mode 0644 "$CONFIG" "$NAME/root/under-test.yaml" || exit 1
+in_ct sh -s <<'SETUP' || exit 1
+set -e
+systemctl stop otelcol-contrib
+cat >/root/sink.yaml <<'EOF'
+receivers:
+  otlp:
+    protocols:
+      grpc: { endpoint: 127.0.0.1:24317 }
+      http: { endpoint: 127.0.0.1:24318, include_metadata: true, traces_url_path: /api/public/otel/v1/traces }
+processors:
+  attributes/headers:
+    actions:
+      - { key: test.authorization, from_context: metadata.authorization, action: insert }
+      - { key: test.ingestion_version, from_context: metadata.x-langfuse-ingestion-version, action: insert }
+exporters:
+  file: { path: /root/sink.jsonl }
+service:
+  telemetry: { metrics: { level: none } }
+  pipelines:
+    traces: { receivers: [otlp], processors: [attributes/headers], exporters: [file] }
+    logs: { receivers: [otlp], exporters: [file] }
+    metrics: { receivers: [otlp], exporters: [file] }
+EOF
+cat >/root/sender.yaml <<'EOF'
+receivers:
+  otlp/claude: { protocols: { http: { endpoint: 127.0.0.1:24401 } } }
+  otlp/codex: { protocols: { http: { endpoint: 127.0.0.1:24402 } } }
+exporters:
+  otlp_grpc/claude: { endpoint: 127.0.0.1:14318, tls: { insecure: true } }
+  otlp_grpc/codex: { endpoint: 127.0.0.1:14317, tls: { insecure: true } }
+service:
+  telemetry: { metrics: { level: none } }
+  pipelines:
+    traces/claude: { receivers: [otlp/claude], exporters: [otlp_grpc/claude] }
+    logs/claude: { receivers: [otlp/claude], exporters: [otlp_grpc/claude] }
+    metrics/claude: { receivers: [otlp/claude], exporters: [otlp_grpc/claude] }
+    traces/codex: { receivers: [otlp/codex], exporters: [otlp_grpc/codex] }
+    logs/codex: { receivers: [otlp/codex], exporters: [otlp_grpc/codex] }
+EOF
+otelcol-contrib validate --config=/root/under-test.yaml
+nohup otelcol-contrib --config=/root/sink.yaml >/root/sink.log 2>&1 &
+nohup otelcol-contrib --config=/root/under-test.yaml --set=exporters::otlp_grpc::endpoint=127.0.0.1:24317 --set=exporters::otlp_http/langfuse::endpoint=http://127.0.0.1:24318/api/public/otel >/root/under-test.log 2>&1 &
+nohup otelcol-contrib --config=/root/sender.yaml >/root/sender.log 2>&1 &
+for port in 24317 24318 14317 14318 14319 24401 24402; do
+  timeout 30 sh -c "until ss -ltn | grep -q 127.0.0.1:$port; do sleep 1; done"
+done
+SETUP
+
+now=$(date +%s%N)
+resource='{"attributes":[{"key":"service.name","value":{"stringValue":"claude-code"}},{"key":"host.name","value":{"stringValue":"spoofed"}}]}'
+post() { in_ct curl -fsS -o /dev/null -H "Content-Type: application/json" "${@:3}" -d "$2" "http://127.0.0.1:$1" </dev/null; }
+check "send claude trace" post 24401/v1/traces "{\"resourceSpans\":[{\"resource\":$resource,\"scopeSpans\":[{\"spans\":[{\"traceId\":\"11111111111111111111111111111111\",\"spanId\":\"1111111111111111\",\"name\":\"claude_code.interaction\",\"kind\":1,\"startTimeUnixNano\":\"$now\",\"endTimeUnixNano\":\"$now\"}]}]}]}"
+check "send claude log" post 24401/v1/logs "{\"resourceLogs\":[{\"resource\":$resource,\"scopeLogs\":[{\"logRecords\":[{\"timeUnixNano\":\"$now\",\"body\":{\"stringValue\":\"claude_code.api_request\"}}]}]}]}"
+check "send claude metric" post 24401/v1/metrics "{\"resourceMetrics\":[{\"resource\":$resource,\"scopeMetrics\":[{\"metrics\":[{\"name\":\"claude_code.token.usage\",\"sum\":{\"aggregationTemporality\":1,\"isMonotonic\":true,\"dataPoints\":[{\"asInt\":\"5\",\"startTimeUnixNano\":\"$now\",\"timeUnixNano\":\"$now\"}]}}]}]}]}"
+check "send other app metric on the claude port" post 24401/v1/metrics "{\"resourceMetrics\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"my-app\"}}]},\"scopeMetrics\":[{\"metrics\":[{\"name\":\"app.requests\",\"sum\":{\"aggregationTemporality\":1,\"isMonotonic\":true,\"dataPoints\":[{\"asInt\":\"1\",\"startTimeUnixNano\":\"$now\",\"timeUnixNano\":\"$now\"}]}}]}]}]}"
+check "send log without service.name on the claude port" post 24401/v1/logs "{\"resourceLogs\":[{\"resource\":{\"attributes\":[]},\"scopeLogs\":[{\"logRecords\":[{\"timeUnixNano\":\"$now\",\"body\":{\"stringValue\":\"anonymous\"}}]}]}]}"
+check "send codex trace" post 24402/v1/traces "{\"resourceSpans\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"codex_exec\"}}]},\"scopeSpans\":[{\"spans\":[{\"traceId\":\"22222222222222222222222222222222\",\"spanId\":\"2222222222222222\",\"name\":\"codex.turn\",\"kind\":1,\"startTimeUnixNano\":\"$now\",\"endTimeUnixNano\":\"$now\"}]}]}]}"
+check "send codex log" post 24402/v1/logs "{\"resourceLogs\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"codex_exec\"}}]},\"scopeLogs\":[{\"logRecords\":[{\"timeUnixNano\":\"$now\",\"body\":{\"stringValue\":\"codex.sse_event\"}}]}]}]}"
+check "send langfuse trace" post 14319/api/public/otel/v1/traces "{\"resourceSpans\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"unknown_service\"}}]},\"scopeSpans\":[{\"spans\":[{\"traceId\":\"33333333333333333333333333333333\",\"spanId\":\"3333333333333331\",\"name\":\"Conversational Turn\",\"kind\":1,\"startTimeUnixNano\":\"$now\",\"endTimeUnixNano\":\"$now\",\"attributes\":[{\"key\":\"langfuse.observation.metadata.project\",\"value\":{\"stringValue\":\"dev\"}},{\"key\":\"user.id\",\"value\":{\"stringValue\":\"someone@example.com\"}}]},{\"traceId\":\"33333333333333333333333333333333\",\"spanId\":\"3333333333333332\",\"parentSpanId\":\"3333333333333331\",\"name\":\"LLM Call\",\"kind\":1,\"startTimeUnixNano\":\"$now\",\"endTimeUnixNano\":\"$now\"}]}]}]}" -H "Authorization: Basic dGVzdDp0ZXN0" -H "x-langfuse-ingestion-version: 4"
+check "langfuse relay refuses other paths" sh -c "[ \"\$(incus --project projects exec $NAME -- curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:14319/api/public/ingestion </dev/null)\" = 404 ]"
+
+query() { in_ct sh -c 'jq -s -e --arg name "$1" "$2" /root/sink.jsonl >/dev/null 2>&1' _ "$NAME" "$1" </dev/null; }
+resources='[.[] | (.resourceSpans // .resourceLogs // .resourceMetrics // [])[] | {kind: (if .scopeSpans then "traces" elif .scopeLogs then "logs" else "metrics" end), attrs: (.resource.attributes | map({(.key): .value.stringValue}) | add), items: [(.scopeSpans // .scopeLogs // .scopeMetrics)[] | (.spans // .logRecords // .metrics)[]]}]'
+for _ in $(seq 40); do
+  query "$resources | any(.attrs[\"service.name\"] == \"project:\" + \$name and .kind == \"metrics\")" && query "$resources | any(.items[]; .name == \"LLM Call\")" && break
+  sleep 2
+done
+
+check "host metrics as project:<instance>" query "$resources | any(.kind == \"metrics\" and .attrs[\"service.name\"] == \"project:\" + \$name and .attrs[\"host.name\"] == \$name)"
+for kind in traces logs metrics; do
+  check "claude $kind as project:<instance>:claude, host.name = instance" query "$resources | map(select(.kind == \"$kind\" and (.items | any(.name == \"claude_code.interaction\" or .name == \"claude_code.token.usage\" or .body.stringValue == \"claude_code.api_request\")))) | length > 0 and all(.attrs[\"service.name\"] == \"project:\" + \$name + \":claude\" and .attrs[\"host.name\"] == \$name)"
+done
+check "other app on the claude port keeps its name under the project" query "$resources | map(select(.items | any(.name == \"app.requests\"))) | length > 0 and all(.attrs[\"service.name\"] == \"project:\" + \$name + \":my-app\")"
+check "telemetry without service.name rejected, not exported" query "$resources | map(select(.items | any(.body.stringValue == \"anonymous\"))) | length == 0"
+check "rejection logged by the collector" in_ct grep -q "resource without service.name rejected" /root/under-test.log
+for kind in traces logs; do
+  check "codex $kind as project:<instance>:codex" query "$resources | map(select(.kind == \"$kind\" and (.items | any(.name == \"codex.turn\" or .body.stringValue == \"codex.sse_event\")))) | length > 0 and all(.attrs[\"service.name\"] == \"project:\" + \$name + \":codex\" and .attrs[\"host.name\"] == \$name)"
+done
+spans='[.[] | .resourceSpans[]? | .scopeSpans[] | .spans[] | select(.traceId == "33333333333333333333333333333333") | {name, attrs: (.attributes | map({(.key): .value.stringValue}) | add)}]'
+check "langfuse spans carry environment and user = instance" query "$spans | length == 2 and all(.attrs[\"langfuse.environment\"] == \$name and .attrs[\"user.id\"] == \$name)"
+check "langfuse metadata.project replaced only where present" query "$spans | (map(select(.name == \"Conversational Turn\"))[0].attrs[\"langfuse.observation.metadata.project\"] == \$name) and (map(select(.name == \"LLM Call\"))[0].attrs | has(\"langfuse.observation.metadata.project\") | not)"
+check "langfuse client Authorization dropped, ingestion version forwarded" query "$spans | all((.attrs | has(\"test.authorization\") | not) and .attrs[\"test.ingestion_version\"] == \"4\")"
+
+[ "$fails" -eq 0 ] || in_ct sh -c 'tail -n 20 /root/under-test.log; tail -n 5 /root/sink.log /root/sender.log' </dev/null
+finish_checks

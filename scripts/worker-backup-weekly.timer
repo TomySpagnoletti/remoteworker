@@ -1,0 +1,9 @@
+[Unit]
+Description=Weekly off-server export of every Incus instance and custom volume
+
+[Timer]
+OnCalendar=Sun *-*-* 01:00:00
+Unit=worker-backup@weekly.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+set -uo pipefail
+umask 077
+
+POOL=/mnt/incus
+STATE=/var/lib/worker-scrub
+RESULT=$STATE/last.json
+LOG=$STATE/last.log
+MAINT_LOCK=/run/lock/worker-refresh.lock
+LOCK_WAIT=3600
+NOTIFY=/usr/local/sbin/worker-notify
+
+failed() {
+  local status
+  echo "worker-scrub: $1" >&2
+  { echo "btrfs scrub of $POOL: $1"; [ ! -s "$LOG" ] || { echo; cat "$LOG"; }; } | "$NOTIFY" "scrub of $POOL FAILED: $1"
+  status=$?
+  [ "$status" -eq 0 ] || [ "$status" -eq 3 ] || [ "$status" -eq 4 ] || echo "worker-scrub: failure mail not queued (worker-notify exit $status)" >&2
+  exit 1
+}
+
+exec </dev/null
+mkdir -p "$STATE" || exit 1
+: >"$LOG"
+mountpoint -q "$POOL" || failed "$POOL not mounted, scrub skipped"
+exec 9>"$MAINT_LOCK"
+flock -w "$LOCK_WAIT" 9 || failed "$MAINT_LOCK held by worker-refresh or worker-backup for $((LOCK_WAIT / 60)) min, scrub skipped"
+started=$(date +%s)
+btrfs scrub start -B "$POOL" >"$LOG" 2>&1
+code=$?
+btrfs scrub status -R "$POOL" >>"$LOG" 2>&1
+finished=$(date +%s)
+detail=$(python3 - "$RESULT" "$LOG" "$code" "$started" "$finished" <<'PY'
+import json, os, re, sys, tempfile
+result, log, code, started, finished = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5])
+counters = {k: int(v) for k, v in re.findall(r"^\s*(\w+_errors):\s+(\d+)$", open(log).read(), re.M)}
+detected = ("read_errors", "csum_errors", "verify_errors", "super_errors", "malloc_errors")
+if not set(detected + ("uncorrectable_errors", "corrected_errors")) <= set(counters):
+    print("scrub exited %d, error counters missing from btrfs scrub status" % code)
+    sys.exit(2)
+errors = sum(counters[k] for k in detected)
+uncorrectable, corrected = counters["uncorrectable_errors"], counters["corrected_errors"]
+ok = code == 0 and errors == 0 and uncorrectable == 0
+detail = "scrub exited %d, %d errors detected (%s), %d uncorrectable, %d corrected" % (code, errors, ", ".join("%s %d" % (k, counters[k]) for k in detected if counters[k]) or "none", uncorrectable, corrected)
+fd, tmp = tempfile.mkstemp(dir=os.path.dirname(result), prefix=".last.")
+with os.fdopen(fd, "w") as f:
+    json.dump({"started": started, "finished": finished, "ok": ok, "exit": code, "errors": errors, "uncorrectable": uncorrectable, "corrected": corrected, "detail": detail}, f)
+    f.write("\n")
+    f.flush()
+    os.fsync(f.fileno())
+os.rename(tmp, result)
+print(detail)
+sys.exit(0 if ok else 1)
+PY
+)
+case $? in
+  0) echo "$detail" ;;
+  1) failed "$detail" ;;
+  *) failed "${detail:-result not recorded}, $RESULT unchanged" ;;
+esac

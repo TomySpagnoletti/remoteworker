@@ -1,0 +1,12 @@
+[Unit]
+Description=SigNoz purge requests of the admin UI
+
+[Socket]
+ListenStream=/run/signoz-purge.sock
+SocketUser=root
+SocketGroup=adminui
+SocketMode=0660
+Accept=yes
+
+[Install]
+WantedBy=sockets.target

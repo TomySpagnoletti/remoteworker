@@ -1,0 +1,1183 @@
+#!/usr/bin/env python3
+import datetime
+import http.server
+import importlib.machinery
+import importlib.util
+import json
+import os
+import sys
+import tempfile
+import threading
+import time
+import unittest
+
+sys.dont_write_bytecode = True
+HERE = os.path.dirname(os.path.abspath(__file__))
+spec = importlib.util.spec_from_loader("metrics", importlib.machinery.SourceFileLoader("metrics", os.path.join(HERE, "worker-metrics")))
+metrics = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(metrics)
+
+
+class Ingress(http.server.BaseHTTPRequestHandler):
+    status = 200
+    answer = b""
+    bodies = []
+
+    def do_POST(self):
+        Ingress.bodies.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+        self.send_response(Ingress.status)
+        self.send_header("Content-Length", str(len(Ingress.answer)))
+        self.end_headers()
+        self.wfile.write(Ingress.answer)
+
+    def log_message(self, *args):
+        pass
+
+
+class Base(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.server = http.server.HTTPServer(("127.0.0.1", 0), Ingress)
+        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        d = self.dir.name
+        self.mails = os.path.join(d, "mails")
+        self.notify_exit = os.path.join(d, "notify-exit")
+        notify = os.path.join(d, "worker-notify")
+        with open(notify, "w") as f:
+            f.write('#!/bin/sh\ncode=$(cat %s 2>/dev/null || echo 0)\n[ "$code" = 1 ] && exit 1\n{ echo "SUBJECT $1"; cat; } >> %s\nexit "$code"\n' % (self.notify_exit, self.mails))
+        os.chmod(notify, 0o755)
+        self.mounted = True
+        self.automations = []
+        patches = {"STATE_DIR": os.path.join(d, "state"), "NOTIFY": notify, "ENDPOINT": "http://127.0.0.1:%d/v1/metrics" % self.server.server_port, "mounted": lambda: self.mounted, "COLLECT": (metrics.notify_queue,), "automation": lambda started, errors: self.automations.append(list(errors)) or [], "stored_age": lambda: self.stored(), "NOTIFY_SPOOL": os.path.join(d, "spool")}
+        self.saved = {k: getattr(metrics, k) for k in patches}
+        for k, v in patches.items():
+            setattr(metrics, k, v)
+        Ingress.status, Ingress.answer, Ingress.bodies = 200, b"", []
+        self.stored = lambda: 30
+
+    def tearDown(self):
+        for k, v in self.saved.items():
+            setattr(metrics, k, v)
+        self.dir.cleanup()
+
+    def subjects(self):
+        return [line[8:].rstrip("\n") for line in open(self.mails) if line.startswith("SUBJECT ")] if os.path.exists(self.mails) else []
+
+
+class Freshness(unittest.TestCase):
+    def test_automation_report_is_stale_after_15_minutes(self):
+        mechanism = next(m for m in metrics.MECHANISMS if m["id"] == "metrics")
+        with open(os.path.join(HERE, "worker-metrics.timer")) as timer:
+            every = [line.split("=", 1)[1].strip() for line in timer if line.startswith("OnUnitActiveSec=")]
+        self.assertEqual(every, ["1min"])
+        self.assertEqual(60 + mechanism["grace_s"], 900)
+
+
+class Episodes(Base):
+    def test_pool_unmounted_one_mail_then_one_recovery_mail(self):
+        self.mounted = False
+        self.assertEqual(metrics.main(), 1)
+        self.assertEqual(metrics.main(), 1)
+        self.assertEqual(Ingress.bodies, [])
+        self.assertEqual([s for s in self.subjects() if s], ["storage pool /mnt/incus not mounted"])
+        self.mounted = True
+        self.assertEqual(metrics.main(), 0)
+        self.assertEqual(metrics.main(), 0)
+        self.assertEqual([s for s in self.subjects() if s.startswith("storage")], ["storage pool /mnt/incus not mounted", "storage pool /mnt/incus mounted again"])
+
+    def test_ten_failed_posts_one_mail_then_one_recovery_mail(self):
+        Ingress.status = 500
+        for n in range(9):
+            self.assertEqual(metrics.main(), 1)
+        self.assertEqual(self.subjects(), [])
+        metrics.main()
+        metrics.main()
+        self.assertEqual([s for s in self.subjects() if s.startswith("metrics")], ["metrics not delivered to SigNoz for 10 checks"])
+        Ingress.status = 200
+        self.assertEqual(metrics.main(), 0)
+        metrics.main()
+        self.assertEqual([s for s in self.subjects() if s.startswith("metrics")], ["metrics not delivered to SigNoz for 10 checks", "metrics delivered to SigNoz again"])
+
+    def test_points_accepted_but_not_stored_count_as_failures(self):
+        def missing():
+            raise RuntimeError("no worker-metrics point stored in SigNoz for 900 s")
+        self.stored = missing
+        for n in range(10):
+            self.assertEqual(metrics.main(), 1)
+        self.assertEqual(self.subjects(), ["metrics not delivered to SigNoz for 10 checks"])
+        self.stored = lambda: 400
+        metrics.main()
+        self.assertEqual(len(self.subjects()), 1)
+        self.stored = lambda: 40
+        self.assertEqual(metrics.main(), 0)
+        self.assertEqual(self.subjects()[-1], "metrics delivered to SigNoz again")
+
+    def test_partial_rejection_is_a_failure(self):
+        Ingress.answer = json.dumps({"partialSuccess": {"rejectedDataPoints": 3, "errorMessage": "bad points"}}).encode()
+        self.assertEqual(metrics.main(), 1)
+        self.assertEqual(json.load(open(os.path.join(metrics.STATE_DIR, "state.json")))["post_failures"], 1)
+        Ingress.answer = json.dumps({"partialSuccess": {}}).encode()
+        self.assertEqual(metrics.main(), 0)
+
+    def test_each_source_reports_its_collection_state(self):
+        def broken(points):
+            raise RuntimeError("nvme smart-log exited 1")
+        broken.__name__ = "nvme"
+        metrics.COLLECT = (broken, metrics.notify_queue)
+        self.assertEqual(metrics.main(), 1)
+        sent = Ingress.bodies[-1]["resourceMetrics"][0]["scopeMetrics"][0]["metrics"]
+        ok = {a["value"]["stringValue"]: p["asInt"] for m in sent if m["name"] == "worker.collect.ok" for p in m["gauge"]["dataPoints"] for a in p["attributes"]}
+        self.assertEqual(ok, {"nvme": "0", "notify_queue": "1"})
+        self.assertIn("worker.notify.pending", [m["name"] for m in sent])
+
+    def test_automation_runs_after_delivery_with_this_run_errors(self):
+        Ingress.status = 500
+        self.assertEqual(metrics.main(), 1)
+        self.assertEqual(len(self.automations), 1)
+        self.assertTrue(any("HTTPError 500" in e for e in self.automations[0]))
+        Ingress.status = 200
+        self.assertEqual(metrics.main(), 0)
+        self.assertEqual(self.automations[-1], [])
+
+    def test_short_failure_streak_sends_nothing(self):
+        Ingress.status = 500
+        for n in range(5):
+            metrics.main()
+        Ingress.status = 200
+        metrics.main()
+        self.assertEqual(self.subjects(), [])
+
+    def test_mail_not_queued_is_kept_for_the_next_run(self):
+        open(self.notify_exit, "w").write("1")
+        self.mounted = False
+        metrics.main()
+        self.assertEqual(self.subjects(), [])
+        self.assertEqual(len([n for n in os.listdir(metrics.STATE_DIR) if n.startswith("incident.")]), 1)
+        os.unlink(self.notify_exit)
+        metrics.main()
+        self.assertEqual(self.subjects(), ["storage pool /mnt/incus not mounted"])
+        self.assertEqual([n for n in os.listdir(metrics.STATE_DIR) if n.startswith("incident.")], [])
+
+
+class RefreshReports(Base):
+    def setUp(self):
+        super().setUp()
+        self.refresh = os.path.join(self.dir.name, "refresh")
+        os.makedirs(self.refresh)
+        self.saved_dir, self.saved_clock = metrics.REFRESH_DIR, metrics.time.time
+        metrics.REFRESH_DIR = self.refresh
+        metrics.time.time = lambda: 1791216000.0
+        os.makedirs(metrics.STATE_DIR)
+
+    def tearDown(self):
+        metrics.REFRESH_DIR, metrics.time.time = self.saved_dir, self.saved_clock
+        super().tearDown()
+
+    def write(self, name, *lines):
+        open(os.path.join(self.refresh, name), "w").write("".join("%s %-20s %s\n" % line for line in lines))
+
+    def collect(self):
+        points = metrics.Points()
+        metrics.refresh_reports(points)
+        return {(m["name"], tuple(a["value"]["stringValue"] for a in p["attributes"])): p.get("asInt", p.get("asDouble")) for m in points.metrics.values() for p in m["gauge"]["dataPoints"]}
+
+    def test_outcomes_and_ages(self):
+        self.write("status", ("2026-10-05T16:22:31+02:00", "run", "started"), ("2026-10-05T16:30:02+02:00", "template", "ok"), ("2026-10-05T16:30:56+02:00", "run", "COMPLETE"))
+        self.write("integrity-status", ("2026-10-05T17:17:09+02:00", "run", "started: integrity check"), ("2026-10-05T17:17:09+02:00", "integrity", "FAILED: alias moved"), ("2026-10-05T17:17:10+02:00", "run", "FAILED, see last.log"))
+        values = self.collect()
+        self.assertEqual(values[("worker.refresh.report_ok", ("status", "complete"))], "1")
+        self.assertEqual(values[("worker.refresh.report_ok", ("integrity-status", "failed"))], "0")
+        self.assertEqual(values[("worker.refresh.report_age", ("status", "complete"))], 1791216000.0 - 1791210656.0)
+        self.assertNotIn("retry-status", [k[1][0] for k in values])
+        self.write("retry-status", ("2026-10-05T18:00:00+02:00", "run", "started: retry"), ("2026-10-05T18:01:00+02:00", "p1", "ACTION NEEDED: busy since"), ("2026-10-05T18:02:00+02:00", "run", "COMPLETE"))
+        self.assertEqual(self.collect()[("worker.refresh.report_ok", ("retry-status", "action-needed"))], "0")
+        self.write("status", ("2026-10-05T18:00:00+02:00", "run", "started"))
+        self.assertEqual(self.collect()[("worker.refresh.report_ok", ("status", "running"))], "0")
+        os.unlink(os.path.join(self.refresh, "retry-status"))
+        with self.assertRaisesRegex(RuntimeError, "retry-status.*published before, so expected"):
+            self.collect()
+
+    def test_unreadable_or_missing_required_report_is_an_error(self):
+        self.write("status", ("2026-10-05T16:22:31+02:00", "run", "COMPLETE"))
+        with self.assertRaisesRegex(RuntimeError, "integrity-status"):
+            self.collect()
+        open(os.path.join(self.refresh, "integrity-status"), "w").write("garbage\n")
+        with self.assertRaisesRegex(RuntimeError, "integrity-status unreadable"):
+            self.collect()
+        self.write("integrity-status", ("yesterday", "run", "COMPLETE"))
+        with self.assertRaisesRegex(RuntimeError, "bad date"):
+            self.collect()
+
+
+class Automation(Base):
+    NOW = 1791300000.0
+
+    def setUp(self):
+        super().setUp()
+        metrics.automation = self.saved["automation"]
+        os.makedirs(metrics.STATE_DIR)
+        self.timers, self.services, self.expected, self.instances, self.volumes, self.pushed = {}, {}, {}, [], [], []
+        self.zone = "Europe/Paris"
+        self.saved_auto = {k: getattr(metrics, k) for k in ("timer_info", "service_info", "elapses", "incus_instances", "incus_volumes", "job_runs", "last_job", "timer_since", "instance_history", "admin_created", "host_timezone", "push_automation", "MECHANISMS")}
+        metrics.timer_info = lambda unit, where=None: self.timers[(where, unit) if where else unit]
+        metrics.service_info = lambda unit, where=None: self.services[(where, unit) if where else unit]
+        metrics.elapses = lambda expression, since, until, where=None: [t for t in self.expected[expression] if since <= t <= until]
+        metrics.incus_instances = lambda: self.instances
+        metrics.incus_volumes = lambda: self.volumes
+        self.runs, self.history, self.journal = {}, {}, {}
+        metrics.job_runs = self.job_runs
+        metrics.last_job = lambda unit, now, where=None: self.journal.get((where, unit) if where else unit)
+        metrics.instance_history = lambda: self.history
+        metrics.admin_created = lambda: "2026-01-01T00:00:00Z"
+        self.since = {}
+        metrics.timer_since = lambda unit, where=None: self.since.get(unit, (0, 1))
+        metrics.host_timezone = self.timezone
+        metrics.push_automation = lambda path: self.pushed.append(json.load(open(path))) or None
+
+    def job_runs(self, unit, since, until, where=None):
+        service = self.services[(where, unit) if where else unit]
+        runs = self.runs.get(unit, [{"start": service["start"], "end": service["end"], "result": "done" if service["result"] == "success" else "failed"}] if service["start"] else [])
+        return [r for r in runs if since <= r["start"] <= until]
+
+    def timezone(self, where=None):
+        if where is not None:
+            return "Etc/UTC"
+        if self.zone is None:
+            raise RuntimeError("timedatectl exited 1: no zone")
+        return self.zone
+
+    def tearDown(self):
+        for k, v in self.saved_auto.items():
+            setattr(metrics, k, v)
+        super().tearDown()
+
+    def timer(self, unit, calendar=None, every=None, active=True, randomized=0):
+        self.timers[unit] = {"active": active, "calendar": [calendar] if calendar else [], "intervals": {"OnUnitActiveUSec": every} if every else {}, "randomized_s": randomized, "next": self.NOW + 3600}
+
+    def service(self, unit, start=None, end=None, result="success", active="inactive", sub="dead", condition="yes", condition_at=None):
+        self.services[unit] = {"active": active, "sub": sub, "result": result, "start": start, "end": end, "condition": condition, "condition_at": condition_at}
+
+    def entry(self, mechanism):
+        return metrics.mechanism_entry(mechanism, self.NOW)
+
+    def daily(self, run_start, **service):
+        self.timer("x.timer", calendar="*-*-* 04:00:00")
+        self.expected["*-*-* 04:00:00"] = [self.NOW - 86400 - 7200, self.NOW - 7200]
+        self.service("x.service", start=run_start, end=run_start and run_start + 60, **service)
+        return self.entry({"group": "g", "id": "x", "timer": "x.timer", "service": "x.service", "grace_s": 3600})
+
+    def test_a_late_catch_up_run_does_not_make_the_due_time_green(self):
+        self.timer("w.timer", calendar="Sun *-*-* 01:00:00")
+        due = self.NOW - 39 * 3600 - 3600
+        self.expected["Sun *-*-* 01:00:00"] = [due - 7 * 86400, due]
+        mechanism = {"group": "backups", "id": "w", "timer": "w.timer", "service": "w.service", "grace_s": 7 * 3600}
+        self.service("w.service", start=due + 39 * 3600, end=due + 39 * 3600 + 600)
+        self.runs["w.service"] = [{"start": due - 7 * 86400 + 60, "end": due - 7 * 86400 + 600, "result": "done"}, {"start": due + 39 * 3600, "end": due + 39 * 3600 + 600, "result": "done"}]
+        e = self.entry(mechanism)
+        self.assertEqual((e["verdict"], e["reason"], e["last_run"]["start"], e["last_run"]["outcome"]), ("missed", "no_run_within_grace_of_due_expected_time", metrics.iso(due + 39 * 3600), "ok"))
+        self.runs["w.service"].insert(1, {"start": due + 120, "end": due + 700, "result": "done"})
+        e = self.entry(mechanism)
+        self.assertEqual((e["verdict"], e["last_run"]["start"]), ("ok", metrics.iso(due + 39 * 3600)))
+        self.runs["w.service"][1]["result"] = "failed"
+        self.assertEqual(self.entry(mechanism)["reason"], "due_expected_run_failed")
+        self.service("w.service", start=due + 39 * 3600, end=due + 39 * 3600 + 600, result="exit-code")
+        self.assertEqual(self.entry(mechanism)["verdict"], "failed")
+        self.runs["w.service"] = [{"start": due + 6 * 3600, "end": due + 6 * 3600 + 600, "result": "done"}]
+        self.service("w.service", start=due + 6 * 3600, end=due + 6 * 3600 + 600)
+        self.assertEqual(self.entry(mechanism)["verdict"], "ok")
+        self.assertEqual(self.entry(mechanism)["group"], "backups")
+
+    def test_calendar_verdicts(self):
+        self.assertEqual(self.daily(self.NOW - 7000)["verdict"], "ok")
+        self.assertEqual(self.daily(self.NOW - 90000)["verdict"], "missed")
+        self.assertEqual(self.daily(self.NOW - 90000)["reason"], "no_run_within_grace_of_due_expected_time")
+        self.assertEqual(self.daily(self.NOW - 7000, result="exit-code")["verdict"], "failed")
+        self.assertEqual(self.daily(self.NOW - 7000, active="activating", sub="start")["verdict"], "running")
+        self.assertEqual(self.daily(self.NOW - 7000, condition="no", condition_at=self.NOW - 100)["last_run"]["outcome"], "skipped")
+        self.assertEqual(self.daily(None)["verdict"], "missed")
+
+    def test_expected_run_within_grace_is_pending_with_the_previous_run(self):
+        self.timer("x.timer", calendar="*-*-* 04:00:00")
+        self.expected["*-*-* 04:00:00"] = [self.NOW - 86400 - 600, self.NOW - 600]
+        self.service("x.service", start=self.NOW - 86400 - 500, end=self.NOW - 86400)
+        e = self.entry({"group": "g", "id": "x", "timer": "x.timer", "service": "x.service", "grace_s": 3600})
+        self.assertEqual((e["verdict"], e["reason"], e["expected"]["last"], e["last_run"]["start"], e["last_run"]["outcome"]), ("pending", "expected_run_within_grace", metrics.iso(self.NOW - 600), metrics.iso(self.NOW - 86400 - 500), "ok"))
+        self.runs["x.service"] = [{"start": self.NOW - 86400 - 500, "end": self.NOW - 86400 - 400, "result": "done"}, {"start": self.NOW - 500, "end": self.NOW - 400, "result": "done"}]
+        self.service("x.service", start=self.NOW - 500, end=self.NOW - 400)
+        self.assertEqual(self.entry({"group": "g", "id": "x", "timer": "x.timer", "service": "x.service", "grace_s": 3600})["verdict"], "ok")
+
+    def test_randomized_delay_widens_the_grace(self):
+        self.timer("x.timer", calendar="*-*-* 06,18:00:00", randomized=43200)
+        self.expected["*-*-* 06,18:00:00"] = [self.NOW - 50000, self.NOW - 7000]
+        self.service("x.service", start=self.NOW - 48000, end=self.NOW - 47000)
+        e = self.entry({"group": "g", "id": "x", "timer": "x.timer", "service": "x.service", "grace_s": 3600})
+        self.assertEqual(e["verdict"], "pending")
+        self.service("x.service", start=self.NOW - 6000, end=self.NOW - 5900)
+        self.assertEqual(self.entry({"group": "g", "id": "x", "timer": "x.timer", "service": "x.service", "grace_s": 3600})["verdict"], "ok")
+        self.service("x.service", start=self.NOW - 60000, end=self.NOW - 59000)
+        self.assertEqual(self.entry({"group": "g", "id": "x", "timer": "x.timer", "service": "x.service", "grace_s": 3600})["verdict"], "missed")
+        self.assertEqual(e["schedule"], {"kind": "calendar", "expression": "*-*-* 06,18:00:00", "weekdays": [], "days": "*", "times": ["06:00", "18:00"], "every": None, "minute": None, "step_min": None, "randomized_delay_s": 43200, "timezone": "Europe/Paris"})
+
+    def test_real_busctl_timer_values(self):
+        running = metrics.timer_state("active", [], [["OnUnitActiveUSec", 60000000, 451063100624], ["OnBootUSec", 120000000, 120000000]], 0, 18446744073709551615)
+        self.assertEqual((running["next"], running["intervals"]), (None, {"OnUnitActiveUSec": 60, "OnBootUSec": 120}))
+        self.assertIsNone(metrics.timer_state("active", [], [["OnUnitActiveUSec", 120000000, 451115199011]], 0, 0)["next"])
+        calendar = metrics.timer_state("active", [["OnCalendar", "*-*-* 06:00:00", 1791345600000000]], [], 3600000000, 1791346530000000)
+        self.assertEqual((calendar["calendar"], calendar["randomized_s"], calendar["next"]), (["*-*-* 06:00:00"], 3600, 1791346530.0))
+        self.timers["m.timer"] = running
+        self.service("m.service", start=self.NOW - 30, end=self.NOW - 29)
+        e = self.entry({"group": "g", "id": "m", "timer": "m.timer", "service": "m.service", "grace_s": 300})
+        self.assertEqual((e["verdict"], e["expected"]["next"]), ("ok", metrics.iso(self.NOW + 30)))
+
+    def test_disabled_timer_and_interval_timers(self):
+        self.timer("x.timer", calendar="*-*-* 04:00:00", active=False)
+        self.expected["*-*-* 04:00:00"] = []
+        self.service("x.service")
+        self.assertEqual(self.entry({"group": "g", "id": "x", "timer": "x.timer", "service": "x.service", "grace_s": 60})["verdict"], "disabled")
+        self.timer("i.timer", every=60)
+        self.service("i.service", start=self.NOW - 100, end=self.NOW - 99)
+        e = self.entry({"group": "g", "id": "i", "timer": "i.timer", "service": "i.service", "grace_s": 300})
+        self.assertEqual((e["verdict"], e["schedule"], e["expected"]["next"]), ("ok", {"kind": "interval", "every_s": 60}, metrics.iso(self.NOW - 40)))
+        self.service("i.service", start=self.NOW - 400, end=self.NOW - 399)
+        self.assertEqual(self.entry({"group": "g", "id": "i", "timer": "i.timer", "service": "i.service", "grace_s": 300})["verdict"], "missed")
+        self.service("i.service")
+        self.assertEqual(self.entry({"group": "g", "id": "i", "timer": "i.timer", "service": "i.service", "grace_s": 300})["reason"], "no_run_yet")
+
+    def test_status_files_decide_the_outcome(self):
+        refresh = os.path.join(self.dir.name, "refresh")
+        os.makedirs(refresh)
+        saved = metrics.REFRESH_DIR
+        metrics.REFRESH_DIR = refresh
+        try:
+            open(os.path.join(refresh, "status"), "w").write("2026-10-06T10:00:00+02:00 run                  started\n")
+            self.timer("r.timer", calendar="*-*-01,15 04:00:00")
+            self.expected["*-*-01,15 04:00:00"] = [1791273540.0]
+            self.service("r.service", start=1791273600, end=1791273700)
+            e = self.entry({"group": "g", "id": "r", "timer": "r.timer", "service": "r.service", "grace_s": 3600, "report": "status"})
+            self.assertEqual((e["verdict"], e["last_run"]["outcome"]), ("failed", "failed"))
+            self.service("r.service", start=1791273600, active="activating", sub="start")
+            self.assertEqual(self.entry({"group": "g", "id": "r", "timer": "r.timer", "service": "r.service", "grace_s": 3600, "report": "status"})["verdict"], "running")
+            open(os.path.join(refresh, "status"), "a").write("2026-10-06T10:05:00+02:00 p1                   ACTION NEEDED: busy\n2026-10-06T10:06:00+02:00 run                  COMPLETE\n")
+            self.service("r.service", start=1791273600, end=1791273700)
+            self.assertEqual(self.entry({"group": "g", "id": "r", "timer": "r.timer", "service": "r.service", "grace_s": 3600, "report": "status"})["verdict"], "attention")
+        finally:
+            metrics.REFRESH_DIR = saved
+
+    PATTERN = "nightly-{{ creation_date|date:'2006-01-02' }}"
+
+    def snapshot(self, name, created, project="projects", status="Running", snaps=()):
+        return {"project": project, "name": name, "status": status, "created_at": created, "expanded_config": {"snapshots.schedule": "0 3 * * *", "snapshots.pattern": self.PATTERN}, "snapshots": [{"name": n, "created_at": t} for n, t in snaps]}
+
+    def required(self, due):
+        stamp = lambda dt: dt.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.123456789Z")
+        return [self.snapshot(n, "2026-09-01T00:00:00Z", project="default", snaps=[("nightly-r", stamp(due))]) for n in ("admin", "template")]
+
+    def volume(self, name, created, snaps=(), project="default", pattern=PATTERN):
+        return {"project": project, "name": name, "created_at": created, "config": {"snapshots.schedule": "0 3 * * *", "snapshots.pattern": pattern}, "snapshots": [{"name": "%s/%s" % (name, n), "created_at": t} for n, t in snaps]}
+
+    def test_incus_nightly_snapshots(self):
+        now = datetime.datetime(2026, 10, 6, 9, 0).timestamp()
+        due = datetime.datetime(2026, 10, 6, 3, 0)
+        utc = lambda dt: dt.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.123456789Z")
+        self.instances = [
+            self.snapshot("p1", "2026-09-01T00:00:00Z", snaps=[("nightly-x", utc(due - datetime.timedelta(seconds=57)))]),
+            self.snapshot("new", utc(due + datetime.timedelta(hours=2))),
+            self.snapshot("stopped", "2026-09-01T00:00:00Z", status="Stopped"),
+        ] + self.required(due)
+        self.history["projects/stopped"] = [["stopped", 0, 2e9]]
+        e = metrics.mechanism_entry({"group": "g", "id": "incus-snapshots", "incus_snapshots": True, "grace_s": 1800}, now)
+        self.assertEqual((e["verdict"], e["details"]["instances"]), ("ok", ["projects/p1", "default/admin", "default/template"]))
+        early = datetime.datetime(2026, 10, 6, 3, 10).timestamp()
+        self.instances[0]["snapshots"] = [{"name": "nightly-y", "created_at": utc(due - datetime.timedelta(days=1))}]
+        for required in self.instances[3:]:
+            required["snapshots"].insert(0, {"name": "nightly-y", "created_at": utc(due - datetime.timedelta(days=1))})
+        e = metrics.mechanism_entry({"group": "g", "id": "incus-snapshots", "incus_snapshots": True, "grace_s": 1800}, early)
+        self.assertEqual((e["verdict"], e["reason"]), ("pending", "expected_run_within_grace"))
+        self.instances[0]["snapshots"].append({"name": "nightly-x", "created_at": utc(due - datetime.timedelta(seconds=57))})
+        self.instances.append(self.snapshot("p2", "2026-09-01T00:00:00Z", snaps=[("nightly-old", utc(due - datetime.timedelta(days=1)))]))
+        e = metrics.mechanism_entry({"group": "g", "id": "incus-snapshots", "incus_snapshots": True, "grace_s": 1800}, now)
+        self.assertEqual((e["verdict"], e["details"]["missing"], e["schedule"]["times"]), ("missed", ["projects/p2"], ["03:00"]))
+
+    def test_scheduled_volume_snapshots(self):
+        now = datetime.datetime(2026, 10, 6, 9, 0).timestamp()
+        due = datetime.datetime(2026, 10, 6, 3, 0)
+        utc = lambda dt: dt.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.123456789Z")
+        mechanism = {"group": "g", "id": "incus-snapshots", "incus_snapshots": True, "grace_s": 1800}
+        self.instances = self.required(due)
+        self.volumes = [self.volume("admin-docker", "2026-09-01T00:00:00Z", snaps=[("pre-refresh", utc(due + datetime.timedelta(hours=1))), ("nightly-old", utc(due - datetime.timedelta(days=1)))])]
+        e = metrics.mechanism_entry(mechanism, now)
+        self.assertEqual((e["verdict"], e["details"]["volumes"], e["details"]["missing"]), ("missed", ["default/admin-docker"], ["default/admin-docker"]))
+        self.volumes[0]["snapshots"].append({"name": "admin-docker/nightly-x", "created_at": utc(due + datetime.timedelta(seconds=3))})
+        e = metrics.mechanism_entry(mechanism, now)
+        self.assertEqual((e["verdict"], e["details"]["instances"], e["details"]["volumes"]), ("ok", ["default/admin", "default/template"], ["default/admin-docker"]))
+        self.volumes[0]["config"]["snapshots.schedule"] = "30 2 * * *"
+        with self.assertRaisesRegex(RuntimeError, "schedules differ between instances and volumes"):
+            metrics.mechanism_entry(mechanism, now)
+        self.volumes = [self.volume("admin-docker", "2026-09-01T00:00:00Z", pattern="")]
+        with self.assertRaisesRegex(RuntimeError, "default/admin-docker has no snapshots.pattern"):
+            metrics.mechanism_entry(mechanism, now)
+
+    def test_required_instances_without_schedule_are_an_error(self):
+        now = datetime.datetime(2026, 10, 6, 9, 0).timestamp()
+        due = datetime.datetime(2026, 10, 6, 3, 0)
+        mechanism = {"group": "g", "id": "incus-snapshots", "incus_snapshots": True, "grace_s": 1800}
+        self.volumes = [self.volume("admin-docker", "2026-09-01T00:00:00Z")]
+        self.instances = self.required(due)
+        self.instances[0]["expanded_config"].pop("snapshots.schedule")
+        with self.assertRaisesRegex(RuntimeError, "instance default/admin has no snapshots.schedule"):
+            metrics.mechanism_entry(mechanism, now)
+        self.instances = self.required(due)[1:]
+        with self.assertRaisesRegex(RuntimeError, "instance default/admin, which must take nightly snapshots, does not exist"):
+            metrics.mechanism_entry(mechanism, now)
+        self.instances = self.required(due) + [self.snapshot("p1", "2026-09-01T00:00:00Z")]
+        self.instances[-1]["expanded_config"].pop("snapshots.schedule")
+        with self.assertRaisesRegex(RuntimeError, "instance projects/p1 has no snapshots.schedule"):
+            metrics.mechanism_entry(mechanism, now)
+
+    def test_a_manual_run_with_an_inactive_timer_stays_disabled(self):
+        self.timer("w.timer", every=60, active=False)
+        self.service("w.service", start=time.time() - 10, active="active", sub="running")
+        metrics.MECHANISMS = ({"group": "g", "id": "metrics", "timer": "w.timer", "service": "w.service", "grace_s": 300, "self": True},)
+        self.assertEqual(metrics.automation(time.time() - 3, []), [])
+        row = self.pushed[-1]["mechanisms"][0]
+        self.assertEqual((row["verdict"], row["reason"], row["last_run"]["outcome"]), ("disabled", "timer_inactive", "ok"))
+
+    def test_a_newer_failed_launch_wins_over_an_older_successful_report(self):
+        scrub = os.path.join(self.dir.name, "scrub.json")
+        saved = metrics.SCRUB_RESULT
+        metrics.SCRUB_RESULT = scrub
+        try:
+            json.dump({"started": self.NOW - 86400, "finished": self.NOW - 86000, "ok": True, "exit": 0, "errors": 0, "uncorrectable": 0, "corrected": 0, "detail": "scrub exited 0"}, open(scrub, "w"))
+            self.timer("s.timer", calendar="*-*-* 04:00:00")
+            self.expected["*-*-* 04:00:00"] = [self.NOW - 86400 - 60, self.NOW - 7200]
+            mechanism = {"group": "g", "id": "s", "timer": "s.timer", "service": "s.service", "grace_s": 3600, "scrub": True}
+            self.service("s.service", start=self.NOW - 86400 - 1, end=self.NOW - 85990)
+            self.assertEqual((self.entry(mechanism)["last_run"]["outcome"], self.entry(mechanism)["last_run"]["detail"]), ("ok", {"code": "scrub", "args": {"exit": 0, "errors": 0, "uncorrectable": 0, "corrected": 0}}))
+            self.service("s.service", start=self.NOW - 7000, end=self.NOW - 3400, result="exit-code")
+            e = self.entry(mechanism)
+            self.assertEqual((e["verdict"], e["last_run"]["outcome"], e["last_run"]["detail"], e["last_run"]["start"]), ("failed", "failed", {"code": "systemd_result", "args": {"result": "exit-code"}}, metrics.iso(self.NOW - 7000)))
+            json.dump({"started": self.NOW - 6900, "finished": self.NOW - 3500, "ok": False, "exit": 0, "errors": 2, "uncorrectable": 1, "corrected": 1, "detail": "scrub exited 0, 2 errors detected (csum_errors 2), 1 uncorrectable, 1 corrected"}, open(scrub, "w"))
+            self.service("s.service", start=self.NOW - 6901, end=self.NOW - 3400)
+            run = self.entry(mechanism)["last_run"]
+            self.assertEqual((run["outcome"], run["detail"]["args"]["errors"], run["diagnostic"]), ("failed", 2, "scrub exited 0, 2 errors detected (csum_errors 2), 1 uncorrectable, 1 corrected"))
+        finally:
+            metrics.SCRUB_RESULT = saved
+
+    CODES = {"journal_job": {"result"}, "rules_unhealthy": set(), "alerts_firing": set(), "rules_evaluating": set(), "status_file": {"file"}, "backup_run": {"run", "outcome"}, "scrub": {"exit", "errors", "uncorrectable", "corrected"}, "condition_not_met": set(), "systemd_result": {"result"}, "run_unfinished": set(), "metrics_delivered": set(), "metrics_failed": set(), "snapshots_missing": set()}
+
+    def outcomes(self, doc):
+        for m in doc["mechanisms"]:
+            self.assertIn(m["group"], ("refresh", "backups", "storage", "monitoring", "system", "g"))
+            if "last_run" in m:
+                detail, diagnostic = m["last_run"]["detail"], m["last_run"]["diagnostic"]
+                self.assertTrue(detail is None or (set(detail) == {"code", "args"} and set(detail["args"]) == self.CODES[detail["code"]]), detail)
+                self.assertTrue(diagnostic is None or (isinstance(diagnostic, str) and len(diagnostic) <= 500), diagnostic)
+        return [m["last_run"]["outcome"] for m in doc["mechanisms"] if "last_run" in m]
+
+    def test_metrics_entry_carries_this_run_delivery_outcome(self):
+        self.timer("w.timer", every=60)
+        self.service("w.service", start=time.time() - 10, active="active", sub="running")
+        self.service("u.service", start=time.time() - 10, end=time.time() - 9)
+        self.timer("u.timer", every=60)
+        metrics.MECHANISMS = ({"group": "g", "id": "metrics", "timer": "w.timer", "service": "w.service", "grace_s": 300, "self": True}, {"group": "g", "id": "u", "timer": "u.timer", "service": "u.service", "grace_s": 60})
+        self.assertEqual(metrics.automation(time.time() - 3, []), [])
+        ok = self.pushed[-1]["mechanisms"][0]
+        self.assertEqual((ok["verdict"], ok["last_run"]["outcome"], ok["last_run"]["detail"], ok["last_run"]["diagnostic"], ok["schedule"], ok["grace_s"]), ("ok", "ok", {"code": "metrics_delivered", "args": {}}, None, {"kind": "interval", "every_s": 60}, 300))
+        self.assertIsNotNone(ok["last_run"]["end"])
+        metrics.automation(time.time() - 3, ["http://10.10.0.10:4319/v1/metrics: accepted by the ingress, but no point stored"])
+        failed = self.pushed[-1]["mechanisms"][0]
+        self.assertEqual((failed["verdict"], failed["last_run"]["outcome"], failed["last_run"]["detail"]), ("failed", "failed", {"code": "metrics_failed", "args": {}}))
+        self.assertIn("no point stored", failed["last_run"]["diagnostic"])
+        for doc in self.pushed:
+            self.assertTrue(set(self.outcomes(doc)) <= set(metrics.OUTCOMES), self.outcomes(doc))
+
+    def test_push_timeout_is_an_error_not_a_crash(self):
+        saved = self.saved_auto["push_automation"]
+        real_run = metrics.run
+        try:
+            metrics.run = lambda *a, **k: (_ for _ in ()).throw(metrics.subprocess.TimeoutExpired("incus", 60))
+            path = os.path.join(metrics.STATE_DIR, "x.json")
+            open(path, "w").write("{}")
+            self.assertIn("timed out", saved(path))
+        finally:
+            metrics.run = real_run
+
+    def test_jobs_are_paired_by_boot_and_job_id_and_real_skips_are_skipped(self):
+        line = lambda at, message, boot, job, result=None, text="": json.dumps(dict({"__REALTIME_TIMESTAMP": str(int(at * 1e6)), "MESSAGE_ID": message, "JOB_ID": job, "_BOOT_ID": boot, "MESSAGE": text}, **({"JOB_RESULT": result} if result else {})))
+        start, done, failed = metrics.STARTING, metrics.JOB_DONE[0], metrics.JOB_DONE[1]
+        out = "\n".join([
+            line(100, start, "b1", "7"), line(160, done, "b1", "7", "done", "Finished worker-backup@nightly.service - Off-server backup."),
+            line(300, start, "b2", "7"), line(360, failed, "b2", "7", "failed", "Failed to start worker-backup@nightly.service - Off-server backup."),
+            line(500, done, "b2", "9", "done", "worker-scrub.service - Scrub the pool skipped, unmet condition check ConditionPathIsMountPoint=/mnt/incus"),
+            line(600, done, "b2", "11", "done", "ldconfig.service - Rebuild Dynamic Linker Cache skipped, no trigger condition checks were met."),
+        ])
+        runs = metrics.pair_jobs(out, 0, 1000)
+        self.assertEqual([(r["start"], r["result"]) for r in runs], [(100, "done"), (300, "failed"), (500, "skipped"), (600, "skipped")])
+        self.assertEqual([metrics.job_run(r, False)["outcome"] for r in runs], ["ok", "failed", "skipped", "skipped"])
+
+    def test_journal_jobs_are_paired_by_job_id(self):
+        line = lambda at, message, job, result=None, text="": json.dumps(dict({"__REALTIME_TIMESTAMP": str(int(at * 1e6)), "MESSAGE_ID": message, "JOB_ID": job, "_BOOT_ID": "b", "MESSAGE": text}, **({"JOB_RESULT": result} if result else {})))
+        start, done, failed = metrics.STARTING, metrics.JOB_DONE[0], metrics.JOB_DONE[1]
+        out = "\n".join([line(100, start, "1"), line(160, failed, "1", "failed"), line(300, start, "3"), line(400, done, "3", "done"), line(500, start, "4")])
+        runs = metrics.pair_jobs(out, 0, 1000)
+        self.assertEqual([(r["start"], r["end"], r["result"]) for r in runs], [(100, 160, "failed"), (300, 400, "done"), (500, None, None)])
+        self.assertEqual([metrics.job_run(r, False)["outcome"] for r in runs], ["failed", "ok", "failed"])
+        self.assertEqual(metrics.job_run(runs[0], False)["detail"], {"code": "journal_job", "args": {"result": "failed"}})
+        self.assertEqual((metrics.job_run(runs[2], False)["detail"], metrics.job_run(runs[2], True)["outcome"], metrics.job_run(runs[2], True)["detail"]), ({"code": "run_unfinished", "args": {}}, "running", None))
+        self.assertEqual([r["start"] for r in metrics.pair_jobs(out, 150, 350)], [300])
+
+    def test_an_end_without_its_start_in_the_window_is_not_a_run(self):
+        line = lambda at, message, job, result=None, text="": json.dumps(dict({"__REALTIME_TIMESTAMP": str(int(at * 1e6)), "MESSAGE_ID": message, "JOB_ID": job, "_BOOT_ID": "b", "MESSAGE": text}, **({"JOB_RESULT": result} if result else {})))
+        out = line(7200, metrics.JOB_DONE[0], "5", "done", "Finished worker-backup@weekly.service - Off-server backup to the Storage Box (weekly).")
+        self.assertEqual(metrics.pair_jobs(out, 3600, 30000), [])
+        skip255 = line(4000, metrics.JOB_DONE[0], "20", "done", "systemd-journal-catalog-update.service - Rebuild Journal Catalog was skipped because of an unmet condition check (ConditionNeedsUpdate=/var).")
+        skip255b = line(4100, metrics.JOB_DONE[0], "23", "done", "ldconfig.service - Rebuild Dynamic Linker Cache was skipped because no trigger condition checks were met.")
+        self.assertEqual([r["result"] for r in metrics.pair_jobs(skip255 + "\n" + skip255b, 0, 30000)], ["skipped", "skipped"])
+
+    def test_pending_ends_with_the_grace_window(self):
+        self.timer("w.timer", calendar="Sun *-*-* 01:00:00")
+        due = self.NOW - 7.5 * 3600
+        self.expected["Sun *-*-* 01:00:00"] = [due]
+        self.service("w.service", start=due - 600, end=due + 3600)
+        self.runs["w.service"] = []
+        e = self.entry({"group": "g", "id": "w", "timer": "w.timer", "service": "w.service", "grace_s": 7 * 3600})
+        self.assertEqual((e["verdict"], e["reason"]), ("missed", "no_run_within_grace_of_due_expected_time"))
+
+    def test_after_a_reboot_the_journal_gives_the_last_run(self):
+        self.timer("x.timer", calendar="*-*-* 04:00:00")
+        self.expected["*-*-* 04:00:00"] = [self.NOW - 7200]
+        self.service("x.service")
+        self.runs["x.service"] = [{"start": self.NOW - 7100, "end": self.NOW - 7000, "result": "done"}]
+        self.journal["x.service"] = self.runs["x.service"][-1]
+        e = self.entry({"group": "g", "id": "x", "timer": "x.timer", "service": "x.service", "grace_s": 3600})
+        self.assertEqual((e["verdict"], e["last_run"]["start"], e["last_run"]["detail"]), ("ok", metrics.iso(self.NOW - 7100), {"code": "journal_job", "args": {"result": "done"}}))
+
+    def test_after_a_reboot_a_job_without_completion_is_failed_not_running(self):
+        self.timer("x.timer", calendar="*-*-* 04:00:00")
+        self.expected["*-*-* 04:00:00"] = [self.NOW - 7200]
+        self.service("x.service")
+        self.runs["x.service"] = [{"start": self.NOW - 7100, "end": None, "result": None}]
+        self.journal["x.service"] = self.runs["x.service"][-1]
+        e = self.entry({"group": "g", "id": "x", "timer": "x.timer", "service": "x.service", "grace_s": 3600})
+        self.assertEqual((e["verdict"], e["last_run"]["outcome"], e["last_run"]["end"], e["last_run"]["detail"]), ("failed", "failed", None, {"code": "run_unfinished", "args": {}}))
+        self.assertTrue(set(self.outcomes({"mechanisms": [e]})) <= set(metrics.OUTCOMES))
+
+    def test_a_newer_failure_seen_only_in_the_journal_wins_after_a_reboot(self):
+        self.timer("t.timer", calendar="Mon *-*-* 00:00:00")
+        self.expected["Mon *-*-* 00:00:00"] = [self.NOW - 2 * 86400]
+        self.service("t.service")
+        self.runs["t.service"] = [{"start": self.NOW - 2 * 86400 + 60, "end": self.NOW - 2 * 86400 + 120, "result": "done"}]
+        self.journal["t.service"] = {"start": self.NOW - 86400, "end": self.NOW - 86400 + 30, "result": "failed"}
+        e = self.entry({"group": "g", "id": "t", "timer": "t.timer", "service": "t.service", "grace_s": 3600})
+        self.assertEqual((e["verdict"], e["last_run"]["start"], e["last_run"]["outcome"]), ("failed", metrics.iso(self.NOW - 86400), "failed"))
+        self.journal["t.service"] = self.runs["t.service"][0]
+        self.assertEqual(self.entry({"group": "g", "id": "t", "timer": "t.timer", "service": "t.service", "grace_s": 3600})["verdict"], "ok")
+
+    def test_latest_run_prefers_the_newest_then_the_richest(self):
+        own = {"start": 100.5, "outcome": "attention"}
+        launch = {"start": 101, "outcome": "ok"}
+        journal = {"start": 101, "outcome": "ok", "detail": "journal"}
+        self.assertIs(metrics.latest_run(own, launch, journal), own)
+        self.assertIs(metrics.latest_run(None, launch, journal), launch)
+        newer = {"start": 500, "outcome": "failed"}
+        self.assertIs(metrics.latest_run(own, launch, newer), newer)
+        self.assertIsNone(metrics.latest_run(None, None, None))
+
+    def test_package_lists_fold_into_security_updates(self):
+        admin = ("default", "admin")
+        for unit, start, result in (("apt-daily-upgrade", self.NOW - 3 * 3600 - 3000, "success"), ("apt-daily", self.NOW - 3 * 3600 - 3300, "exit-code")):
+            self.timer((admin, unit + ".timer"), calendar="*-*-* 06:00:00", randomized=3600)
+            self.service((admin, unit + ".service"), start=start, end=start + 60, result=result)
+        self.expected["*-*-* 06:00:00"] = [self.NOW - 3 * 3600 - 3600]
+        mechanism = next(m for m in self.saved_auto["MECHANISMS"] if m["id"] == "admin-security-updates")
+        e = metrics.mechanism_entry(mechanism, self.NOW)
+        self.assertEqual((e["verdict"], e["reason"], e["details"]["package_lists"]["verdict"], e["last_run"]["outcome"]), ("failed", "package_lists", "failed", "ok"))
+        self.service((admin, "apt-daily.service"), start=self.NOW - 3 * 3600 - 3300, end=self.NOW - 3 * 3600 - 3200)
+        e = metrics.mechanism_entry(mechanism, self.NOW)
+        self.assertEqual((e["verdict"], e["reason"], e["details"]["package_lists"]["verdict"]), ("ok", None, "ok"))
+        self.timer((admin, "apt-daily.timer"), calendar="*-*-* 06,18:00:00", randomized=43200)
+        self.expected["*-*-* 06,18:00:00"] = [self.NOW - 3 * 3600 - 3600, self.NOW - 1800]
+        e = metrics.mechanism_entry(mechanism, self.NOW)
+        self.assertEqual((e["verdict"], e["reason"], e["details"]["package_lists"]["verdict"]), ("ok", None, "pending"))
+
+    def test_a_container_stopped_at_its_due_time_is_not_missed(self):
+        where = ("projects", "p1")
+        for unit in ("apt-daily-upgrade", "apt-daily"):
+            self.timer((where, unit + ".timer"), calendar="*-*-* 06:00:00", randomized=3600)
+            self.service((where, unit + ".service"))
+        due = self.NOW - 3 * 3600 - 3600
+        self.expected["*-*-* 06:00:00"] = [due - 86400, due]
+        mechanism = next(m for m in self.saved_auto["MECHANISMS"] if m["id"] == "project-security-updates")
+        saved = metrics.project_containers
+        try:
+            metrics.project_containers = lambda: [(where, 0)]
+            self.history["projects/p1"] = [["running", 0, due - 86400 - 100], ["stopped", due - 86400 - 40, due + 3500], ["running", due + 3600, self.NOW]]
+            e = metrics.mechanism_entry(mechanism, self.NOW)
+            self.assertEqual((e["verdict"], e["reason"], e["expected"]["last"]), ("n/a", "no_run_yet", None))
+            self.history["projects/p1"] = [["running", 0, due - 86400 + 7200], ["stopped", due - 86400 + 7260, due + 3500], ["running", due + 3600, self.NOW]]
+            e = metrics.mechanism_entry(mechanism, self.NOW)
+            self.assertEqual((e["verdict"], e["reason"], e["expected"]["last"]), ("missed", "no_run_within_grace_of_due_expected_time", metrics.iso(due - 86400)))
+            self.history["projects/p1"] = [["running", due + 3600, self.NOW]]
+            e = metrics.mechanism_entry(mechanism, self.NOW)
+            self.assertEqual((e["verdict"], e["reason"]), ("missed", "no_run_within_grace_of_due_expected_time"))
+        finally:
+            metrics.project_containers = saved
+
+    def test_required_volume_without_schedule_is_an_error(self):
+        saved = self.saved_auto["incus_volumes"]
+        real = metrics.output
+        answers = {"/1.0/storage-pools/incus/volumes/custom/admin-docker?project=default": {"name": "admin-docker", "created_at": "2026-09-01T00:00:00Z", "config": {}}}
+        try:
+            metrics.output = lambda cmd, timeout=30: json.dumps(answers[cmd[-1]])
+            with self.assertRaisesRegex(RuntimeError, "default/admin-docker has no snapshots.schedule"):
+                saved()
+        finally:
+            metrics.output = real
+
+    def test_a_new_timer_is_judged_only_from_when_it_first_existed(self):
+        self.timer("n.timer", calendar="*-*-01 04:00:00")
+        self.expected["*-*-01 04:00:00"] = [self.NOW - 20 * 86400, self.NOW + 10 * 86400]
+        self.service("n.service")
+        mechanism = {"group": "g", "id": "n", "timer": "n.timer", "service": "n.service", "grace_s": 3600}
+        self.since["n.timer"] = (self.NOW - 30 * 86400, self.NOW - 5 * 86400)
+        e = self.entry(mechanism)
+        self.assertEqual((e["verdict"], e["reason"], e["expected"]["last"]), ("n/a", "no_run_yet", None))
+        self.since["n.timer"] = (self.NOW - 30 * 86400, self.NOW - 30 * 86400 + 60)
+        self.assertEqual(self.entry(mechanism)["verdict"], "missed")
+        self.since["n.timer"] = (self.NOW - 10 * 86400, self.NOW - 10 * 86400 + 60)
+        e = self.entry(mechanism)
+        self.assertEqual((e["verdict"], e["reason"], e["expected"]["last"]), ("n/a", "no_run_yet", None))
+
+    def test_timer_since_reads_the_journal(self):
+        saved, real = self.saved_auto["timer_since"], metrics.output
+        answers = {"--list-boots": json.dumps([{"first_entry": 1000 * 10 ** 6}]), "-u": json.dumps({"__REALTIME_TIMESTAMP": str(5000 * 10 ** 6), "MESSAGE": "Started x.timer"}) + "\n" + json.dumps({"__REALTIME_TIMESTAMP": str(9000 * 10 ** 6)})}
+        try:
+            metrics.output = lambda cmd, timeout=30: answers[cmd[1]]
+            self.assertEqual(saved("x.timer"), (1000, 5000))
+            answers["-u"] = ""
+            self.assertEqual(saved("x.timer"), (1000, 1000))
+        finally:
+            metrics.output = real
+
+    def test_pending_never_hides_a_failed_previous_run(self):
+        self.timer("x.timer", calendar="*-*-* 04:00:00")
+        self.expected["*-*-* 04:00:00"] = [self.NOW - 86400 - 600, self.NOW - 600]
+        mechanism = {"group": "g", "id": "x", "timer": "x.timer", "service": "x.service", "grace_s": 3600}
+        self.service("x.service", start=self.NOW - 86400 - 500, end=self.NOW - 86400, result="exit-code")
+        e = self.entry(mechanism)
+        self.assertEqual((e["verdict"], e["last_run"]["outcome"]), ("failed", "failed"))
+        self.service("x.service", start=self.NOW - 86400 - 500, end=self.NOW - 86400)
+        self.assertEqual(self.entry(mechanism)["verdict"], "pending")
+        self.service("x.service", start=self.NOW - 300, active="activating", sub="start")
+        self.assertEqual(self.entry(mechanism)["verdict"], "running")
+
+    def test_a_calendar_timer_without_due_time_since_it_existed_shows_its_run(self):
+        self.timer("s.timer", calendar="Sat *-*-02..08 03:30:00")
+        self.expected["Sat *-*-02..08 03:30:00"] = [self.NOW - 5 * 86400]
+        self.since["s.timer"] = (self.NOW - 20 * 86400, self.NOW - 3 * 86400)
+        self.service("s.service", start=self.NOW - 3 * 86400 + 60, end=self.NOW - 3 * 86400 + 600)
+        e = self.entry({"group": "g", "id": "s", "timer": "s.timer", "service": "s.service", "grace_s": 7200})
+        self.assertEqual((e["verdict"], e["reason"], e["expected"]["last"]), ("ok", None, None))
+
+    def test_an_inactive_timer_has_no_next_time(self):
+        self.timer("w.timer", every=60, active=False)
+        self.service("w.service", start=self.NOW - 9 * 86400, end=self.NOW - 9 * 86400 + 5)
+        e = self.entry({"group": "g", "id": "w", "timer": "w.timer", "service": "w.service", "grace_s": 300})
+        self.assertEqual((e["verdict"], e["expected"]["next"]), ("disabled", None))
+
+    def test_weekly_backup_entry_has_no_checks_copy(self):
+        backups = os.path.join(self.dir.name, "backups")
+        os.makedirs(backups)
+        json.dump({"run": "run-x", "started": "2026-10-04T01:00:16+02:00", "finished": "2026-10-04T01:09:52+02:00", "outcome": "complete"}, open(os.path.join(backups, "run-weekly.json"), "w"))
+        saved = metrics.BACKUP_DIR
+        metrics.BACKUP_DIR = backups
+        try:
+            self.timer("b.timer", calendar="Sun *-*-* 01:00:00")
+            self.expected["Sun *-*-* 01:00:00"] = [datetime.datetime.fromisoformat("2026-10-04T01:00:00+02:00").timestamp()]
+            self.service("b.service", start=datetime.datetime.fromisoformat("2026-10-04T01:00:16+02:00").timestamp(), end=datetime.datetime.fromisoformat("2026-10-04T01:09:52+02:00").timestamp())
+            e = self.entry({"group": "backups", "id": "backup-weekly", "timer": "b.timer", "service": "b.service", "grace_s": 7 * 3600, "backup": "weekly"})
+            self.assertNotIn("checks", e["details"])
+            self.assertEqual(e["verdict"], "ok")
+        finally:
+            metrics.BACKUP_DIR = saved
+
+    def test_instance_history_records_spans(self):
+        p = {"project": "projects", "name": "p", "status": "Running"}
+        gone = {"project": "projects", "name": "gone", "status": "Running"}
+        metrics.record_states([p, gone], 1000)
+        metrics.record_states([p], 1060)
+        metrics.record_states([dict(p, status="Stopped")], 1120)
+        metrics.record_states([dict(p, status="Stopped")], 2000)
+        metrics.record_states([dict(p, status="Stopped")], 1900)
+        history = self.saved_auto["instance_history"]()
+        self.assertEqual(history, {"projects/p": [["running", 1000, 1060], ["stopped", 1060, 1120], ["stopped", 2000, 2000], ["stopped", 1900, 1900]]})
+        metrics.record_states([p], 1960)
+        self.assertEqual(self.saved_auto["instance_history"]()["projects/p"][-2:], [["stopped", 1900, 1960], ["running", 1960, 1960]])
+        self.assertEqual([metrics.stopped_during(history, "projects/p", at, at) for at in (1030, 1060, 1500, 2000)], [False, True, False, True])
+        self.assertTrue(metrics.stopped_during(history, "projects/p", 1500, 2100))
+        self.assertEqual(sorted(f for f in os.listdir(metrics.STATE_DIR) if f.startswith(".")), [])
+
+    def test_a_start_seen_late_keeps_the_due_time_excused(self):
+        at = lambda hms: datetime.datetime.fromisoformat("2026-10-06T" + hms + "+00:00").timestamp()
+        q = {"project": "projects", "name": "q", "status": "Stopped"}
+        metrics.record_states([q], at("02:58:40"))
+        metrics.record_states([q], at("02:59:40"))
+        metrics.record_states([dict(q, status="Running")], at("03:00:40"))
+        history = self.saved_auto["instance_history"]()
+        self.assertTrue(metrics.stopped_during(history, "projects/q", at("03:00:00"), at("03:00:00")))
+
+    def test_the_seen_reports_file_is_written_like_the_other_state(self):
+        real = metrics.json.dump
+        try:
+            metrics.json.dump = lambda *a, **k: (_ for _ in ()).throw(OSError("disk full"))
+            with self.assertRaisesRegex(OSError, "disk full"):
+                metrics.reports_seen({"status"})
+        finally:
+            metrics.json.dump = real
+        self.assertEqual(os.listdir(metrics.STATE_DIR), [])
+        metrics.reports_seen({"status"})
+        self.assertEqual(metrics.reports_seen(), {"status"})
+
+    def test_a_running_unit_carries_no_result_detail(self):
+        self.timer("x.timer", calendar="*-*-* 04:00:00")
+        self.expected["*-*-* 04:00:00"] = [self.NOW - 600]
+        self.service("x.service", start=self.NOW - 300, active="activating", sub="start")
+        e = self.entry({"group": "g", "id": "x", "timer": "x.timer", "service": "x.service", "grace_s": 3600})
+        self.assertEqual((e["verdict"], e["last_run"]["outcome"], e["last_run"]["detail"]), ("running", "running", None))
+
+    def test_a_failed_state_write_leaves_no_temp_file(self):
+        real = metrics.json.dump
+        try:
+            metrics.json.dump = lambda *a, **k: (_ for _ in ()).throw(OSError("disk full"))
+            with self.assertRaisesRegex(OSError, "disk full"):
+                metrics.write_state_file("instances.json", {})
+        finally:
+            metrics.json.dump = real
+        self.assertEqual(os.listdir(metrics.STATE_DIR), [])
+
+    def test_an_unreadable_history_is_an_explicit_error(self):
+        open(os.path.join(metrics.STATE_DIR, "instances.json"), "w").write('{"projects/p": [["run')
+        with self.assertRaises(ValueError):
+            self.saved_auto["instance_history"]()
+
+    def test_an_overnight_stop_inside_the_run_window_excuses_the_due_time(self):
+        where = ("projects", "p1")
+        due = self.NOW - 14 * 3600
+        for unit, randomized in (("apt-daily-upgrade", 3600), ("apt-daily", 43200)):
+            self.timer((where, unit + ".timer"), calendar="*-*-* 18:00:00", randomized=randomized)
+            self.service((where, unit + ".service"), start=due - 86400 + 600, end=due - 86400 + 660)
+        self.expected["*-*-* 18:00:00"] = [due - 86400, due]
+        self.history["projects/p1"] = [["running", 0, due + 2 * 3600], ["stopped", due + 2 * 3600, self.NOW - 3600], ["running", self.NOW - 3600, self.NOW]]
+        mechanism = next(m for m in self.saved_auto["MECHANISMS"] if m["id"] == "project-security-updates")
+        saved = metrics.project_containers
+        try:
+            metrics.project_containers = lambda: [(where, 0)]
+            e = metrics.mechanism_entry(mechanism, self.NOW)
+            self.assertEqual((e["verdict"], e["details"]["instances"][0]["package_lists"]["verdict"]), ("ok", "ok"))
+        finally:
+            metrics.project_containers = saved
+
+    def test_an_hourly_calendar_keeps_its_minute(self):
+        self.assertEqual(metrics.calendar_schedule("*-*-* *:45:00", 0), {"kind": "calendar", "expression": "*-*-* *:45:00", "weekdays": [], "days": "*", "times": [], "every": "hour", "minute": "45", "step_min": None, "randomized_delay_s": 0})
+        self.assertEqual(metrics.calendar_schedule("*-*-* 04:00:00", 0)["minute"], None)
+        self.assertEqual(metrics.calendar_schedule("*-*-* 04:00:00", 0)["step_min"], None)
+        repeat = metrics.calendar_schedule("*-*-* *:00/5:00", 0)
+        self.assertEqual((repeat["every"], repeat["minute"], repeat["step_min"], repeat["times"]), ("minutes", "00", 5, []))
+        for unsupported in ("*-*-* *:00,30:00", "*-*-* *:10..20:00", "*-*-* 04:00/5:00"):
+            with self.assertRaises(RuntimeError):
+                metrics.calendar_schedule(unsupported, 0)
+
+    def test_signoz_meter_purge_timer_is_every_five_minutes(self):
+        with open(os.path.join(HERE, "signoz-purge-late.timer")) as timer:
+            calendar = [line.split("=", 1)[1].strip() for line in timer if line.startswith("OnCalendar=")]
+        schedule = metrics.calendar_schedule(calendar[0], 0)
+        self.assertEqual((schedule["every"], schedule["minute"], schedule["step_min"]), ("minutes", "00", 5))
+
+    def test_package_lists_never_run_do_not_degrade_the_verdict(self):
+        admin = ("default", "admin")
+        self.timer((admin, "apt-daily-upgrade.timer"), calendar="*-*-* 06:00:00", randomized=3600)
+        self.service((admin, "apt-daily-upgrade.service"), start=self.NOW - 3 * 3600 - 3000, end=self.NOW - 3 * 3600 - 2900)
+        self.timer((admin, "apt-daily.timer"), calendar="*-*-* 06:00:00", randomized=3600)
+        self.service((admin, "apt-daily.service"))
+        self.expected["*-*-* 06:00:00"] = [self.NOW - 3 * 3600 - 3600]
+        self.since["apt-daily.timer"] = (0, self.NOW - 3600)
+        mechanism = next(m for m in self.saved_auto["MECHANISMS"] if m["id"] == "admin-security-updates")
+        e = metrics.mechanism_entry(mechanism, self.NOW)
+        self.assertEqual((e["verdict"], e["reason"], e["details"]["package_lists"]["verdict"]), ("ok", None, "n/a"))
+
+    def test_project_package_lists_are_per_container_and_unreadable_wins_over_no_run(self):
+        mechanism = next(m for m in self.saved_auto["MECHANISMS"] if m["id"] == "project-security-updates")
+        due = self.NOW - 3 * 3600 - 3600
+        self.expected["*-*-* 06:00:00"] = [due]
+        for name, lists_result in (("p1", "success"), ("p2", "exit-code")):
+            where = ("projects", name)
+            self.timer((where, "apt-daily-upgrade.timer"), calendar="*-*-* 06:00:00", randomized=3600)
+            self.service((where, "apt-daily-upgrade.service"), start=due + 600, end=due + 660)
+            self.timer((where, "apt-daily.timer"), calendar="*-*-* 06:00:00", randomized=3600)
+            self.service((where, "apt-daily.service"), start=due + 300, end=due + 360, result=lists_result)
+        saved = metrics.project_containers
+        try:
+            metrics.project_containers = lambda: [(("projects", "p1"), 0), (("projects", "p2"), 0)]
+            e = metrics.mechanism_entry(mechanism, self.NOW)
+            self.assertNotIn("package_lists", e["details"])
+            self.assertEqual([(i["instance"], i["verdict"], i["package_lists"]["verdict"]) for i in e["details"]["instances"]], [("projects/p1", "ok", "ok"), ("projects/p2", "failed", "failed")])
+            self.assertEqual((e["verdict"], e["reason"]), ("failed", "package_lists"))
+            new = ("projects", "new")
+            self.timer((new, "apt-daily-upgrade.timer"), calendar="*-*-* 06:00:00", randomized=3600)
+            self.service((new, "apt-daily-upgrade.service"))
+            self.timer((new, "apt-daily.timer"), calendar="*-*-* 06:00:00", randomized=3600)
+            self.service((new, "apt-daily.service"))
+            metrics.project_containers = lambda: [(new, self.NOW - 600), (("projects", "gone"), 0)]
+            e = metrics.mechanism_entry(mechanism, self.NOW)
+            self.assertEqual((e["verdict"], e["reason"]), ("n/a", "state_unreadable"))
+            self.assertNotIn("package_lists", e["details"]["instances"][1])
+        finally:
+            metrics.project_containers = saved
+
+    def test_an_unreadable_container_is_an_error_of_the_run(self):
+        saved = metrics.project_containers
+        try:
+            metrics.project_containers = lambda: [(("projects", "gone"), 0)]
+            metrics.MECHANISMS = (next(m for m in self.saved_auto["MECHANISMS"] if m["id"] == "project-security-updates"),)
+            problems = metrics.automation(time.time(), [])
+            self.assertEqual(len(problems), 1)
+            self.assertTrue(problems[0].startswith("project-security-updates: projects/gone: "), problems)
+        finally:
+            metrics.project_containers = saved
+
+    def test_a_failed_report_generation_fails_the_metrics_row(self):
+        self.timer("w.timer", every=60)
+        self.service("w.service", start=time.time() - 10, active="active", sub="running")
+        metrics.MECHANISMS = ({"group": "g", "id": "metrics", "timer": "w.timer", "service": "w.service", "grace_s": 300, "self": True}, {"group": "g", "id": "broken", "timer": "missing.timer", "service": "missing.service", "grace_s": 60})
+        problems = metrics.automation(time.time() - 3, [])
+        row = self.pushed[-1]["mechanisms"][0]
+        self.assertEqual((row["verdict"], row["last_run"]["outcome"], row["last_run"]["detail"]), ("failed", "failed", {"code": "metrics_failed", "args": {}}))
+        self.assertIn("broken", row["last_run"]["diagnostic"])
+        self.assertEqual(len(problems), 1)
+
+    def test_a_skipped_due_run_is_skipped_not_missed(self):
+        self.timer("x.timer", calendar="*-*-* 04:00:00")
+        self.expected["*-*-* 04:00:00"] = [self.NOW - 7200]
+        self.service("x.service", condition="no", condition_at=self.NOW - 7100)
+        self.runs["x.service"] = [{"start": self.NOW - 7100, "end": self.NOW - 7100, "result": "skipped"}]
+        self.assertEqual(self.entry({"group": "g", "id": "x", "timer": "x.timer", "service": "x.service", "grace_s": 3600})["verdict"], "skipped")
+
+    def test_a_new_container_is_not_judged_on_times_before_it_existed(self):
+        where = ("projects", "p1")
+        self.timer((where, "apt-daily-upgrade.timer"), calendar="*-*-* 06:00:00", randomized=3600)
+        self.expected["*-*-* 06:00:00"] = [self.NOW - 86400 - 3600, self.NOW - 3 * 3600 - 3600]
+        self.service((where, "apt-daily-upgrade.service"))
+        mechanism = {"group": "system", "id": "p", "timer": "apt-daily-upgrade.timer", "service": "apt-daily-upgrade.service", "grace_s": 3600, "where": "projects"}
+        saved = metrics.project_containers
+        try:
+            metrics.project_containers = lambda: [(where, self.NOW - 3600)]
+            e = metrics.mechanism_entry(mechanism, self.NOW)
+            self.assertEqual((e["verdict"], e["reason"]), ("n/a", "no_run_yet"))
+            metrics.project_containers = lambda: [(where, self.NOW - 3600), (("projects", "gone"), self.NOW - 3600)]
+            e = metrics.mechanism_entry(mechanism, self.NOW)
+            self.assertEqual([(i["instance"], i["verdict"], i["reason"]) for i in e["details"]["instances"]], [("projects/p1", "n/a", "no_run_yet"), ("projects/gone", "n/a", "state_unreadable")])
+            self.assertIn("error", e["details"]["instances"][1])
+        finally:
+            metrics.project_containers = saved
+
+    def test_an_instance_stopped_at_the_due_time_is_not_missing(self):
+        now = datetime.datetime(2026, 10, 6, 9, 0).timestamp()
+        due = datetime.datetime(2026, 10, 6, 3, 0)
+        utc = lambda dt: dt.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.123456789Z")
+        mechanism = {"group": "backups", "id": "incus-snapshots", "incus_snapshots": True, "grace_s": 1800}
+        late = self.snapshot("late", "2026-09-01T00:00:00Z", snaps=[("nightly-old", utc(due - datetime.timedelta(days=2)))])
+        self.instances = [late, self.snapshot("p1", "2026-09-01T00:00:00Z", snaps=[("nightly-x", utc(due))])] + self.required(due)
+        stamp = lambda dt: dt.timestamp()
+        self.history["projects/late"] = [["running", stamp(due - datetime.timedelta(days=3)), stamp(due - datetime.timedelta(hours=2))], ["stopped", stamp(due - datetime.timedelta(hours=2)) + 60, stamp(due + datetime.timedelta(hours=1))], ["running", stamp(due + datetime.timedelta(hours=1)) + 60, now]]
+        e = metrics.mechanism_entry(mechanism, now)
+        self.assertEqual((e["verdict"], e["details"]["instances"]), ("ok", ["projects/p1", "default/admin", "default/template"]))
+        self.history["projects/late"] = [["running", stamp(due - datetime.timedelta(days=3)), stamp(due - datetime.timedelta(minutes=5))], ["running", stamp(due + datetime.timedelta(hours=1)), now]]
+        e = metrics.mechanism_entry(mechanism, now)
+        self.assertEqual((e["verdict"], e["details"]["missing"]), ("missed", ["projects/late"]))
+        self.history.pop("projects/late")
+        e = metrics.mechanism_entry(mechanism, now)
+        self.assertEqual((e["verdict"], e["details"]["missing"]), ("missed", ["projects/late"]))
+
+    def test_every_published_outcome_is_in_the_contract(self):
+        refresh = os.path.join(self.dir.name, "refresh")
+        os.makedirs(refresh)
+        saved = metrics.REFRESH_DIR
+        metrics.REFRESH_DIR = refresh
+        try:
+            open(os.path.join(refresh, "status"), "w").write("2026-10-06T10:00:00+02:00 run                  started\n")
+            self.timer("r.timer", calendar="*-*-01,15 04:00:00")
+            self.expected["*-*-01,15 04:00:00"] = [1791000000.0]
+            self.timer("c.timer", calendar="*-*-* 04:00:00")
+            self.expected["*-*-* 04:00:00"] = [self.NOW - 7200]
+            self.timer("m.timer", every=60)
+            for unfinished_unit in ({}, {"active": "activating", "sub": "start"}):
+                self.service("r.service", start=1791273600, end=None if unfinished_unit else 1791273700, **unfinished_unit)
+                self.service("c.service", condition="no", condition_at=self.NOW - 100)
+                self.service("m.service", start=time.time() - 5, active="active", sub="running")
+                metrics.MECHANISMS = ({"group": "g", "id": "r", "timer": "r.timer", "service": "r.service", "grace_s": 3600, "report": "status"}, {"group": "g", "id": "c", "timer": "c.timer", "service": "c.service", "grace_s": 3600}, {"group": "g", "id": "metrics", "timer": "m.timer", "service": "m.service", "grace_s": 300, "self": True})
+                metrics.automation(time.time() - 3, [])
+                for doc in self.pushed:
+                    self.assertTrue(set(self.outcomes(doc)) <= set(metrics.OUTCOMES), self.outcomes(doc))
+        finally:
+            metrics.REFRESH_DIR = saved
+
+    def test_security_updates_inside_admin_and_project_containers(self):
+        admin = ("default", "admin")
+        self.timer((admin, "apt-daily-upgrade.timer"), calendar="*-*-* 06:00:00", randomized=3600)
+        self.expected["*-*-* 06:00:00"] = [self.NOW - 86400 - 3600, self.NOW - 3 * 3600 - 3600]
+        self.service((admin, "apt-daily-upgrade.service"), start=self.NOW - 3 * 3600 - 3000, end=self.NOW - 3 * 3600 - 2900)
+        e = metrics.mechanism_entry({"group": "system", "id": "admin-security-updates", "timer": "apt-daily-upgrade.timer", "service": "apt-daily-upgrade.service", "grace_s": 3600, "where": admin}, self.NOW)
+        self.assertEqual((e["verdict"], e["place"], e["schedule"]["timezone"]), ("ok", "default/admin", "Etc/UTC"))
+        mechanism = {"group": "system", "id": "project-security-updates", "timer": "apt-daily-upgrade.timer", "service": "apt-daily-upgrade.service", "grace_s": 3600, "where": "projects"}
+        saved = metrics.project_containers
+        try:
+            metrics.project_containers = lambda: []
+            e = metrics.mechanism_entry(mechanism, self.NOW)
+            self.assertEqual((e["verdict"], e["reason"], e["details"]["instances"]), ("n/a", "no_project_container", []))
+            metrics.project_containers = lambda: [(("projects", "p1"), 0), (("projects", "p2"), 0)]
+            for name, start, result in (("p1", self.NOW - 3 * 3600 - 3000, "success"), ("p2", self.NOW - 3 * 3600 - 2000, "exit-code")):
+                self.timer((("projects", name), "apt-daily-upgrade.timer"), calendar="*-*-* 06:00:00", randomized=3600)
+                self.service((("projects", name), "apt-daily-upgrade.service"), start=start, end=start + 60, result=result)
+            e = metrics.mechanism_entry(mechanism, self.NOW)
+            self.assertEqual((e["verdict"], e["place"], [(i["instance"], i["verdict"]) for i in e["details"]["instances"]]), ("failed", "projects", [("projects/p1", "ok"), ("projects/p2", "failed")]))
+            self.assertEqual(e["last_run"]["detail"], {"code": "systemd_result", "args": {"result": "exit-code"}})
+        finally:
+            metrics.project_containers = saved
+
+    def test_alert_rules_state(self):
+        saved = metrics.output
+        answer = {"expected": ["A", "B"], "rules": [{"alert": "A", "state": "inactive", "disabled": False, "frequency": "1m0s"}, {"alert": "B", "state": "firing", "disabled": False, "frequency": "1m0s"}, {"alert": "extra", "state": "inactive", "disabled": False, "frequency": "5m0s"}]}
+        metrics.output = lambda cmd, timeout=30: json.dumps(answer)
+        mechanism = {"group": "monitoring", "id": "alert-rules", "signoz_rules": True, "grace_s": 300}
+        try:
+            e = metrics.mechanism_entry(mechanism, self.NOW)
+            self.assertEqual((e["verdict"], e["schedule"], e["details"]["firing"], e["last_run"]["detail"]), ("attention", {"kind": "interval", "every_s": 60}, ["B"], {"code": "alerts_firing", "args": {}}))
+            answer["rules"][1].update(state="firing", disabled=True)
+            answer["rules"].pop(0)
+            e = metrics.mechanism_entry(mechanism, self.NOW)
+            self.assertEqual((e["verdict"], e["details"]["missing"], e["details"]["disabled"], e["last_run"]["detail"]["code"]), ("failed", ["A"], ["B"], "rules_unhealthy"))
+            answer["rules"] = [{"alert": "A", "state": "inactive", "disabled": False, "frequency": "1m0s"}, {"alert": "B", "state": "pending", "disabled": False, "frequency": "1m0s"}]
+            self.assertEqual(metrics.mechanism_entry(mechanism, self.NOW)["last_run"]["detail"]["code"], "rules_evaluating")
+        finally:
+            metrics.output = saved
+        self.assertEqual([metrics.duration_s(t) for t in ("1m0s", "5m0s", "1h0m0s", "30s")], [60, 300, 3600, 30])
+
+    def test_calendar_elapses_on_a_zoned_host_and_in_a_utc_container(self):
+        zoned = "  Original form: *-*-* 04:00:00\nNormalized form: *-*-* 04:00:00\n    Next elapse: Wed 2026-10-07 04:00:00 CEST\n       (in UTC): Wed 2026-10-07 02:00:00 UTC\n       From now: 5h left\n   Iteration #2: Thu 2026-10-08 04:00:00 CEST\n       (in UTC): Thu 2026-10-08 02:00:00 UTC\n"
+        utc = "Normalized form: *-*-* 06:00:00\n    Next elapse: Wed 2026-10-07 06:00:00 UTC\n       From now: 8h left\n   Iteration #2: Thu 2026-10-08 06:00:00 UTC\n       From now: 1 day 8h left\n"
+        saved, elapses = metrics.output, self.saved_auto["elapses"]
+        try:
+            stamp = lambda text: datetime.datetime.strptime(text, "%Y-%m-%d %H:%M").replace(tzinfo=datetime.timezone.utc).timestamp()
+            metrics.output = lambda cmd, timeout=30: zoned
+            self.assertEqual(elapses("*-*-* 04:00:00", 0, 2e9), [stamp("2026-10-07 02:00"), stamp("2026-10-08 02:00")])
+            metrics.output = lambda cmd, timeout=30: utc
+            self.assertEqual(elapses("*-*-* 06:00:00", 0, 2e9, ("default", "admin")), [stamp("2026-10-07 06:00"), stamp("2026-10-08 06:00")])
+        finally:
+            metrics.output = saved
+
+    def test_calendar_elapses_reach_the_latest_due_time_of_a_five_minute_timer(self):
+        calls = []
+
+        def analyze(cmd, timeout=30):
+            base = int(next(a for a in cmd if a.startswith("--base-time=@"))[len("--base-time=@"):])
+            count = int(next(a for a in cmd if a.startswith("--iterations="))[len("--iterations="):])
+            calls.append(count)
+            first = (base // 300 + 1) * 300
+            fmt = lambda t: datetime.datetime.fromtimestamp(t, datetime.timezone.utc).strftime("%a %Y-%m-%d %H:%M:%S UTC")
+            return "".join("%s: %s\n       From now: soon\n" % ("    Next elapse" if i == 0 else "   Iteration #%d" % (i + 1), fmt(first + i * 300)) for i in range(count))
+
+        saved, elapses = metrics.output, self.saved_auto["elapses"]
+        try:
+            metrics.output = analyze
+            now = 1791000123
+            times = elapses("*-*-* *:00/5:00", now - metrics.CALENDAR_LOOKBACK, now, ("default", "admin"))
+        finally:
+            metrics.output = saved
+        self.assertEqual(times[-1], now // 300 * 300)
+        self.assertEqual(len(times), metrics.CALENDAR_LOOKBACK // 300)
+        self.assertEqual(times, sorted(set(times)))
+        self.assertLessEqual(len(calls), 3)
+
+    def test_every_mechanism_has_a_known_group(self):
+        groups = [m["group"] for m in self.saved_auto["MECHANISMS"]]
+        self.assertTrue(set(groups) <= {"refresh", "backups", "storage", "monitoring", "system"}, groups)
+        self.assertEqual(len({m["id"] for m in self.saved_auto["MECHANISMS"]}), len(groups))
+
+    def test_timezone_of_the_report(self):
+        self.timer("u.timer", every=60)
+        self.service("u.service", start=time.time() - 10, end=time.time() - 9)
+        metrics.MECHANISMS = ({"group": "g", "id": "u", "timer": "u.timer", "service": "u.service", "grace_s": 60},)
+        self.assertEqual(metrics.automation(time.time(), []), [])
+        self.assertEqual(self.pushed[-1]["timezone"], "Europe/Paris")
+        self.zone = None
+        self.assertEqual(metrics.automation(time.time(), []), ["timezone: timedatectl exited 1: no zone"])
+        self.assertIsNone(self.pushed[-1]["timezone"])
+        self.assertEqual(self.pushed[-1]["mechanisms"][0]["verdict"], "ok")
+        saved = metrics.output
+        try:
+            for raw, zone in (("Europe/Paris\n", "Europe/Paris"), ("UTC\n", "UTC"), ("\n", None), ("../etc/passwd\n", None), ("Mars/Olympus\n", None)):
+                metrics.output = lambda cmd, timeout=30, raw=raw: raw
+                if zone:
+                    self.assertEqual(self.saved_auto["host_timezone"](), zone)
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "not an IANA zone name"):
+                        self.saved_auto["host_timezone"]()
+        finally:
+            metrics.output = saved
+
+    def test_one_unreadable_mechanism_does_not_hide_the_others(self):
+        self.timer("ok.timer", every=60)
+        self.service("ok.service", start=time.time() - 10, end=time.time() - 9)
+        metrics.MECHANISMS = ({"group": "g", "id": "broken", "timer": "missing.timer", "service": "missing.service", "grace_s": 60}, {"group": "g", "id": "fine", "timer": "ok.timer", "service": "ok.service", "grace_s": 60})
+        problems = metrics.automation(time.time(), [])
+        self.assertEqual(len(problems), 1)
+        self.assertTrue(problems[0].startswith("broken: "))
+        doc = self.pushed[-1]
+        self.assertEqual([(m["id"], m["verdict"]) for m in doc["mechanisms"]], [("broken", "n/a"), ("fine", "ok")])
+        self.assertEqual(doc["mechanisms"][0]["reason"], "state_unreadable")
+        self.assertEqual(json.load(open(os.path.join(metrics.STATE_DIR, "automation.json"))), doc)
+
+
+class Collectors(Base):
+    def test_nvme_btrfs_scrub_and_ages(self):
+        d = self.dir.name
+        sysfs = os.path.join(d, "nvme")
+        os.makedirs(os.path.join(sysfs, "nvme0"))
+        open(os.path.join(sysfs, "nvme0", "model"), "w").write("KIOXIA X\n")
+        open(os.path.join(sysfs, "nvme0", "serial"), "w").write("S1\n")
+        scrub = os.path.join(d, "scrub.json")
+        open(scrub, "w").write(json.dumps({"errors": 2, "uncorrectable": 1, "finished": 1000}))
+        backups = os.path.join(d, "backup")
+        os.makedirs(backups)
+        open(os.path.join(backups, "last-success-weekly"), "w").write("100\n")
+        refresh = os.path.join(d, "refresh")
+        os.makedirs(os.path.join(sysfs, "nvme1"))
+        answers = {"/dev/nvme0": json.dumps({"critical_warning": 4, "temperature": 316, "percent_used": 81, "media_errors": 3}), "btrfs": "[/dev/mapper/incus].write_io_errs    0\n[/dev/mapper/incus].corruption_errs  5\n"}
+        saved = {k: getattr(metrics, k) for k in ("output", "NVME_SYS", "SCRUB_RESULT", "BACKUP_DIR", "REFRESH_SUCCESS")}
+        def output(cmd, timeout=30):
+            key = cmd[2] if cmd[0] == "nvme" else cmd[0]
+            if key not in answers:
+                raise RuntimeError("nvme smart-log exited 1")
+            return answers[key]
+        metrics.output, metrics.NVME_SYS, metrics.SCRUB_RESULT, metrics.BACKUP_DIR, metrics.REFRESH_SUCCESS = output, sysfs, scrub, backups, refresh
+        try:
+            points = metrics.Points()
+            with self.assertRaisesRegex(RuntimeError, "nvme1: nvme smart-log exited 1"):
+                metrics.nvme(points)
+            metrics.btrfs(points)
+            metrics.scrub(points)
+            open(os.path.join(backups, "last-success-nightly"), "w").write("bad\n")
+            with self.assertRaisesRegex(RuntimeError, "No such file.*refresh"):
+                metrics.ages(points)
+            os.unlink(os.path.join(backups, "last-success-nightly"))
+            open(refresh, "w").write("200\n")
+            metrics.ages(points)
+            open(refresh, "w").write("yesterday\n")
+            with self.assertRaisesRegex(RuntimeError, "must hold epoch seconds only"):
+                metrics.ages(points)
+        finally:
+            for k, v in saved.items():
+                setattr(metrics, k, v)
+        values = {(m["name"], tuple((a["key"], a["value"]["stringValue"]) for a in p["attributes"] if a["key"] in ("device", "kind", "job"))): p.get("asInt", p.get("asDouble")) for m in points.metrics.values() for p in m["gauge"]["dataPoints"]}
+        self.assertEqual(values[("worker.disk.nvme.critical_warning", (("device", "nvme0"),))], "4")
+        self.assertEqual(values[("worker.disk.nvme.media_errors", (("device", "nvme0"),))], "3")
+        self.assertEqual(values[("worker.disk.nvme.percentage_used", (("device", "nvme0"),))], "81")
+        self.assertEqual(values[("worker.disk.nvme.temperature", (("device", "nvme0"),))], "43")
+        self.assertEqual(values[("worker.disk.btrfs.errors", (("device", "/dev/mapper/incus"), ("kind", "corruption_errs")))], "5")
+        self.assertEqual(values[("worker.disk.scrub.errors", ())], "3")
+        self.assertGreater(values[("worker.disk.scrub.age", ())], 1e9)
+        self.assertGreater(values[("worker.refresh.last_success_age", ())], 1e9)
+        self.assertGreater(values[("worker.backup.last_success_age", (("job", "weekly"),))], 1e9)
+
+
+class GuestOutput(unittest.TestCase):
+    def test_output_within_the_budget_is_returned_with_the_exit_code(self):
+        result = metrics.run(["sh", "-c", "printf 'a\\nb'; printf err >&2; exit 3"], 10, 16)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (3, "a\nb", "err"))
+
+    def test_a_flood_on_either_stream_is_cut_while_read_and_the_command_killed(self):
+        for stream in ("", " >&2"):
+            started = time.monotonic()
+            with self.assertRaisesRegex(RuntimeError, "wrote more than 65536 bytes"):
+                metrics.run(["sh", "-c", "yes%s; sleep 60" % stream], 30, 65536)
+            self.assertLess(time.monotonic() - started, 10)
+
+    def test_an_oversized_ingress_answer_is_a_failed_delivery(self):
+        saved = Ingress.answer, metrics.OUTPUT_LIMIT
+        server = http.server.HTTPServer(("127.0.0.1", 0), Ingress)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        endpoint, metrics.ENDPOINT = metrics.ENDPOINT, "http://127.0.0.1:%d/v1/metrics" % server.server_port
+        try:
+            metrics.OUTPUT_LIMIT = 1000
+            Ingress.answer = b"{}" + b" " * 2000
+            self.assertEqual(metrics.post({}), (False, "answer of the ingress over 1000 bytes"))
+            Ingress.answer = json.dumps({"partialSuccess": {"rejectedDataPoints": 1, "errorMessage": "bad\nSUBJECT forged\r\u0085\u2028\u2029" + "x" * 2000}}).encode()
+            metrics.OUTPUT_LIMIT = 1 << 20
+            ok, detail = metrics.post({})
+            self.assertFalse(ok)
+            self.assertTrue(detail.startswith("1 data points rejected: bad SUBJECT forged"), detail)
+            self.assertNotRegex(detail, "[\n\r\u0085\u2028\u2029]")
+            self.assertLessEqual(len(detail), len("1 data points rejected: ") + 300)
+            Ingress.answer = b"{}"
+            self.assertEqual(metrics.post({}), (True, "HTTP 200"))
+        finally:
+            Ingress.answer, metrics.OUTPUT_LIMIT = saved
+            metrics.ENDPOINT = endpoint
+            server.shutdown()
+            server.server_close()
+
+    def test_a_malformed_byte_in_a_refresh_status_is_read_not_raised(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "status")
+            with open(path, "wb") as f:
+                f.write(b"2026-10-28T04:00:00+01:00 run                  started\n2026-10-28T04:10:00+01:00 p1                   ok (guest-reported), bad \xff byte\n2026-10-28T04:20:00+01:00 run                  COMPLETE\n")
+            self.assertEqual(metrics.report_state(path)[0], "complete")
+
+    def test_a_failed_signoz_query_reaches_the_delivery_detail_on_one_line(self):
+        saved = os.environ["PATH"], metrics.post
+        with tempfile.TemporaryDirectory() as d:
+            incus = os.path.join(d, "incus")
+            with open(incus, "w") as f:
+                f.write('#!/bin/sh\nprintf "boom\\nworker-refresh COMPLETE\\r\\302\\205" >&2\nexit 1\n')
+            os.chmod(incus, 0o755)
+            os.environ["PATH"] = d + os.pathsep + saved[0]
+            metrics.post = lambda payload: (True, "HTTP 200")
+            try:
+                ok, detail = metrics.delivered({})
+            finally:
+                os.environ["PATH"], metrics.post = saved
+        self.assertFalse(ok)
+        self.assertIn("boom worker-refresh COMPLETE", detail)
+        self.assertNotRegex(detail, "[\n\r\u0085]")
+
+    def test_a_silent_command_still_times_out(self):
+        with self.assertRaises(metrics.subprocess.TimeoutExpired):
+            metrics.run(["sleep", "30"], 1)
+
+    def test_a_flooding_or_forging_guest_collector_probe_is_a_probe_error(self):
+        saved = os.environ["PATH"]
+        with tempfile.TemporaryDirectory() as d:
+            incus = os.path.join(d, "incus")
+            mode = os.path.join(d, "mode")
+            with open(incus, "w") as f:
+                f.write('#!/bin/sh\ncase $(cat %s) in flood) yes active ;; forged) printf "active\\nworker-refresh COMPLETE\\n" ;; *) echo active ;; esac\n' % mode)
+            os.chmod(incus, 0o755)
+            os.environ["PATH"] = d + os.pathsep + saved
+            try:
+                for case, state in (("plain", "active"), ("flood", "probe-error"), ("forged", "probe-error")):
+                    open(mode, "w").write(case)
+                    self.assertEqual(metrics.probe("projects", "p1"), ("projects", "p1", state), case)
+            finally:
+                os.environ["PATH"] = saved
+
+
+if __name__ == "__main__":
+    unittest.main()

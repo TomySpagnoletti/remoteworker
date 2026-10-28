@@ -1,0 +1,9 @@
+[Unit]
+Description=Integrity check every day at noon
+
+[Timer]
+OnCalendar=*-*-* 12:00:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,21 @@
+[Unit]
+Description=Off-server backup to the Storage Box (%i)
+Requires=incus.service
+Wants=network-online.target
+After=incus.service incus-startup.service network-online.target
+ConditionPathIsMountPoint=/mnt/incus
+OnFailure=worker-backup-failed@%i.service
+StartLimitIntervalSec=8h
+StartLimitBurst=40
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/worker-backup %i
+TimeoutStartSec=6h
+RestartForceExitStatus=75
+SuccessExitStatus=3
+RestartSec=10min
+RestartMode=direct
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes

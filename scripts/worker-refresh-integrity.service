@@ -1,0 +1,17 @@
+[Unit]
+Description=Check the template image, project projects and host security settings against their recorded state
+Requires=incus.service
+After=incus.service incus-startup.service
+ConditionPathIsMountPoint=/mnt/incus
+OnFailure=worker-refresh-failed@%N.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/worker-refresh check-integrity
+TimeoutStartSec=7h
+TimeoutStopSec=5min
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+MemoryMax=4G
+LimitFSIZE=2G

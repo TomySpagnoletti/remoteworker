@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+set -euo pipefail
+[[ $# -ge 2 && $# -le 3 && $1 =~ ^(GET|POST|DELETE)$ && $2 == /api/public/* ]] || { echo "usage: langfuse-api GET|POST|DELETE /api/public/<path> [json body]" >&2; exit 64; }
+ENV=/opt/worker/langfuse/.env
+public=$(sed -n 's/^LANGFUSE_PUBLIC_KEY=//p' "$ENV")
+secret=$(sed -n 's/^LANGFUSE_SECRET_KEY=//p' "$ENV")
+[ -n "$public" ] && [ -n "$secret" ] || { echo "langfuse-api: LANGFUSE_PUBLIC_KEY or LANGFUSE_SECRET_KEY missing from $ENV" >&2; exit 1; }
+body=()
+[ $# -lt 3 ] || body=(-H "Content-Type: application/json" --data-binary "$3")
+printf 'user = "%s:%s"\n' "$public" "$secret" | curl -fsS --max-time 30 -K - -X "$1" "${body[@]}" "http://127.0.0.1:3000$2"

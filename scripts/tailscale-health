@@ -1,0 +1,94 @@
+#!/usr/bin/env python3
+import datetime, json, re, sys, urllib.error, urllib.parse, urllib.request
+
+API = "https://api.tailscale.com/api/v2"
+ENV = "/home/adminui/admin-ui/.env.local"
+NEEDED = {"auth_keys:read", "policy_file:read"}
+MIN_KEY_DAYS = 30
+ACCESS_BLOCKS = ("acls", "grants", "groups", "tagOwners", "autoApprovers", "nodeAttrs", "ssh")
+PLACEHOLDER = re.compile(r"<[a-z-]+>")
+
+
+def call(url, data=None, headers=None):
+    request = urllib.request.Request(url, data=data, headers=headers or {})
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return json.load(response)
+    except urllib.error.HTTPError as error:
+        sys.exit(f"Tailscale API {url}: HTTP {error.code} {error.read()[:300].decode(errors='replace')}")
+
+
+def canonical(block):
+    if isinstance(block, list):
+        return sorted(json.dumps(entry, sort_keys=True) for entry in block)
+    return json.dumps(block, sort_keys=True)
+
+
+def env_lines(text, path):
+    values = {}
+    for line in text.splitlines():
+        key, sep, value = line.partition("=")
+        if not sep or key in values:
+            sys.exit(f"{path}: line {line!r} is not KEY=value or repeats its key")
+        values[key] = value
+    return values
+
+
+# services.env is written and validated by worker-secret sync-site alone: SERVICE_FOO_BAR=<name> fills <service-foo-bar>
+def placeholders(login, services_text, path):
+    services = env_lines(services_text, path)
+    if not services or not all(key.startswith("SERVICE_") and value for key, value in services.items()):
+        sys.exit(f"{path} holds {sorted(services)}, expected non-empty SERVICE_* lines (worker-secret sync-site on the host)")
+    return {"<admin-email>": login, **{"<" + key.lower().replace("_", "-") + ">": value for key, value in services.items()}}
+
+
+def resolve(want, values):
+    def fill(text):
+        text = PLACEHOLDER.sub(lambda match: values.get(match[0], match[0]), text)
+        left = PLACEHOLDER.findall(text)
+        if left:
+            sys.exit(f"tailnet-policy.json: no value for {left}")
+        return text
+
+    def walk(node):
+        if isinstance(node, dict):
+            return {fill(key): walk(value) for key, value in node.items()}
+        if isinstance(node, list):
+            return [walk(item) for item in node]
+        return fill(node) if isinstance(node, str) else node
+
+    return walk(want)
+
+
+def policy_problems(policy, want):
+    problems = []
+    for block in ACCESS_BLOCKS:
+        live, expected = policy.get(block) or None, want.get(block) or None
+        if canonical(live) != canonical(expected):
+            problems.append(f"{block} of the tailnet policy differs from tailnet-policy.json: live {canonical(live)}, expected {canonical(expected)}")
+    return problems
+
+
+if __name__ == "__main__":
+    if len(sys.argv) not in (2, 3) or sys.argv[2:] not in ([], ["render"]):
+        sys.exit("usage: tailscale-health <services.env> [render] <tailnet-policy.json")
+    env = dict(line.rstrip("\n").split("=", 1) for line in open(ENV) if "=" in line)
+    with open(sys.argv[1]) as services:
+        want = resolve(json.load(sys.stdin), placeholders(env["ADMIN_TAILSCALE_LOGIN"], services.read(), sys.argv[1]))
+    if sys.argv[2:] == ["render"]:
+        print(json.dumps(want, indent=2))
+        sys.exit(0)
+    token = call(f"{API}/oauth/token", urllib.parse.urlencode({"client_id": env["TS_OAUTH_CLIENT_ID"], "client_secret": env["TS_OAUTH_CLIENT_SECRET"]}).encode())
+    granted = set(token.get("scope", "").split())
+    if not NEEDED <= granted:
+        sys.exit(f"Tailscale OAuth client of admin lacks the scopes {sorted(NEEDED - granted)} (granted: {sorted(granted)}); recreate it with them, then worker-secret set tailscale-oauth")
+    auth = {"Authorization": f"Bearer {token['access_token']}", "Accept": "application/json"}
+    problems = []
+    key_id = env["TS_AUTHKEY"].split("-")[2]
+    key = call(f"{API}/tailnet/-/keys/{key_id}", headers=auth)
+    left = datetime.datetime.fromisoformat(key["expires"]) - datetime.datetime.now(datetime.timezone.utc)
+    if left < datetime.timedelta(days=MIN_KEY_DAYS):
+        problems.append(f"TS_AUTHKEY {key_id} expires in {left.days} days ({key['expires']}), replace it: worker-secret set tailscale-authkey")
+    problems += policy_problems(call(f"{API}/tailnet/-/acl", headers=auth), want)
+    print("\n".join(problems))
+    sys.exit(1 if problems else 0)

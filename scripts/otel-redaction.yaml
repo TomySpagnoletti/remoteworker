@@ -1,0 +1,481 @@
+processors:
+  transform/redact:
+    error_mode: propagate
+    trace_statements:
+      - context: resource
+        statements:
+          - &attr0 'replace_all_patterns(attributes, "value", "(?s)(-----BEGIN[A-Z ]*PRIVATE KEY-----(?:.*?-----END[A-Z ]*PRIVATE KEY-----|.*)|\\bsk-ant-[A-Za-z0-9_-]{16,}|\\bsk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{20,}|\\b(?:pk|sk)-lf-[A-Za-z0-9-]{8,}|\\b[sr]k_(?:live|test)_[A-Za-z0-9]{16,}|\\bgh[pousr]_[A-Za-z0-9]{36,}|\\bgithub_pat_[A-Za-z0-9_]{22,}|\\bxox[abposr]-[A-Za-z0-9-]{10,}|\\b(?:AKIA|ASIA)[A-Z0-9]{16}|\\bAIza[0-9A-Za-z_-]{35}|\\beyJ[A-Za-z0-9_-]{10,}[.]eyJ[A-Za-z0-9_-]{10,}[.][A-Za-z0-9_-]{10,}|\\btskey-[A-Za-z0-9-]{10,}|\\bre_[A-Za-z0-9_]{16,}|\\bsbp_[A-Za-z0-9]{20,}|\\bnpm_[A-Za-z0-9]{36,}|\\bGOCSPX-[A-Za-z0-9_-]{20,}|\\bya29[.][A-Za-z0-9_-]{10,}|\\b1//0[A-Za-z0-9_-]{30,}|\\bATATT[A-Za-z0-9_=-]{20,}|\\bAGE-SECRET-KEY-1[QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L]{58}|\\bglpat-[A-Za-z0-9_.-]{20,}|\\bhf_[A-Za-z]{34}\\b|(?i:\\b(?:Bearer|Basic|Digest)[ \\t]+[A-Za-z0-9._~+/=-]{8,}))", "[REDACTED]")'
+          - &attr1 'replace_all_patterns(attributes, "value", "(?i)\\b([a-z][a-z0-9+.-]*://[^/\\s:@\\\"''\\\\]+:)([^/\\s@\\\"''\\\\]+)(@)", "$${1}[REDACTED]$${3}")'
+          - &attr2 'replace_all_patterns(attributes, "value", "(?i)(--[a-z0-9-]*(?:password|passwd|passphrase|secret|token|api-?key)[ =])([^\\s\\\"''\\\\-][^\\s\\\"''\\\\]*)", "$${1}[REDACTED]")'
+          - &attr3 'replace_all_patterns(attributes, "value", "(?i)(^|[^A-Za-z0-9_.-])(\"(?:(?:[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|credentials?|authorization|cookie)|(?:[A-Za-z0-9_.-]*[._-])?pass)|[A-Za-z0-9_.-]*token)\"[ \\t]*:[ \\t]*\")((?:[^\"\\\\]|\\\\.)*)(\")", "$${1}$${2}[REDACTED]$${4}")'
+          - &attr4 'replace_all_patterns(attributes, "value", "(?i)(^|[^A-Za-z0-9_.-])(\"(?:[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|credentials?|authorization|cookie)|(?:[A-Za-z0-9_.-]*[._-])?pass)\"[ \\t]*:[ \\t]*)(-?[0-9][0-9.eE+-]*|\\{(?:[^{}\\\"]|\"(?:[^\"\\\\]|\\\\.)*\")*\\}|\\[(?:[^\\[\\]\\\"]|\"(?:[^\"\\\\]|\\\\.)*\")*\\])", "$${1}$${2}\"[REDACTED]\"")'
+          - &attr5 'replace_all_patterns(attributes, "value", "(?i)(^|[^A-Za-z0-9_.-])(''(?:(?:[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|credentials?|authorization|cookie)|(?:[A-Za-z0-9_.-]*[._-])?pass)|[A-Za-z0-9_.-]*token)''[ \\t]*:[ \\t]*'')((?:[^''\\\\]|\\\\.)*)('')", "$${1}$${2}[REDACTED]$${4}")'
+          - &attr6 'replace_all_patterns(attributes, "value", "(?i)(^|[^A-Za-z0-9_.-])(\\\\\"(?:(?:[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|credentials?|authorization|cookie)|(?:[A-Za-z0-9_.-]*[._-])?pass)|[A-Za-z0-9_.-]*token)\\\\\"[ \\t]*:[ \\t]*\\\\\")((?:[^\"\\\\]|\\\\\\\\(?:\\\\\"|\\\\\\\\|[^\"\\\\]))*)(\\\\\")", "$${1}$${2}[REDACTED]$${4}")'
+          - &attr7 'replace_all_patterns(attributes, "value", "(?i)(^|[^A-Za-z0-9_.-])(\\\\\\\\\\\\\"(?:(?:[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|credentials?|authorization|cookie)|(?:[A-Za-z0-9_.-]*[._-])?pass)|[A-Za-z0-9_.-]*token)\\\\\\\\\\\\\"[ \\t]*:[ \\t]*\\\\\\\\\\\\\")((?:[^\"\\\\]|\\\\\\\\\\\\\\\\\\\\\\\\\\\\\"|\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\|\\\\\\\\\\\\\\\\[^\"\\\\]|\\\\\\\\[^\"\\\\])*)(\\\\\\\\\\\\\")", "$${1}$${2}[REDACTED]$${4}")'
+          - &attr8 'replace_all_patterns(attributes, "value", "(?i)(^|[^A-Za-z0-9_.-])((?:(?:[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|credentials?|authorization|cookie)|(?:[A-Za-z0-9_.-]*[._-])?pass)|[A-Za-z0-9_.-]*token)[ \\t]*[:=][ \\t]*\")((?:[^\"\\\\]|\\\\.)*)(\")", "$${1}$${2}[REDACTED]$${4}")'
+          - &attr9 'replace_all_patterns(attributes, "value", "(?i)(^|[^A-Za-z0-9_.-])((?:(?:[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|credentials?|authorization|cookie)|(?:[A-Za-z0-9_.-]*[._-])?pass)|[A-Za-z0-9_.-]*token)[ \\t]*[:=][ \\t]*\\\\\")([^\"\\\\]*)(\\\\\")", "$${1}$${2}[REDACTED]$${4}")'
+          - &attr10 'replace_all_patterns(attributes, "value", "(?i)(^|[^A-Za-z0-9_.-])((?:(?:[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|credentials?|authorization|cookie)|(?:[A-Za-z0-9_.-]*[._-])?pass)|[A-Za-z0-9_.-]*token)[ \\t]*[:=][ \\t]*'')([^'']*)('')", "$${1}$${2}[REDACTED]$${4}")'
+          - &attr11 'replace_all_patterns(attributes, "value", "(?i)(^|[^A-Za-z0-9_.-])((?:[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|credentials?|authorization|cookie)|(?:[A-Za-z0-9_.-]*[._-])?pass)[ \\t]*[:=](?:[ \\t]*|[ \\t]*\\r?\\n[ \\t]+))([^\\s\\\"''\\\\,;&}\\]\\[][^\\s\\\"''\\\\,;&}\\]]*)", "$${1}$${2}[REDACTED]")'
+          - &attr12 'replace_all_patterns(attributes, "value", "(?i)(^|[^A-Za-z0-9_.-])([A-Za-z0-9_.-]*token[ \\t]*[:=][ \\t]*)([^\\s\\\"''\\\\,;&}\\]\\[]*[^0-9.eE+\\s\\\"''\\\\,;&}\\]\\[-][^\\s\\\"''\\\\,;&}\\]]*)", "$${1}$${2}[REDACTED]")'
+          - &attr12x 'replace_all_patterns(attributes, "value", "(?is)^.*(?:^|[^A-Za-z0-9_.-])\\\\*[\"''](?:(?:[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|credentials?|authorization|cookie)|(?:[A-Za-z0-9_.-]*[._-])?pass))\\\\*[\"''](?:\\s|\\\\+[nrt])*:(?:\\s|\\\\+[nrt])*[{\\[].*$", "[REDACTED]")'
+          - &attr13 'set(cache["nested"], Filter(attributes, (_, v) => IsMap(v) or IsList(v)))'
+          - &attr14 'stringify_all(cache["nested"])'
+          - &attr15 'set(cache["orig"], cache["nested"])'
+          - &attr16 'replace_all_patterns(cache["nested"], "value", "(?s)(-----BEGIN[A-Z ]*PRIVATE KEY-----(?:.*?-----END[A-Z ]*PRIVATE KEY-----|.*)|\\bsk-ant-[A-Za-z0-9_-]{16,}|\\bsk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{20,}|\\b(?:pk|sk)-lf-[A-Za-z0-9-]{8,}|\\b[sr]k_(?:live|test)_[A-Za-z0-9]{16,}|\\bgh[pousr]_[A-Za-z0-9]{36,}|\\bgithub_pat_[A-Za-z0-9_]{22,}|\\bxox[abposr]-[A-Za-z0-9-]{10,}|\\b(?:AKIA|ASIA)[A-Z0-9]{16}|\\bAIza[0-9A-Za-z_-]{35}|\\beyJ[A-Za-z0-9_-]{10,}[.]eyJ[A-Za-z0-9_-]{10,}[.][A-Za-z0-9_-]{10,}|\\btskey-[A-Za-z0-9-]{10,}|\\bre_[A-Za-z0-9_]{16,}|\\bsbp_[A-Za-z0-9]{20,}|\\bnpm_[A-Za-z0-9]{36,}|\\bGOCSPX-[A-Za-z0-9_-]{20,}|\\bya29[.][A-Za-z0-9_-]{10,}|\\b1//0[A-Za-z0-9_-]{30,}|\\bATATT[A-Za-z0-9_=-]{20,}|\\bAGE-SECRET-KEY-1[QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L]{58}|\\bglpat-[A-Za-z0-9_.-]{20,}|\\bhf_[A-Za-z]{34}\\b|(?i:\\b(?:Bearer|Basic|Digest)[ \\t]+[A-Za-z0-9._~+/=-]{8,}))", "[REDACTED]")'
+          - &attr17 'replace_all_patterns(cache["nested"], "value", "(?i)\\b([a-z][a-z0-9+.-]*://[^/\\s:@\\\"''\\\\]+:)([^/\\s@\\\"''\\\\]+)(@)", "$${1}[REDACTED]$${3}")'
+          - &attr18 'replace_all_patterns(cache["nested"], "value", "(?i)(--[a-z0-9-]*(?:password|passwd|passphrase|secret|token|api-?key)[ =])([^\\s\\\"''\\\\-][^\\s\\\"''\\\\]*)", "$${1}[REDACTED]")'
+          - &attr19 'replace_all_patterns(cache["nested"], "value", "(?i)(^|[^A-Za-z0-9_.-])(\"(?:(?:[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|credentials?|authorization|cookie)|(?:[A-Za-z0-9_.-]*[._-])?pass)|[A-Za-z0-9_.-]*token)\"[ \\t]*:[ \\t]*\")((?:[^\"\\\\]|\\\\.)*)(\")", "$${1}$${2}[REDACTED]$${4}")'
+          - &attr20 'replace_all_patterns(cache["nested"], "value", "(?i)(^|[^A-Za-z0-9_.-])(\"(?:[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|credentials?|authorization|cookie)|(?:[A-Za-z0-9_.-]*[._-])?pass)\"[ \\t]*:[ \\t]*)(-?[0-9][0-9.eE+-]*|\\{(?:[^{}\\\"]|\"(?:[^\"\\\\]|\\\\.)*\")*\\}|\\[(?:[^\\[\\]\\\"]|\"(?:[^\"\\\\]|\\\\.)*\")*\\])", "$${1}$${2}\"[REDACTED]\"")'
+          - &attr21 'replace_all_patterns(cache["nested"], "value", "(?i)(^|[^A-Za-z0-9_.-])(''(?:(?:[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|credentials?|authorization|cookie)|(?:[A-Za-z0-9_.-]*[._-])?pass)|[A-Za-z0-9_.-]*token)''[ \\t]*:[ \\t]*'')((?:[^''\\\\]|\\\\.)*)('')", "$${1}$${2}[REDACTED]$${4}")'
+          - &attr22 'replace_all_patterns(cache["nested"], "value", "(?i)(^|[^A-Za-z0-9_.-])(\\\\\"(?:(?:[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|credentials?|authorization|cookie)|(?:[A-Za-z0-9_.-]*[._-])?pass)|[A-Za-z0-9_.-]*token)\\\\\"[ \\t]*:[ \\t]*\\\\\")((?:[^\"\\\\]|\\\\\\\\(?:\\\\\"|\\\\\\\\|[^\"\\\\]))*)(\\\\\")", "$${1}$${2}[REDACTED]$${4}")'
+          - &attr23 'replace_all_patterns(cache["nested"], "value", "(?i)(^|[^A-Za-z0-9_.-])(\\\\\\\\\\\\\"(?:(?:[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|credentials?|authorization|cookie)|(?:[A-Za-z0-9_.-]*[._-])?pass)|[A-Za-z0-9_.-]*token)\\\\\\\\\\\\\"[ \\t]*:[ \\t]*\\\\\\\\\\\\\")((?:[^\"\\\\]|\\\\\\\\\\\\\\\\\\\\\\\\\\\\\"|\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\|\\\\\\\\\\\\\\\\[^\"\\\\]|\\\\\\\\[^\"\\\\])*)(\\\\\\\\\\\\\")", "$${1}$${2}[REDACTED]$${4}")'
+          - &attr24 'replace_all_patterns(cache["nested"], "value", "(?i)(^|[^A-Za-z0-9_.-])((?:(?:[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|credentials?|authorization|cookie)|(?:[A-Za-z0-9_.-]*[._-])?pass)|[A-Za-z0-9_.-]*token)[ \\t]*[:=][ \\t]*\")((?:[^\"\\\\]|\\\\.)*)(\")", "$${1}$${2}[REDACTED]$${4}")'
+          - &attr25 'replace_all_patterns(cache["nested"], "value", "(?i)(^|[^A-Za-z0-9_.-])((?:(?:[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|credentials?|authorization|cookie)|(?:[A-Za-z0-9_.-]*[._-])?pass)|[A-Za-z0-9_.-]*token)[ \\t]*[:=][ \\t]*\\\\\")([^\"\\\\]*)(\\\\\")", "$${1}$${2}[REDACTED]$${4}")'
+          - &attr26 'replace_all_patterns(cache["nested"], "value", "(?i)(^|[^A-Za-z0-9_.-])((?:(?:[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|credentials?|authorization|cookie)|(?:[A-Za-z0-9_.-]*[._-])?pass)|[A-Za-z0-9_.-]*token)[ \\t]*[:=][ \\t]*'')([^'']*)('')", "$${1}$${2}[REDACTED]$${4}")'
+          - &attr27 'replace_all_patterns(cache["nested"], "value", "(?i)(^|[^A-Za-z0-9_.-])((?:[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|credentials?|authorization|cookie)|(?:[A-Za-z0-9_.-]*[._-])?pass)[ \\t]*[:=](?:[ \\t]*|[ \\t]*\\r?\\n[ \\t]+))([^\\s\\\"''\\\\,;&}\\]\\[][^\\s\\\"''\\\\,;&}\\]]*)", "$${1}$${2}[REDACTED]")'
+          - &attr28 'replace_all_patterns(cache["nested"], "value", "(?i)(^|[^A-Za-z0-9_.-])([A-Za-z0-9_.-]*token[ \\t]*[:=][ \\t]*)([^\\s\\\"''\\\\,;&}\\]\\[]*[^0-9.eE+\\s\\\"''\\\\,;&}\\]\\[-][^\\s\\\"''\\\\,;&}\\]]*)", "$${1}$${2}[REDACTED]")'
+          - &attr28x 'replace_all_patterns(cache["nested"], "value", "(?is)^.*(?:^|[^A-Za-z0-9_.-])\\\\*[\"''](?:(?:[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|credentials?|authorization|cookie)|(?:[A-Za-z0-9_.-]*[._-])?pass))\\\\*[\"''](?:\\s|\\\\+[nrt])*:(?:\\s|\\\\+[nrt])*[{\\[].*$", "[REDACTED]")'
+          - &attr29 'merge_maps(attributes, Filter(cache["nested"], (k, v) => v != cache["orig"][k]), "upsert")'
+      - context: scope
+        statements:
+          - *attr0
+          - *attr1
+          - *attr2
+          - *attr3
+          - *attr4
+          - *attr5
+          - *attr6
+          - *attr7
+          - *attr8
+          - *attr9
+          - *attr10
+          - *attr11
+          - *attr12
+          - *attr12x
+          - *attr13
+          - *attr14
+          - *attr15
+          - *attr16
+          - *attr17
+          - *attr18
+          - *attr19
+          - *attr20
+          - *attr21
+          - *attr22
+          - *attr23
+          - *attr24
+          - *attr25
+          - *attr26
+          - *attr27
+          - *attr28
+          - *attr28x
+          - *attr29
+      - context: span
+        statements:
+          - *attr0
+          - *attr1
+          - *attr2
+          - *attr3
+          - *attr4
+          - *attr5
+          - *attr6
+          - *attr7
+          - *attr8
+          - *attr9
+          - *attr10
+          - *attr11
+          - *attr12
+          - *attr12x
+          - *attr13
+          - *attr14
+          - *attr15
+          - *attr16
+          - *attr17
+          - *attr18
+          - *attr19
+          - *attr20
+          - *attr21
+          - *attr22
+          - *attr23
+          - *attr24
+          - *attr25
+          - *attr26
+          - *attr27
+          - *attr28
+          - *attr28x
+          - *attr29
+          - 'replace_pattern(name, "(?s)(-----BEGIN[A-Z ]*PRIVATE KEY-----(?:.*?-----END[A-Z ]*PRIVATE KEY-----|.*)|\\bsk-ant-[A-Za-z0-9_-]{16,}|\\bsk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{20,}|\\b(?:pk|sk)-lf-[A-Za-z0-9-]{8,}|\\b[sr]k_(?:live|test)_[A-Za-z0-9]{16,}|\\bgh[pousr]_[A-Za-z0-9]{36,}|\\bgithub_pat_[A-Za-z0-9_]{22,}|\\bxox[abposr]-[A-Za-z0-9-]{10,}|\\b(?:AKIA|ASIA)[A-Z0-9]{16}|\\bAIza[0-9A-Za-z_-]{35}|\\beyJ[A-Za-z0-9_-]{10,}[.]eyJ[A-Za-z0-9_-]{10,}[.][A-Za-z0-9_-]{10,}|\\btskey-[A-Za-z0-9-]{10,}|\\bre_[A-Za-z0-9_]{16,}|\\bsbp_[A-Za-z0-9]{20,}|\\bnpm_[A-Za-z0-9]{36,}|\\bGOCSPX-[A-Za-z0-9_-]{20,}|\\bya29[.][A-Za-z0-9_-]{10,}|\\b1//0[A-Za-z0-9_-]{30,}|\\bATATT[A-Za-z0-9_=-]{20,}|\\bAGE-SECRET-KEY-1[QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L]{58}|\\bglpat-[A-Za-z0-9_.-]{20,}|\\bhf_[A-Za-z]{34}\\b|(?i:\\b(?:Bearer|Basic|Digest)[ \\t]+[A-Za-z0-9._~+/=-]{8,}))", "[REDACTED]")'
+          - 'replace_pattern(name, "(?i)\\b([a-z][a-z0-9+.-]*://[^/\\s:@\\\"''\\\\]+:)([^/\\s@\\\"''\\\\]+)(@)", "$${1}[REDACTED]$${3}")'
+          - 'replace_pattern(name, "(?i)(--[a-z0-9-]*(?:password|passwd|passphrase|secret|token|api-?key)[ =])([^\\s\\\"''\\\\-][^\\s\\\"''\\\\]*)", "$${1}[REDACTED]")'
+          - 'replace_pattern(name, "(?i)(^|[^A-Za-z0-9_.-])(\"(?:(?:[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|credentials?|authorization|cookie)|(?:[A-Za-z0-9_.-]*[._-])?pass)|[A-Za-z0-9_.-]*token)\"[ \\t]*:[ \\t]*\")((?:[^\"\\\\]|\\\\.)*)(\")", "$${1}$${2}[REDACTED]$${4}")'
+          - 'replace_pattern(name, "(?i)(^|[^A-Za-z0-9_.-])(\"(?:[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|credentials?|authorization|cookie)|(?:[A-Za-z0-9_.-]*[._-])?pass)\"[ \\t]*:[ \\t]*)(-?[0-9][0-9.eE+-]*|\\{(?:[^{}\\\"]|\"(?:[^\"\\\\]|\\\\.)*\")*\\}|\\[(?:[^\\[\\]\\\"]|\"(?:[^\"\\\\]|\\\\.)*\")*\\])", "$${1}$${2}\"[REDACTED]\"")'
+          - 'replace_pattern(name, "(?i)(^|[^A-Za-z0-9_.-])(''(?:(?:[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|credentials?|authorization|cookie)|(?:[A-Za-z0-9_.-]*[._-])?pass)|[A-Za-z0-9_.-]*token)''[ \\t]*:[ \\t]*'')((?:[^''\\\\]|\\\\.)*)('')", "$${1}$${2}[REDACTED]$${4}")'
+          - 'replace_pattern(name, "(?i)(^|[^A-Za-z0-9_.-])(\\\\\"(?:(?:[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|credentials?|authorization|cookie)|(?:[A-Za-z0-9_.-]*[._-])?pass)|[A-Za-z0-9_.-]*token)\\\\\"[ \\t]*:[ \\t]*\\\\\")((?:[^\"\\\\]|\\\\\\\\(?:\\\\\"|\\\\\\\\|[^\"\\\\]))*)(\\\\\")", "$${1}$${2}[REDACTED]$${4}")'
+          - 'replace_pattern(name, "(?i)(^|[^A-Za-z0-9_.-])(\\\\\\\\\\\\\"(?:(?:[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|credentials?|authorization|cookie)|(?:[A-Za-z0-9_.-]*[._-])?pass)|[A-Za-z0-9_.-]*token)\\\\\\\\\\\\\"[ \\t]*:[ \\t]*\\\\\\\\\\\\\")((?:[^\"\\\\]|\\\\\\\\\\\\\\\\\\\\\\\\\\\\\"|\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\|\\\\\\\\\\\\\\\\[^\"\\\\]|\\\\\\\\[^\"\\\\])*)(\\\\\\\\\\\\\")", "$${1}$${2}[REDACTED]$${4}")'
+          - 'replace_pattern(name, "(?i)(^|[^A-Za-z0-9_.-])((?:(?:[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|credentials?|authorization|cookie)|(?:[A-Za-z0-9_.-]*[._-])?pass)|[A-Za-z0-9_.-]*token)[ \\t]*[:=][ \\t]*\")((?:[^\"\\\\]|\\\\.)*)(\")", "$${1}$${2}[REDACTED]$${4}")'
+          - 'replace_pattern(name, "(?i)(^|[^A-Za-z0-9_.-])((?:(?:[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|credentials?|authorization|cookie)|(?:[A-Za-z0-9_.-]*[._-])?pass)|[A-Za-z0-9_.-]*token)[ \\t]*[:=][ \\t]*\\\\\")([^\"\\\\]*)(\\\\\")", "$${1}$${2}[REDACTED]$${4}")'
+          - 'replace_pattern(name, "(?i)(^|[^A-Za-z0-9_.-])((?:(?:[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|credentials?|authorization|cookie)|(?:[A-Za-z0-9_.-]*[._-])?pass)|[A-Za-z0-9_.-]*token)[ \\t]*[:=][ \\t]*'')([^'']*)('')", "$${1}$${2}[REDACTED]$${4}")'
+          - 'replace_pattern(name, "(?i)(^|[^A-Za-z0-9_.-])((?:[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|credentials?|authorization|cookie)|(?:[A-Za-z0-9_.-]*[._-])?pass)[ \\t]*[:=](?:[ \\t]*|[ \\t]*\\r?\\n[ \\t]+))([^\\s\\\"''\\\\,;&}\\]\\[][^\\s\\\"''\\\\,;&}\\]]*)", "$${1}$${2}[REDACTED]")'
+          - 'replace_pattern(name, "(?i)(^|[^A-Za-z0-9_.-])([A-Za-z0-9_.-]*token[ \\t]*[:=][ \\t]*)([^\\s\\\"''\\\\,;&}\\]\\[]*[^0-9.eE+\\s\\\"''\\\\,;&}\\]\\[-][^\\s\\\"''\\\\,;&}\\]]*)", "$${1}$${2}[REDACTED]")'
+          - 'replace_pattern(name, "(?is)^.*(?:^|[^A-Za-z0-9_.-])\\\\*[\"''](?:(?:[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|credentials?|authorization|cookie)|(?:[A-Za-z0-9_.-]*[._-])?pass))\\\\*[\"''](?:\\s|\\\\+[nrt])*:(?:\\s|\\\\+[nrt])*[{\\[].*$", "[REDACTED]")'
+          - 'replace_pattern(status.message, "(?s)(-----BEGIN[A-Z ]*PRIVATE KEY-----(?:.*?-----END[A-Z ]*PRIVATE KEY-----|.*)|\\bsk-ant-[A-Za-z0-9_-]{16,}|\\bsk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{20,}|\\b(?:pk|sk)-lf-[A-Za-z0-9-]{8,}|\\b[sr]k_(?:live|test)_[A-Za-z0-9]{16,}|\\bgh[pousr]_[A-Za-z0-9]{36,}|\\bgithub_pat_[A-Za-z0-9_]{22,}|\\bxox[abposr]-[A-Za-z0-9-]{10,}|\\b(?:AKIA|ASIA)[A-Z0-9]{16}|\\bAIza[0-9A-Za-z_-]{35}|\\beyJ[A-Za-z0-9_-]{10,}[.]eyJ[A-Za-z0-9_-]{10,}[.][A-Za-z0-9_-]{10,}|\\btskey-[A-Za-z0-9-]{10,}|\\bre_[A-Za-z0-9_]{16,}|\\bsbp_[A-Za-z0-9]{20,}|\\bnpm_[A-Za-z0-9]{36,}|\\bGOCSPX-[A-Za-z0-9_-]{20,}|\\bya29[.][A-Za-z0-9_-]{10,}|\\b1//0[A-Za-z0-9_-]{30,}|\\bATATT[A-Za-z0-9_=-]{20,}|\\bAGE-SECRET-KEY-1[QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L]{58}|\\bglpat-[A-Za-z0-9_.-]{20,}|\\bhf_[A-Za-z]{34}\\b|(?i:\\b(?:Bearer|Basic|Digest)[ \\t]+[A-Za-z0-9._~+/=-]{8,}))", "[REDACTED]")'
+          - 'replace_pattern(status.message, "(?i)\\b([a-z][a-z0-9+.-]*://[^/\\s:@\\\"''\\\\]+:)([^/\\s@\\\"''\\\\]+)(@)", "$${1}[REDACTED]$${3}")'
+          - 'replace_pattern(status.message, "(?i)(--[a-z0-9-]*(?:password|passwd|passphrase|secret|token|api-?key)[ =])([^\\s\\\"''\\\\-][^\\s\\\"''\\\\]*)", "$${1}[REDACTED]")'
+          - 'replace_pattern(status.message, "(?i)(^|[^A-Za-z0-9_.-])(\"(?:(?:[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|credentials?|authorization|cookie)|(?:[A-Za-z0-9_.-]*[._-])?pass)|[A-Za-z0-9_.-]*token)\"[ \\t]*:[ \\t]*\")((?:[^\"\\\\]|\\\\.)*)(\")", "$${1}$${2}[REDACTED]$${4}")'
+          - 'replace_pattern(status.message, "(?i)(^|[^A-Za-z0-9_.-])(\"(?:[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|credentials?|authorization|cookie)|(?:[A-Za-z0-9_.-]*[._-])?pass)\"[ \\t]*:[ \\t]*)(-?[0-9][0-9.eE+-]*|\\{(?:[^{}\\\"]|\"(?:[^\"\\\\]|\\\\.)*\")*\\}|\\[(?:[^\\[\\]\\\"]|\"(?:[^\"\\\\]|\\\\.)*\")*\\])", "$${1}$${2}\"[REDACTED]\"")'
+          - 'replace_pattern(status.message, "(?i)(^|[^A-Za-z0-9_.-])(''(?:(?:[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|credentials?|authorization|cookie)|(?:[A-Za-z0-9_.-]*[._-])?pass)|[A-Za-z0-9_.-]*token)''[ \\t]*:[ \\t]*'')((?:[^''\\\\]|\\\\.)*)('')", "$${1}$${2}[REDACTED]$${4}")'
+          - 'replace_pattern(status.message, "(?i)(^|[^A-Za-z0-9_.-])(\\\\\"(?:(?:[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|credentials?|authorization|cookie)|(?:[A-Za-z0-9_.-]*[._-])?pass)|[A-Za-z0-9_.-]*token)\\\\\"[ \\t]*:[ \\t]*\\\\\")((?:[^\"\\\\]|\\\\\\\\(?:\\\\\"|\\\\\\\\|[^\"\\\\]))*)(\\\\\")", "$${1}$${2}[REDACTED]$${4}")'
+          - 'replace_pattern(status.message, "(?i)(^|[^A-Za-z0-9_.-])(\\\\\\\\\\\\\"(?:(?:[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|credentials?|authorization|cookie)|(?:[A-Za-z0-9_.-]*[._-])?pass)|[A-Za-z0-9_.-]*token)\\\\\\\\\\\\\"[ \\t]*:[ \\t]*\\\\\\\\\\\\\")((?:[^\"\\\\]|\\\\\\\\\\\\\\\\\\\\\\\\\\\\\"|\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\|\\\\\\\\\\\\\\\\[^\"\\\\]|\\\\\\\\[^\"\\\\])*)(\\\\\\\\\\\\\")", "$${1}$${2}[REDACTED]$${4}")'
+          - 'replace_pattern(status.message, "(?i)(^|[^A-Za-z0-9_.-])((?:(?:[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|credentials?|authorization|cookie)|(?:[A-Za-z0-9_.-]*[._-])?pass)|[A-Za-z0-9_.-]*token)[ \\t]*[:=][ \\t]*\")((?:[^\"\\\\]|\\\\.)*)(\")", "$${1}$${2}[REDACTED]$${4}")'
+          - 'replace_pattern(status.message, "(?i)(^|[^A-Za-z0-9_.-])((?:(?:[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|credentials?|authorization|cookie)|(?:[A-Za-z0-9_.-]*[._-])?pass)|[A-Za-z0-9_.-]*token)[ \\t]*[:=][ \\t]*\\\\\")([^\"\\\\]*)(\\\\\")", "$${1}$${2}[REDACTED]$${4}")'
+          - 'replace_pattern(status.message, "(?i)(^|[^A-Za-z0-9_.-])((?:(?:[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|credentials?|authorization|cookie)|(?:[A-Za-z0-9_.-]*[._-])?pass)|[A-Za-z0-9_.-]*token)[ \\t]*[:=][ \\t]*'')([^'']*)('')", "$${1}$${2}[REDACTED]$${4}")'
+          - 'replace_pattern(status.message, "(?i)(^|[^A-Za-z0-9_.-])((?:[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|credentials?|authorization|cookie)|(?:[A-Za-z0-9_.-]*[._-])?pass)[ \\t]*[:=](?:[ \\t]*|[ \\t]*\\r?\\n[ \\t]+))([^\\s\\\"''\\\\,;&}\\]\\[][^\\s\\\"''\\\\,;&}\\]]*)", "$${1}$${2}[REDACTED]")'
+          - 'replace_pattern(status.message, "(?i)(^|[^A-Za-z0-9_.-])([A-Za-z0-9_.-]*token[ \\t]*[:=][ \\t]*)([^\\s\\\"''\\\\,;&}\\]\\[]*[^0-9.eE+\\s\\\"''\\\\,;&}\\]\\[-][^\\s\\\"''\\\\,;&}\\]]*)", "$${1}$${2}[REDACTED]")'
+          - 'replace_pattern(status.message, "(?is)^.*(?:^|[^A-Za-z0-9_.-])\\\\*[\"''](?:(?:[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|credentials?|authorization|cookie)|(?:[A-Za-z0-9_.-]*[._-])?pass))\\\\*[\"''](?:\\s|\\\\+[nrt])*:(?:\\s|\\\\+[nrt])*[{\\[].*$", "[REDACTED]")'
+      - context: spanevent
+        statements:
+          - *attr0
+          - *attr1
+          - *attr2
+          - *attr3
+          - *attr4
+          - *attr5
+          - *attr6
+          - *attr7
+          - *attr8
+          - *attr9
+          - *attr10
+          - *attr11
+          - *attr12
+          - *attr12x
+          - *attr13
+          - *attr14
+          - *attr15
+          - *attr16
+          - *attr17
+          - *attr18
+          - *attr19
+          - *attr20
+          - *attr21
+          - *attr22
+          - *attr23
+          - *attr24
+          - *attr25
+          - *attr26
+          - *attr27
+          - *attr28
+          - *attr28x
+          - *attr29
+          - 'replace_pattern(name, "(?s)(-----BEGIN[A-Z ]*PRIVATE KEY-----(?:.*?-----END[A-Z ]*PRIVATE KEY-----|.*)|\\bsk-ant-[A-Za-z0-9_-]{16,}|\\bsk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{20,}|\\b(?:pk|sk)-lf-[A-Za-z0-9-]{8,}|\\b[sr]k_(?:live|test)_[A-Za-z0-9]{16,}|\\bgh[pousr]_[A-Za-z0-9]{36,}|\\bgithub_pat_[A-Za-z0-9_]{22,}|\\bxox[abposr]-[A-Za-z0-9-]{10,}|\\b(?:AKIA|ASIA)[A-Z0-9]{16}|\\bAIza[0-9A-Za-z_-]{35}|\\beyJ[A-Za-z0-9_-]{10,}[.]eyJ[A-Za-z0-9_-]{10,}[.][A-Za-z0-9_-]{10,}|\\btskey-[A-Za-z0-9-]{10,}|\\bre_[A-Za-z0-9_]{16,}|\\bsbp_[A-Za-z0-9]{20,}|\\bnpm_[A-Za-z0-9]{36,}|\\bGOCSPX-[A-Za-z0-9_-]{20,}|\\bya29[.][A-Za-z0-9_-]{10,}|\\b1//0[A-Za-z0-9_-]{30,}|\\bATATT[A-Za-z0-9_=-]{20,}|\\bAGE-SECRET-KEY-1[QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L]{58}|\\bglpat-[A-Za-z0-9_.-]{20,}|\\bhf_[A-Za-z]{34}\\b|(?i:\\b(?:Bearer|Basic|Digest)[ \\t]+[A-Za-z0-9._~+/=-]{8,}))", "[REDACTED]")'
+          - 'replace_pattern(name, "(?i)\\b([a-z][a-z0-9+.-]*://[^/\\s:@\\\"''\\\\]+:)([^/\\s@\\\"''\\\\]+)(@)", "$${1}[REDACTED]$${3}")'
+          - 'replace_pattern(name, "(?i)(--[a-z0-9-]*(?:password|passwd|passphrase|secret|token|api-?key)[ =])([^\\s\\\"''\\\\-][^\\s\\\"''\\\\]*)", "$${1}[REDACTED]")'
+          - 'replace_pattern(name, "(?i)(^|[^A-Za-z0-9_.-])(\"(?:(?:[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|credentials?|authorization|cookie)|(?:[A-Za-z0-9_.-]*[._-])?pass)|[A-Za-z0-9_.-]*token)\"[ \\t]*:[ \\t]*\")((?:[^\"\\\\]|\\\\.)*)(\")", "$${1}$${2}[REDACTED]$${4}")'
+          - 'replace_pattern(name, "(?i)(^|[^A-Za-z0-9_.-])(\"(?:[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|credentials?|authorization|cookie)|(?:[A-Za-z0-9_.-]*[._-])?pass)\"[ \\t]*:[ \\t]*)(-?[0-9][0-9.eE+-]*|\\{(?:[^{}\\\"]|\"(?:[^\"\\\\]|\\\\.)*\")*\\}|\\[(?:[^\\[\\]\\\"]|\"(?:[^\"\\\\]|\\\\.)*\")*\\])", "$${1}$${2}\"[REDACTED]\"")'
+          - 'replace_pattern(name, "(?i)(^|[^A-Za-z0-9_.-])(''(?:(?:[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|credentials?|authorization|cookie)|(?:[A-Za-z0-9_.-]*[._-])?pass)|[A-Za-z0-9_.-]*token)''[ \\t]*:[ \\t]*'')((?:[^''\\\\]|\\\\.)*)('')", "$${1}$${2}[REDACTED]$${4}")'
+          - 'replace_pattern(name, "(?i)(^|[^A-Za-z0-9_.-])(\\\\\"(?:(?:[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|credentials?|authorization|cookie)|(?:[A-Za-z0-9_.-]*[._-])?pass)|[A-Za-z0-9_.-]*token)\\\\\"[ \\t]*:[ \\t]*\\\\\")((?:[^\"\\\\]|\\\\\\\\(?:\\\\\"|\\\\\\\\|[^\"\\\\]))*)(\\\\\")", "$${1}$${2}[REDACTED]$${4}")'
+          - 'replace_pattern(name, "(?i)(^|[^A-Za-z0-9_.-])(\\\\\\\\\\\\\"(?:(?:[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|credentials?|authorization|cookie)|(?:[A-Za-z0-9_.-]*[._-])?pass)|[A-Za-z0-9_.-]*token)\\\\\\\\\\\\\"[ \\t]*:[ \\t]*\\\\\\\\\\\\\")((?:[^\"\\\\]|\\\\\\\\\\\\\\\\\\\\\\\\\\\\\"|\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\|\\\\\\\\\\\\\\\\[^\"\\\\]|\\\\\\\\[^\"\\\\])*)(\\\\\\\\\\\\\")", "$${1}$${2}[REDACTED]$${4}")'
+          - 'replace_pattern(name, "(?i)(^|[^A-Za-z0-9_.-])((?:(?:[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|credentials?|authorization|cookie)|(?:[A-Za-z0-9_.-]*[._-])?pass)|[A-Za-z0-9_.-]*token)[ \\t]*[:=][ \\t]*\")((?:[^\"\\\\]|\\\\.)*)(\")", "$${1}$${2}[REDACTED]$${4}")'
+          - 'replace_pattern(name, "(?i)(^|[^A-Za-z0-9_.-])((?:(?:[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|credentials?|authorization|cookie)|(?:[A-Za-z0-9_.-]*[._-])?pass)|[A-Za-z0-9_.-]*token)[ \\t]*[:=][ \\t]*\\\\\")([^\"\\\\]*)(\\\\\")", "$${1}$${2}[REDACTED]$${4}")'
+          - 'replace_pattern(name, "(?i)(^|[^A-Za-z0-9_.-])((?:(?:[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|credentials?|authorization|cookie)|(?:[A-Za-z0-9_.-]*[._-])?pass)|[A-Za-z0-9_.-]*token)[ \\t]*[:=][ \\t]*'')([^'']*)('')", "$${1}$${2}[REDACTED]$${4}")'
+          - 'replace_pattern(name, "(?i)(^|[^A-Za-z0-9_.-])((?:[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|credentials?|authorization|cookie)|(?:[A-Za-z0-9_.-]*[._-])?pass)[ \\t]*[:=](?:[ \\t]*|[ \\t]*\\r?\\n[ \\t]+))([^\\s\\\"''\\\\,;&}\\]\\[][^\\s\\\"''\\\\,;&}\\]]*)", "$${1}$${2}[REDACTED]")'
+          - 'replace_pattern(name, "(?i)(^|[^A-Za-z0-9_.-])([A-Za-z0-9_.-]*token[ \\t]*[:=][ \\t]*)([^\\s\\\"''\\\\,;&}\\]\\[]*[^0-9.eE+\\s\\\"''\\\\,;&}\\]\\[-][^\\s\\\"''\\\\,;&}\\]]*)", "$${1}$${2}[REDACTED]")'
+          - 'replace_pattern(name, "(?is)^.*(?:^|[^A-Za-z0-9_.-])\\\\*[\"''](?:(?:[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|credentials?|authorization|cookie)|(?:[A-Za-z0-9_.-]*[._-])?pass))\\\\*[\"''](?:\\s|\\\\+[nrt])*:(?:\\s|\\\\+[nrt])*[{\\[].*$", "[REDACTED]")'
+    log_statements:
+      - context: resource
+        statements:
+          - *attr0
+          - *attr1
+          - *attr2
+          - *attr3
+          - *attr4
+          - *attr5
+          - *attr6
+          - *attr7
+          - *attr8
+          - *attr9
+          - *attr10
+          - *attr11
+          - *attr12
+          - *attr12x
+          - *attr13
+          - *attr14
+          - *attr15
+          - *attr16
+          - *attr17
+          - *attr18
+          - *attr19
+          - *attr20
+          - *attr21
+          - *attr22
+          - *attr23
+          - *attr24
+          - *attr25
+          - *attr26
+          - *attr27
+          - *attr28
+          - *attr28x
+          - *attr29
+      - context: scope
+        statements:
+          - *attr0
+          - *attr1
+          - *attr2
+          - *attr3
+          - *attr4
+          - *attr5
+          - *attr6
+          - *attr7
+          - *attr8
+          - *attr9
+          - *attr10
+          - *attr11
+          - *attr12
+          - *attr12x
+          - *attr13
+          - *attr14
+          - *attr15
+          - *attr16
+          - *attr17
+          - *attr18
+          - *attr19
+          - *attr20
+          - *attr21
+          - *attr22
+          - *attr23
+          - *attr24
+          - *attr25
+          - *attr26
+          - *attr27
+          - *attr28
+          - *attr28x
+          - *attr29
+      - context: log
+        statements:
+          - *attr0
+          - *attr1
+          - *attr2
+          - *attr3
+          - *attr4
+          - *attr5
+          - *attr6
+          - *attr7
+          - *attr8
+          - *attr9
+          - *attr10
+          - *attr11
+          - *attr12
+          - *attr12x
+          - *attr13
+          - *attr14
+          - *attr15
+          - *attr16
+          - *attr17
+          - *attr18
+          - *attr19
+          - *attr20
+          - *attr21
+          - *attr22
+          - *attr23
+          - *attr24
+          - *attr25
+          - *attr26
+          - *attr27
+          - *attr28
+          - *attr28x
+          - *attr29
+          - 'replace_pattern(body, "(?s)(-----BEGIN[A-Z ]*PRIVATE KEY-----(?:.*?-----END[A-Z ]*PRIVATE KEY-----|.*)|\\bsk-ant-[A-Za-z0-9_-]{16,}|\\bsk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{20,}|\\b(?:pk|sk)-lf-[A-Za-z0-9-]{8,}|\\b[sr]k_(?:live|test)_[A-Za-z0-9]{16,}|\\bgh[pousr]_[A-Za-z0-9]{36,}|\\bgithub_pat_[A-Za-z0-9_]{22,}|\\bxox[abposr]-[A-Za-z0-9-]{10,}|\\b(?:AKIA|ASIA)[A-Z0-9]{16}|\\bAIza[0-9A-Za-z_-]{35}|\\beyJ[A-Za-z0-9_-]{10,}[.]eyJ[A-Za-z0-9_-]{10,}[.][A-Za-z0-9_-]{10,}|\\btskey-[A-Za-z0-9-]{10,}|\\bre_[A-Za-z0-9_]{16,}|\\bsbp_[A-Za-z0-9]{20,}|\\bnpm_[A-Za-z0-9]{36,}|\\bGOCSPX-[A-Za-z0-9_-]{20,}|\\bya29[.][A-Za-z0-9_-]{10,}|\\b1//0[A-Za-z0-9_-]{30,}|\\bATATT[A-Za-z0-9_=-]{20,}|\\bAGE-SECRET-KEY-1[QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L]{58}|\\bglpat-[A-Za-z0-9_.-]{20,}|\\bhf_[A-Za-z]{34}\\b|(?i:\\b(?:Bearer|Basic|Digest)[ \\t]+[A-Za-z0-9._~+/=-]{8,}))", "[REDACTED]") where IsString(body)'
+          - 'replace_pattern(body, "(?i)\\b([a-z][a-z0-9+.-]*://[^/\\s:@\\\"''\\\\]+:)([^/\\s@\\\"''\\\\]+)(@)", "$${1}[REDACTED]$${3}") where IsString(body)'
+          - 'replace_pattern(body, "(?i)(--[a-z0-9-]*(?:password|passwd|passphrase|secret|token|api-?key)[ =])([^\\s\\\"''\\\\-][^\\s\\\"''\\\\]*)", "$${1}[REDACTED]") where IsString(body)'
+          - 'replace_pattern(body, "(?i)(^|[^A-Za-z0-9_.-])(\"(?:(?:[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|credentials?|authorization|cookie)|(?:[A-Za-z0-9_.-]*[._-])?pass)|[A-Za-z0-9_.-]*token)\"[ \\t]*:[ \\t]*\")((?:[^\"\\\\]|\\\\.)*)(\")", "$${1}$${2}[REDACTED]$${4}") where IsString(body)'
+          - 'replace_pattern(body, "(?i)(^|[^A-Za-z0-9_.-])(\"(?:[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|credentials?|authorization|cookie)|(?:[A-Za-z0-9_.-]*[._-])?pass)\"[ \\t]*:[ \\t]*)(-?[0-9][0-9.eE+-]*|\\{(?:[^{}\\\"]|\"(?:[^\"\\\\]|\\\\.)*\")*\\}|\\[(?:[^\\[\\]\\\"]|\"(?:[^\"\\\\]|\\\\.)*\")*\\])", "$${1}$${2}\"[REDACTED]\"") where IsString(body)'
+          - 'replace_pattern(body, "(?i)(^|[^A-Za-z0-9_.-])(''(?:(?:[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|credentials?|authorization|cookie)|(?:[A-Za-z0-9_.-]*[._-])?pass)|[A-Za-z0-9_.-]*token)''[ \\t]*:[ \\t]*'')((?:[^''\\\\]|\\\\.)*)('')", "$${1}$${2}[REDACTED]$${4}") where IsString(body)'
+          - 'replace_pattern(body, "(?i)(^|[^A-Za-z0-9_.-])(\\\\\"(?:(?:[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|credentials?|authorization|cookie)|(?:[A-Za-z0-9_.-]*[._-])?pass)|[A-Za-z0-9_.-]*token)\\\\\"[ \\t]*:[ \\t]*\\\\\")((?:[^\"\\\\]|\\\\\\\\(?:\\\\\"|\\\\\\\\|[^\"\\\\]))*)(\\\\\")", "$${1}$${2}[REDACTED]$${4}") where IsString(body)'
+          - 'replace_pattern(body, "(?i)(^|[^A-Za-z0-9_.-])(\\\\\\\\\\\\\"(?:(?:[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|credentials?|authorization|cookie)|(?:[A-Za-z0-9_.-]*[._-])?pass)|[A-Za-z0-9_.-]*token)\\\\\\\\\\\\\"[ \\t]*:[ \\t]*\\\\\\\\\\\\\")((?:[^\"\\\\]|\\\\\\\\\\\\\\\\\\\\\\\\\\\\\"|\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\|\\\\\\\\\\\\\\\\[^\"\\\\]|\\\\\\\\[^\"\\\\])*)(\\\\\\\\\\\\\")", "$${1}$${2}[REDACTED]$${4}") where IsString(body)'
+          - 'replace_pattern(body, "(?i)(^|[^A-Za-z0-9_.-])((?:(?:[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|credentials?|authorization|cookie)|(?:[A-Za-z0-9_.-]*[._-])?pass)|[A-Za-z0-9_.-]*token)[ \\t]*[:=][ \\t]*\")((?:[^\"\\\\]|\\\\.)*)(\")", "$${1}$${2}[REDACTED]$${4}") where IsString(body)'
+          - 'replace_pattern(body, "(?i)(^|[^A-Za-z0-9_.-])((?:(?:[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|credentials?|authorization|cookie)|(?:[A-Za-z0-9_.-]*[._-])?pass)|[A-Za-z0-9_.-]*token)[ \\t]*[:=][ \\t]*\\\\\")([^\"\\\\]*)(\\\\\")", "$${1}$${2}[REDACTED]$${4}") where IsString(body)'
+          - 'replace_pattern(body, "(?i)(^|[^A-Za-z0-9_.-])((?:(?:[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|credentials?|authorization|cookie)|(?:[A-Za-z0-9_.-]*[._-])?pass)|[A-Za-z0-9_.-]*token)[ \\t]*[:=][ \\t]*'')([^'']*)('')", "$${1}$${2}[REDACTED]$${4}") where IsString(body)'
+          - 'replace_pattern(body, "(?i)(^|[^A-Za-z0-9_.-])((?:[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|credentials?|authorization|cookie)|(?:[A-Za-z0-9_.-]*[._-])?pass)[ \\t]*[:=](?:[ \\t]*|[ \\t]*\\r?\\n[ \\t]+))([^\\s\\\"''\\\\,;&}\\]\\[][^\\s\\\"''\\\\,;&}\\]]*)", "$${1}$${2}[REDACTED]") where IsString(body)'
+          - 'replace_pattern(body, "(?i)(^|[^A-Za-z0-9_.-])([A-Za-z0-9_.-]*token[ \\t]*[:=][ \\t]*)([^\\s\\\"''\\\\,;&}\\]\\[]*[^0-9.eE+\\s\\\"''\\\\,;&}\\]\\[-][^\\s\\\"''\\\\,;&}\\]]*)", "$${1}$${2}[REDACTED]") where IsString(body)'
+          - 'replace_pattern(body, "(?is)^.*(?:^|[^A-Za-z0-9_.-])\\\\*[\"''](?:(?:[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|credentials?|authorization|cookie)|(?:[A-Za-z0-9_.-]*[._-])?pass))\\\\*[\"''](?:\\s|\\\\+[nrt])*:(?:\\s|\\\\+[nrt])*[{\\[].*$", "[REDACTED]") where IsString(body)'
+          - 'replace_all_patterns(body, "value", "(?s)(-----BEGIN[A-Z ]*PRIVATE KEY-----(?:.*?-----END[A-Z ]*PRIVATE KEY-----|.*)|\\bsk-ant-[A-Za-z0-9_-]{16,}|\\bsk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{20,}|\\b(?:pk|sk)-lf-[A-Za-z0-9-]{8,}|\\b[sr]k_(?:live|test)_[A-Za-z0-9]{16,}|\\bgh[pousr]_[A-Za-z0-9]{36,}|\\bgithub_pat_[A-Za-z0-9_]{22,}|\\bxox[abposr]-[A-Za-z0-9-]{10,}|\\b(?:AKIA|ASIA)[A-Z0-9]{16}|\\bAIza[0-9A-Za-z_-]{35}|\\beyJ[A-Za-z0-9_-]{10,}[.]eyJ[A-Za-z0-9_-]{10,}[.][A-Za-z0-9_-]{10,}|\\btskey-[A-Za-z0-9-]{10,}|\\bre_[A-Za-z0-9_]{16,}|\\bsbp_[A-Za-z0-9]{20,}|\\bnpm_[A-Za-z0-9]{36,}|\\bGOCSPX-[A-Za-z0-9_-]{20,}|\\bya29[.][A-Za-z0-9_-]{10,}|\\b1//0[A-Za-z0-9_-]{30,}|\\bATATT[A-Za-z0-9_=-]{20,}|\\bAGE-SECRET-KEY-1[QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L]{58}|\\bglpat-[A-Za-z0-9_.-]{20,}|\\bhf_[A-Za-z]{34}\\b|(?i:\\b(?:Bearer|Basic|Digest)[ \\t]+[A-Za-z0-9._~+/=-]{8,}))", "[REDACTED]") where IsMap(body)'
+          - 'replace_all_patterns(body, "value", "(?i)\\b([a-z][a-z0-9+.-]*://[^/\\s:@\\\"''\\\\]+:)([^/\\s@\\\"''\\\\]+)(@)", "$${1}[REDACTED]$${3}") where IsMap(body)'
+          - 'replace_all_patterns(body, "value", "(?i)(--[a-z0-9-]*(?:password|passwd|passphrase|secret|token|api-?key)[ =])([^\\s\\\"''\\\\-][^\\s\\\"''\\\\]*)", "$${1}[REDACTED]") where IsMap(body)'
+          - 'replace_all_patterns(body, "value", "(?i)(^|[^A-Za-z0-9_.-])(\"(?:(?:[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|credentials?|authorization|cookie)|(?:[A-Za-z0-9_.-]*[._-])?pass)|[A-Za-z0-9_.-]*token)\"[ \\t]*:[ \\t]*\")((?:[^\"\\\\]|\\\\.)*)(\")", "$${1}$${2}[REDACTED]$${4}") where IsMap(body)'
+          - 'replace_all_patterns(body, "value", "(?i)(^|[^A-Za-z0-9_.-])(\"(?:[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|credentials?|authorization|cookie)|(?:[A-Za-z0-9_.-]*[._-])?pass)\"[ \\t]*:[ \\t]*)(-?[0-9][0-9.eE+-]*|\\{(?:[^{}\\\"]|\"(?:[^\"\\\\]|\\\\.)*\")*\\}|\\[(?:[^\\[\\]\\\"]|\"(?:[^\"\\\\]|\\\\.)*\")*\\])", "$${1}$${2}\"[REDACTED]\"") where IsMap(body)'
+          - 'replace_all_patterns(body, "value", "(?i)(^|[^A-Za-z0-9_.-])(''(?:(?:[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|credentials?|authorization|cookie)|(?:[A-Za-z0-9_.-]*[._-])?pass)|[A-Za-z0-9_.-]*token)''[ \\t]*:[ \\t]*'')((?:[^''\\\\]|\\\\.)*)('')", "$${1}$${2}[REDACTED]$${4}") where IsMap(body)'
+          - 'replace_all_patterns(body, "value", "(?i)(^|[^A-Za-z0-9_.-])(\\\\\"(?:(?:[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|credentials?|authorization|cookie)|(?:[A-Za-z0-9_.-]*[._-])?pass)|[A-Za-z0-9_.-]*token)\\\\\"[ \\t]*:[ \\t]*\\\\\")((?:[^\"\\\\]|\\\\\\\\(?:\\\\\"|\\\\\\\\|[^\"\\\\]))*)(\\\\\")", "$${1}$${2}[REDACTED]$${4}") where IsMap(body)'
+          - 'replace_all_patterns(body, "value", "(?i)(^|[^A-Za-z0-9_.-])(\\\\\\\\\\\\\"(?:(?:[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|credentials?|authorization|cookie)|(?:[A-Za-z0-9_.-]*[._-])?pass)|[A-Za-z0-9_.-]*token)\\\\\\\\\\\\\"[ \\t]*:[ \\t]*\\\\\\\\\\\\\")((?:[^\"\\\\]|\\\\\\\\\\\\\\\\\\\\\\\\\\\\\"|\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\|\\\\\\\\\\\\\\\\[^\"\\\\]|\\\\\\\\[^\"\\\\])*)(\\\\\\\\\\\\\")", "$${1}$${2}[REDACTED]$${4}") where IsMap(body)'
+          - 'replace_all_patterns(body, "value", "(?i)(^|[^A-Za-z0-9_.-])((?:(?:[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|credentials?|authorization|cookie)|(?:[A-Za-z0-9_.-]*[._-])?pass)|[A-Za-z0-9_.-]*token)[ \\t]*[:=][ \\t]*\")((?:[^\"\\\\]|\\\\.)*)(\")", "$${1}$${2}[REDACTED]$${4}") where IsMap(body)'
+          - 'replace_all_patterns(body, "value", "(?i)(^|[^A-Za-z0-9_.-])((?:(?:[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|credentials?|authorization|cookie)|(?:[A-Za-z0-9_.-]*[._-])?pass)|[A-Za-z0-9_.-]*token)[ \\t]*[:=][ \\t]*\\\\\")([^\"\\\\]*)(\\\\\")", "$${1}$${2}[REDACTED]$${4}") where IsMap(body)'
+          - 'replace_all_patterns(body, "value", "(?i)(^|[^A-Za-z0-9_.-])((?:(?:[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|credentials?|authorization|cookie)|(?:[A-Za-z0-9_.-]*[._-])?pass)|[A-Za-z0-9_.-]*token)[ \\t]*[:=][ \\t]*'')([^'']*)('')", "$${1}$${2}[REDACTED]$${4}") where IsMap(body)'
+          - 'replace_all_patterns(body, "value", "(?i)(^|[^A-Za-z0-9_.-])((?:[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|credentials?|authorization|cookie)|(?:[A-Za-z0-9_.-]*[._-])?pass)[ \\t]*[:=](?:[ \\t]*|[ \\t]*\\r?\\n[ \\t]+))([^\\s\\\"''\\\\,;&}\\]\\[][^\\s\\\"''\\\\,;&}\\]]*)", "$${1}$${2}[REDACTED]") where IsMap(body)'
+          - 'replace_all_patterns(body, "value", "(?i)(^|[^A-Za-z0-9_.-])([A-Za-z0-9_.-]*token[ \\t]*[:=][ \\t]*)([^\\s\\\"''\\\\,;&}\\]\\[]*[^0-9.eE+\\s\\\"''\\\\,;&}\\]\\[-][^\\s\\\"''\\\\,;&}\\]]*)", "$${1}$${2}[REDACTED]") where IsMap(body)'
+          - 'replace_all_patterns(body, "value", "(?is)^.*(?:^|[^A-Za-z0-9_.-])\\\\*[\"''](?:(?:[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|credentials?|authorization|cookie)|(?:[A-Za-z0-9_.-]*[._-])?pass))\\\\*[\"''](?:\\s|\\\\+[nrt])*:(?:\\s|\\\\+[nrt])*[{\\[].*$", "[REDACTED]") where IsMap(body)'
+          - 'set(cache["wrap"], {}) where IsMap(body) or IsList(body)'
+          - 'set(cache["wrap"]["v"], body) where cache["wrap"] != nil'
+          - 'stringify_all(cache["wrap"]) where cache["wrap"] != nil'
+          - 'set(cache["worig"], cache["wrap"]["v"]) where cache["wrap"] != nil'
+          - 'replace_all_patterns(cache["wrap"], "value", "(?s)(-----BEGIN[A-Z ]*PRIVATE KEY-----(?:.*?-----END[A-Z ]*PRIVATE KEY-----|.*)|\\bsk-ant-[A-Za-z0-9_-]{16,}|\\bsk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{20,}|\\b(?:pk|sk)-lf-[A-Za-z0-9-]{8,}|\\b[sr]k_(?:live|test)_[A-Za-z0-9]{16,}|\\bgh[pousr]_[A-Za-z0-9]{36,}|\\bgithub_pat_[A-Za-z0-9_]{22,}|\\bxox[abposr]-[A-Za-z0-9-]{10,}|\\b(?:AKIA|ASIA)[A-Z0-9]{16}|\\bAIza[0-9A-Za-z_-]{35}|\\beyJ[A-Za-z0-9_-]{10,}[.]eyJ[A-Za-z0-9_-]{10,}[.][A-Za-z0-9_-]{10,}|\\btskey-[A-Za-z0-9-]{10,}|\\bre_[A-Za-z0-9_]{16,}|\\bsbp_[A-Za-z0-9]{20,}|\\bnpm_[A-Za-z0-9]{36,}|\\bGOCSPX-[A-Za-z0-9_-]{20,}|\\bya29[.][A-Za-z0-9_-]{10,}|\\b1//0[A-Za-z0-9_-]{30,}|\\bATATT[A-Za-z0-9_=-]{20,}|\\bAGE-SECRET-KEY-1[QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L]{58}|\\bglpat-[A-Za-z0-9_.-]{20,}|\\bhf_[A-Za-z]{34}\\b|(?i:\\b(?:Bearer|Basic|Digest)[ \\t]+[A-Za-z0-9._~+/=-]{8,}))", "[REDACTED]") where cache["wrap"] != nil'
+          - 'replace_all_patterns(cache["wrap"], "value", "(?i)\\b([a-z][a-z0-9+.-]*://[^/\\s:@\\\"''\\\\]+:)([^/\\s@\\\"''\\\\]+)(@)", "$${1}[REDACTED]$${3}") where cache["wrap"] != nil'
+          - 'replace_all_patterns(cache["wrap"], "value", "(?i)(--[a-z0-9-]*(?:password|passwd|passphrase|secret|token|api-?key)[ =])([^\\s\\\"''\\\\-][^\\s\\\"''\\\\]*)", "$${1}[REDACTED]") where cache["wrap"] != nil'
+          - 'replace_all_patterns(cache["wrap"], "value", "(?i)(^|[^A-Za-z0-9_.-])(\"(?:(?:[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|credentials?|authorization|cookie)|(?:[A-Za-z0-9_.-]*[._-])?pass)|[A-Za-z0-9_.-]*token)\"[ \\t]*:[ \\t]*\")((?:[^\"\\\\]|\\\\.)*)(\")", "$${1}$${2}[REDACTED]$${4}") where cache["wrap"] != nil'
+          - 'replace_all_patterns(cache["wrap"], "value", "(?i)(^|[^A-Za-z0-9_.-])(\"(?:[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|credentials?|authorization|cookie)|(?:[A-Za-z0-9_.-]*[._-])?pass)\"[ \\t]*:[ \\t]*)(-?[0-9][0-9.eE+-]*|\\{(?:[^{}\\\"]|\"(?:[^\"\\\\]|\\\\.)*\")*\\}|\\[(?:[^\\[\\]\\\"]|\"(?:[^\"\\\\]|\\\\.)*\")*\\])", "$${1}$${2}\"[REDACTED]\"") where cache["wrap"] != nil'
+          - 'replace_all_patterns(cache["wrap"], "value", "(?i)(^|[^A-Za-z0-9_.-])(''(?:(?:[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|credentials?|authorization|cookie)|(?:[A-Za-z0-9_.-]*[._-])?pass)|[A-Za-z0-9_.-]*token)''[ \\t]*:[ \\t]*'')((?:[^''\\\\]|\\\\.)*)('')", "$${1}$${2}[REDACTED]$${4}") where cache["wrap"] != nil'
+          - 'replace_all_patterns(cache["wrap"], "value", "(?i)(^|[^A-Za-z0-9_.-])(\\\\\"(?:(?:[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|credentials?|authorization|cookie)|(?:[A-Za-z0-9_.-]*[._-])?pass)|[A-Za-z0-9_.-]*token)\\\\\"[ \\t]*:[ \\t]*\\\\\")((?:[^\"\\\\]|\\\\\\\\(?:\\\\\"|\\\\\\\\|[^\"\\\\]))*)(\\\\\")", "$${1}$${2}[REDACTED]$${4}") where cache["wrap"] != nil'
+          - 'replace_all_patterns(cache["wrap"], "value", "(?i)(^|[^A-Za-z0-9_.-])(\\\\\\\\\\\\\"(?:(?:[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|credentials?|authorization|cookie)|(?:[A-Za-z0-9_.-]*[._-])?pass)|[A-Za-z0-9_.-]*token)\\\\\\\\\\\\\"[ \\t]*:[ \\t]*\\\\\\\\\\\\\")((?:[^\"\\\\]|\\\\\\\\\\\\\\\\\\\\\\\\\\\\\"|\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\|\\\\\\\\\\\\\\\\[^\"\\\\]|\\\\\\\\[^\"\\\\])*)(\\\\\\\\\\\\\")", "$${1}$${2}[REDACTED]$${4}") where cache["wrap"] != nil'
+          - 'replace_all_patterns(cache["wrap"], "value", "(?i)(^|[^A-Za-z0-9_.-])((?:(?:[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|credentials?|authorization|cookie)|(?:[A-Za-z0-9_.-]*[._-])?pass)|[A-Za-z0-9_.-]*token)[ \\t]*[:=][ \\t]*\")((?:[^\"\\\\]|\\\\.)*)(\")", "$${1}$${2}[REDACTED]$${4}") where cache["wrap"] != nil'
+          - 'replace_all_patterns(cache["wrap"], "value", "(?i)(^|[^A-Za-z0-9_.-])((?:(?:[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|credentials?|authorization|cookie)|(?:[A-Za-z0-9_.-]*[._-])?pass)|[A-Za-z0-9_.-]*token)[ \\t]*[:=][ \\t]*\\\\\")([^\"\\\\]*)(\\\\\")", "$${1}$${2}[REDACTED]$${4}") where cache["wrap"] != nil'
+          - 'replace_all_patterns(cache["wrap"], "value", "(?i)(^|[^A-Za-z0-9_.-])((?:(?:[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|credentials?|authorization|cookie)|(?:[A-Za-z0-9_.-]*[._-])?pass)|[A-Za-z0-9_.-]*token)[ \\t]*[:=][ \\t]*'')([^'']*)('')", "$${1}$${2}[REDACTED]$${4}") where cache["wrap"] != nil'
+          - 'replace_all_patterns(cache["wrap"], "value", "(?i)(^|[^A-Za-z0-9_.-])((?:[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|credentials?|authorization|cookie)|(?:[A-Za-z0-9_.-]*[._-])?pass)[ \\t]*[:=](?:[ \\t]*|[ \\t]*\\r?\\n[ \\t]+))([^\\s\\\"''\\\\,;&}\\]\\[][^\\s\\\"''\\\\,;&}\\]]*)", "$${1}$${2}[REDACTED]") where cache["wrap"] != nil'
+          - 'replace_all_patterns(cache["wrap"], "value", "(?i)(^|[^A-Za-z0-9_.-])([A-Za-z0-9_.-]*token[ \\t]*[:=][ \\t]*)([^\\s\\\"''\\\\,;&}\\]\\[]*[^0-9.eE+\\s\\\"''\\\\,;&}\\]\\[-][^\\s\\\"''\\\\,;&}\\]]*)", "$${1}$${2}[REDACTED]") where cache["wrap"] != nil'
+          - 'replace_all_patterns(cache["wrap"], "value", "(?is)^.*(?:^|[^A-Za-z0-9_.-])\\\\*[\"''](?:(?:[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|credentials?|authorization|cookie)|(?:[A-Za-z0-9_.-]*[._-])?pass))\\\\*[\"''](?:\\s|\\\\+[nrt])*:(?:\\s|\\\\+[nrt])*[{\\[].*$", "[REDACTED]") where cache["wrap"] != nil'
+          - 'set(body, cache["wrap"]["v"]) where cache["wrap"] != nil and cache["wrap"]["v"] != cache["worig"]'
+    metric_statements:
+      - context: resource
+        statements:
+          - *attr0
+          - *attr1
+          - *attr2
+          - *attr3
+          - *attr4
+          - *attr5
+          - *attr6
+          - *attr7
+          - *attr8
+          - *attr9
+          - *attr10
+          - *attr11
+          - *attr12
+          - *attr12x
+          - *attr13
+          - *attr14
+          - *attr15
+          - *attr16
+          - *attr17
+          - *attr18
+          - *attr19
+          - *attr20
+          - *attr21
+          - *attr22
+          - *attr23
+          - *attr24
+          - *attr25
+          - *attr26
+          - *attr27
+          - *attr28
+          - *attr28x
+          - *attr29
+      - context: scope
+        statements:
+          - *attr0
+          - *attr1
+          - *attr2
+          - *attr3
+          - *attr4
+          - *attr5
+          - *attr6
+          - *attr7
+          - *attr8
+          - *attr9
+          - *attr10
+          - *attr11
+          - *attr12
+          - *attr12x
+          - *attr13
+          - *attr14
+          - *attr15
+          - *attr16
+          - *attr17
+          - *attr18
+          - *attr19
+          - *attr20
+          - *attr21
+          - *attr22
+          - *attr23
+          - *attr24
+          - *attr25
+          - *attr26
+          - *attr27
+          - *attr28
+          - *attr28x
+          - *attr29
+      - context: datapoint
+        statements:
+          - *attr0
+          - *attr1
+          - *attr2
+          - *attr3
+          - *attr4
+          - *attr5
+          - *attr6
+          - *attr7
+          - *attr8
+          - *attr9
+          - *attr10
+          - *attr11
+          - *attr12
+          - *attr12x
+          - *attr13
+          - *attr14
+          - *attr15
+          - *attr16
+          - *attr17
+          - *attr18
+          - *attr19
+          - *attr20
+          - *attr21
+          - *attr22
+          - *attr23
+          - *attr24
+          - *attr25
+          - *attr26
+          - *attr27
+          - *attr28
+          - *attr28x
+          - *attr29
+  redaction/keys:
+    allow_all_keys: true
+    redact_all_types: true
+    summary: silent
+    blocked_key_patterns:
+      - '(?i)^(?:.*(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|credentials?|authorization|cookie|token)|(?:.*[._-])?pass)$'
+    ignored_key_patterns:
+      - '(?i)per[._-]?token$'
+    blocked_values:
+      - '(?s)(-----BEGIN[A-Z ]*PRIVATE KEY-----(?:.*?-----END[A-Z ]*PRIVATE KEY-----|.*)|\bsk-ant-[A-Za-z0-9_-]{16,}|\bsk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{20,}|\b(?:pk|sk)-lf-[A-Za-z0-9-]{8,}|\b[sr]k_(?:live|test)_[A-Za-z0-9]{16,}|\bgh[pousr]_[A-Za-z0-9]{36,}|\bgithub_pat_[A-Za-z0-9_]{22,}|\bxox[abposr]-[A-Za-z0-9-]{10,}|\b(?:AKIA|ASIA)[A-Z0-9]{16}|\bAIza[0-9A-Za-z_-]{35}|\beyJ[A-Za-z0-9_-]{10,}[.]eyJ[A-Za-z0-9_-]{10,}[.][A-Za-z0-9_-]{10,}|\btskey-[A-Za-z0-9-]{10,}|\bre_[A-Za-z0-9_]{16,}|\bsbp_[A-Za-z0-9]{20,}|\bnpm_[A-Za-z0-9]{36,}|\bGOCSPX-[A-Za-z0-9_-]{20,}|\bya29[.][A-Za-z0-9_-]{10,}|\b1//0[A-Za-z0-9_-]{30,}|\bATATT[A-Za-z0-9_=-]{20,}|\bAGE-SECRET-KEY-1[QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L]{58}|\bglpat-[A-Za-z0-9_.-]{20,}|\bhf_[A-Za-z]{34}\b|(?i:\b(?:Bearer|Basic|Digest)[ \t]+[A-Za-z0-9._~+/=-]{8,}))'
+  transform/redact_marker:
+    error_mode: propagate
+    trace_statements:
+      - context: resource
+        statements:
+          - 'replace_all_patterns(attributes, "value", "^[*]{4}$", "[REDACTED]")'
+      - context: scope
+        statements:
+          - 'replace_all_patterns(attributes, "value", "^[*]{4}$", "[REDACTED]")'
+      - context: span
+        statements:
+          - 'replace_all_patterns(attributes, "value", "^[*]{4}$", "[REDACTED]")'
+      - context: spanevent
+        statements:
+          - 'replace_all_patterns(attributes, "value", "^[*]{4}$", "[REDACTED]")'
+    log_statements:
+      - context: resource
+        statements:
+          - 'replace_all_patterns(attributes, "value", "^[*]{4}$", "[REDACTED]")'
+      - context: scope
+        statements:
+          - 'replace_all_patterns(attributes, "value", "^[*]{4}$", "[REDACTED]")'
+      - context: log
+        statements:
+          - 'replace_all_patterns(attributes, "value", "^[*]{4}$", "[REDACTED]")'
+          - 'replace_pattern(body, "^[*]{4}$", "[REDACTED]") where IsString(body)'
+    metric_statements:
+      - context: resource
+        statements:
+          - 'replace_all_patterns(attributes, "value", "^[*]{4}$", "[REDACTED]")'
+      - context: scope
+        statements:
+          - 'replace_all_patterns(attributes, "value", "^[*]{4}$", "[REDACTED]")'
+      - context: datapoint
+        statements:
+          - 'replace_all_patterns(attributes, "value", "^[*]{4}$", "[REDACTED]")'

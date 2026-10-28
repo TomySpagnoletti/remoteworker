@@ -1,0 +1,9 @@
+[Unit]
+Description=Scrub the btrfs pool on the first Saturday of the month after the 1st, 03:30
+
+[Timer]
+OnCalendar=Sat *-*-02..08 03:30:00
+Unit=worker-scrub.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,443 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  echo "usage: signoz-purge project <name> | signoz-purge late [<name>...] | signoz-purge stale --list|--purge <kept host>... | signoz-purge rewrite <database.table>... | signoz-purge serve" >&2
+  exit 2
+}
+
+PROJECT_NAME='^[A-Za-z][A-Za-z0-9-]{0,62}$'
+TELEMETRY_VALUE='^[A-Za-z0-9:._-]+$'
+RESERVED_PROJECTS=(admin template remoteworker default)
+LOCK_DIR=/run/signoz-purge
+LOCK=$LOCK_DIR/lock
+REQUEST_SECONDS=10
+LOCK_WAIT_SECONDS=900
+STOP_WAIT_SECONDS=60
+PASSES=3
+SETTLE_SECONDS=30
+RECLAIM_SECONDS=300
+PENDING=/var/lib/signoz-purge/pending
+HELPER_PREFIX=signoz_metrics.purge_
+# the first signoz_meter flush after a deletion still carries the purged project's last data (docs/admin.md section 11)
+DAY_SECONDS=86400
+INCUS_CLIENT=/etc/signoz-purge/incus-client
+INCUS_ENV=$INCUS_CLIENT/incus.env
+
+# one ClickHouse replica: a delete driven by a subquery cannot diverge between replicas
+CH=(/usr/local/sbin/signoz-sql --max_memory_usage=1000000000 --max_threads=2 --lightweight_deletes_sync=2 --allow_nondeterministic_mutations=1)
+ch() { "${CH[@]}" "$@" </dev/null; }
+TIMEOUT_EXCEEDED=159
+CLIENT_MARGIN_SECONDS=2
+KILL_GRACE_SECONDS=1
+CANCEL_SECONDS=4
+CALL_RESERVE_SECONDS=$((CLIENT_MARGIN_SECONDS + CANCEL_SECONDS + 2 * KILL_GRACE_SECONDS))
+NO_TIME_LEFT=123
+# the deadline is a true bound: the server's max_execution_time decides it (client exit TIMEOUT_EXCEEDED), and the reserve holds the client timeout that catches a hung client, the KILL QUERY of its query left running in ClickHouse, and their kill graces
+ch_by() {
+  local deadline=$1 limit id status=0
+  shift
+  limit=$((deadline - SECONDS - CALL_RESERVE_SECONDS))
+  [ "$limit" -gt 0 ] || return "$NO_TIME_LEFT"
+  id=signoz-purge-$$-${EPOCHREALTIME/./}-$RANDOM
+  timeout -k "$KILL_GRACE_SECONDS" $((limit + CLIENT_MARGIN_SECONDS)) "${CH[@]}" --query_id="$id" --max_execution_time="$limit" "$@" </dev/null || status=$?
+  [ "$status" != "$TIMEOUT_EXCEEDED" ] || return 124
+  if [ "$status" = 124 ] || [ "$status" = 137 ]; then
+    timeout -k "$KILL_GRACE_SECONDS" "$CANCEL_SECONDS" "${CH[@]}" -q "KILL QUERY WHERE query_id = '$id' SYNC FORMAT Null" </dev/null || echo "signoz-purge: query $id not killed in ClickHouse within ${CANCEL_SECONDS} s, see system.processes" >&2
+    return 124
+  fi
+  return "$status"
+}
+within() { [ "$1" = 124 ] || [ "$1" = "$NO_TIME_LEFT" ] && echo "not done within RECLAIM_SECONDS (${RECLAIM_SECONDS} s)" || echo "failed (ClickHouse error above)"; }
+
+literal() {
+  local items=() value
+  for value in "$@"; do
+    [[ $value =~ $TELEMETRY_VALUE ]] || { echo "signoz-purge: refusing value '$value'" >&2; exit 2; }
+    items+=("'$value'")
+  done
+  local IFS=,
+  echo "[${items[*]}]"
+}
+
+match() {
+  if [ "$mode" = stale ]; then echo "($1 NOT IN {hosts:Array(String)} AND $2 NOT IN {services:Array(String)})"
+  else echo "($1 IN {hosts:Array(String)} OR $2 IN {services:Array(String)})"; fi
+}
+
+named() {
+  local op=IN
+  [ "$mode" != stale ] || op="NOT IN"
+  echo "(($1 = 'host.name' AND $2 $op {hosts:Array(String)}) OR ($1 = 'service.name' AND $2 $op {services:Array(String)}))"
+}
+
+served() {
+  local op=IN
+  [ "$mode" != stale ] || op="NOT IN"
+  echo "($1 $op {services:Array(String)})"
+}
+
+json() { echo "JSONExtractString(labels, '$1')"; }
+
+PAIRS="SELECT $(json host.name) AS h, $(json service.name) AS s FROM signoz_metrics.time_series_v4
+  UNION ALL SELECT $(json host.name), $(json service.name) FROM signoz_logs.logs_v2_resource
+  UNION ALL SELECT $(json host.name), $(json service.name) FROM signoz_traces.traces_v3_resource
+  UNION ALL SELECT $(json host.name), $(json service.name) FROM signoz_meter.samples
+  UNION ALL SELECT $(json host.name), $(json service.name) FROM signoz_meter.samples_agg_1d
+  UNION ALL SELECT $(json host.name), $(json service.name) FROM signoz_metrics.time_series_v4_1week
+  UNION ALL SELECT resource_attributes['host.name'], resource_attributes['service.name'] FROM signoz_metadata.attributes_metadata"
+
+[ $# -ge 1 ] || usage
+mode=$1
+shift
+if [ "$mode" = serve ]; then
+  [ $# -eq 0 ] || usage
+  refuse() {
+    echo "signoz-purge: $1" >&2
+    echo "signoz-purge: $1"
+    echo "signoz-purge-status 2"
+    # unread input on close resets the connection and drops this answer on the client side
+    for _ in {1..16}; do IFS= read -r -N 4096 -t 0.2 _ || break; done
+    exit 0
+  }
+  # bash read drops NUL bytes silently: read the request byte by byte with dd and check each byte
+  status=0
+  bytes=$(timeout "$REQUEST_SECONDS" bash -c 'for _ in {1..64}; do byte=$(dd bs=1 count=1 status=none | od -An -tx1 | tr -d " \n"); [ -n "$byte" ] || exit 1; echo "$byte"; [ "$byte" != 0a ] || exit 0; done; exit 3') || status=$?
+  case $status in
+    0) ;;
+    3) refuse "request longer than a project name" ;;
+    *) refuse "no complete request line within ${REQUEST_SECONDS} s" ;;
+  esac
+  request=
+  for byte in $bytes; do
+    case $byte in
+      0a) break ;;
+      00) refuse "NUL byte in the request" ;;
+      *) request+=$(printf "\\x$byte") ;;
+    esac
+  done
+  [ -z "$(timeout 0.2 dd bs=1 count=1 status=none | od -An -tx1)" ] || refuse "data after the request line"
+  printf 'request %q\n' "$request" >&2
+  # a closed client fails writes with EPIPE, so the purge exits through its cleanup instead of dying mid-run
+  trap '' PIPE
+  status=0
+  "$0" project "$request" 2>&1 || status=$?
+  printf 'request %q exited %s\n' "$request" "$status" >&2
+  echo "signoz-purge-status $status"
+  exit 0
+fi
+
+# INCUS_ENV holds one plain KEY=value line per key (docs/admin.md section 9): anything else is refused, never guessed
+env_value() {
+  local lines value
+  lines=$(grep -E "^[[:space:]]*(export[[:space:]]+)?$1[[:space:]]*=" "$INCUS_ENV") || { echo "signoz-purge: $1 missing from $INCUS_ENV" >&2; return 1; }
+  [ "$(printf '%s\n' "$lines" | grep -c .)" = 1 ] || { echo "signoz-purge: $1 set more than once in $INCUS_ENV" >&2; return 1; }
+  value=${lines#"$1="}
+  [ "$value" != "$lines" ] && [ -n "$value" ] && [[ ! $value =~ [\"\'[:space:]] ]] || { echo "signoz-purge: $1 in $INCUS_ENV is not a plain KEY=value line" >&2; return 1; }
+  printf '%s' "$value"
+}
+
+# the admin UI's Incus client (restricted to project projects), from the root copy INCUS_CLIENT, never from a path adminui writes: 200 the name exists, 404 it does not, anything else is an error
+recreated() {
+  local url server ca=$INCUS_CLIENT/server.crt cert=$INCUS_CLIENT/client.crt key=$INCUS_CLIENT/client.key code
+  url=$(env_value INCUS_URL) && server=$(env_value INCUS_SERVER_NAME) || { echo "signoz-purge: cannot tell whether $1 exists again" >&2; return 2; }
+  [[ $url =~ ^https://([0-9.]+):([0-9]+)$ ]] || { echo "signoz-purge: INCUS_URL $url is not https://<address>:<port>" >&2; return 2; }
+  code=$(curl -sS --max-time 20 -o /dev/null -w '%{http_code}' --resolve "$server:${BASH_REMATCH[2]}:${BASH_REMATCH[1]}" --cacert "$ca" --cert "$cert" --key "$key" "https://$server:${BASH_REMATCH[2]}/1.0/instances/$1?project=projects") || { echo "signoz-purge: Incus unreachable, cannot tell whether $1 exists again" >&2; return 2; }
+  case $code in
+    200) return 0 ;;
+    404) return 1 ;;
+    *) echo "signoz-purge: Incus answered $code for $1, cannot tell whether it exists again" >&2; return 2 ;;
+  esac
+}
+
+project_name() {
+  local lowered reserved
+  [[ $1 =~ $PROJECT_NAME ]] || usage
+  lowered=$(printf %s "$1" | tr '[:upper:]' '[:lower:]')
+  for reserved in "${RESERVED_PROJECTS[@]}"; do
+    [ "$lowered" != "$reserved" ] || { echo "signoz-purge: refusing the reserved name $1" >&2; exit 2; }
+  done
+}
+case $mode in
+  project)
+    [ $# -eq 1 ] || usage
+    project_name "$1"
+    hosts=("$1")
+    services=("project:$1" "project:$1:claude" "project:$1:codex")
+    ;;
+  project-late)
+    [ $# -eq 2 ] && [[ $2 =~ ^[0-9]+$ ]] || usage
+    project_name "$1"
+    hosts=("$1")
+    services=("project:$1" "project:$1:claude" "project:$1:codex")
+    purged_at=$2
+    ;;
+  late)
+    install -d -m 700 "$PENDING"
+    status=0
+    if [ $# -gt 0 ]; then entries=("${@/#/$PENDING/}"); else entries=("$PENDING"/*); fi
+    flushed=
+    for entry in "${entries[@]}"; do
+      [ -e "$entry" ] || continue
+      name=${entry##*/}
+      if ! [[ $name =~ $PROJECT_NAME ]] || ! purged_at=$(cat "$entry") || ! [[ $purged_at =~ ^[0-9]+$ ]] || [ "$purged_at" -gt "$(date +%s)" ]; then
+        echo "signoz-purge: malformed pending entry $entry" >&2
+        status=1
+        continue
+      fi
+      if [ -z "$flushed" ]; then
+        flushed=$(ch -q "SELECT max(unix_milli) FROM signoz_meter.samples") && [[ $flushed =~ ^[0-9]+$ ]] || { echo "signoz-purge: latest meter flush unreadable: $flushed" >&2; exit 1; }
+      fi
+      [ "$flushed" -gt $((purged_at * 1000)) ] || continue
+      "$0" project-late "$name" "$purged_at" || status=1
+    done
+    exit "$status"
+    ;;
+  stale)
+    [ $# -ge 2 ] && [[ $1 =~ ^--(list|purge)$ ]] || usage
+    action=$1
+    shift
+    hosts=("$@")
+    ;;
+  rewrite)
+    [ $# -ge 1 ] || usage
+    for table in "$@"; do [[ $table =~ ^signoz_[a-z_]+\.[a-z0-9_]+$ ]] || usage; done
+    rewritten=("$@")
+    ;;
+  *) usage ;;
+esac
+
+install -d -m 700 "$LOCK_DIR"
+exec 9>"$LOCK"
+flock -n 9 || { echo "signoz-purge: waiting for another purge"; flock -w "$LOCK_WAIT_SECONDS" 9; } || { echo "signoz-purge: another purge still holds $LOCK after ${LOCK_WAIT_SECONDS} s" >&2; exit 1; }
+echo "signoz-purge: lock taken"
+
+mask_table='' mask_partition='' mask_since='' mask_id=''
+mask_lookup() { ch_by "$1" -q "SELECT mutation_id FROM system.mutations WHERE database = '${mask_table%%.*}' AND table = '${mask_table#*.}' AND create_time >= '$mask_since' AND position(command, 'APPLY DELETED MASK') > 0 AND position(command, '''$mask_partition''') > 0 ORDER BY mutation_id DESC LIMIT 1"; }
+kill_rewrite() {
+  local deadline=$1 lookup=$((SECONDS + 15)) status where
+  [ -n "$mask_table" ] && [ -n "$mask_since" ] || return 0
+  while [ -z "$mask_id" ] && [ "$SECONDS" -lt "$lookup" ]; do
+    status=0
+    mask_id=$(mask_lookup $((lookup + CALL_RESERVE_SECONDS < deadline ? lookup + CALL_RESERVE_SECONDS : deadline))) || { status=$?; mask_id=''; }
+    [ "$status" != "$NO_TIME_LEFT" ] || break
+    [ -n "$mask_id" ] || sleep 1
+  done
+  [ -n "$mask_id" ] || { echo "signoz-purge: no rewrite mutation of $mask_table partition $mask_partition found in system.mutations to kill (the submission was rejected or never registered)" >&2; return 1; }
+  where="database = '${mask_table%%.*}' AND table = '${mask_table#*.}' AND mutation_id = '$mask_id'"
+  ch_by "$deadline" -q "KILL MUTATION WHERE $where SYNC FORMAT Null" && [ "$(ch_by "$deadline" -q "SELECT count() FROM system.mutations WHERE $where AND NOT is_done")" = 0 ] || { echo "signoz-purge: rewrite mutation $mask_id of $mask_table not killed within ${STOP_WAIT_SECONDS} s, see system.mutations" >&2; return 1; }
+  mask_table='' mask_partition='' mask_since='' mask_id=''
+}
+# a lightweight delete only masks rows: the parts keep their bytes until rewritten, so every masked part of a purged table is rewritten now, the replaced parts leaving the disk after old_parts_lifetime
+reclaim() {
+  local deadline=$((SECONDS + RECLAIM_SECONDS)) table partitions partition started state finished reason status left="rows purged, their disk space comes back with the rewrite of the next purge"
+  for table in "$@"; do
+    status=0
+    partitions=$(ch_by "$deadline" -q "SELECT DISTINCT partition_id FROM system.parts WHERE database = '${table%%.*}' AND table = '${table#*.}' AND active AND has_lightweight_delete FORMAT TSV") || status=$?
+    [ "$status" = 0 ] || { echo "signoz-purge: reading the masked parts of $table $(within "$status"); $left" >&2; return 1; }
+    for partition in $partitions; do
+      [[ $partition =~ ^[A-Za-z0-9_-]+$ ]] || { echo "signoz-purge: unexpected partition id '$partition' in $table" >&2; return 1; }
+      [ "$SECONDS" -lt "$deadline" ] || { echo "signoz-purge: RECLAIM_SECONDS (${RECLAIM_SECONDS} s) spent before the rewrite of $table partition $partition; $left" >&2; return 1; }
+      started=${EPOCHREALTIME/./}
+      mask_table=$table mask_partition=$partition mask_since='' mask_id=''
+      status=0
+      mask_since=$(ch_by "$deadline" -q "SELECT now()") || status=$?
+      [ "$status" != 0 ] || ch_by "$deadline" --mutations_sync=0 -q "ALTER TABLE $table APPLY DELETED MASK IN PARTITION ID '$partition'" || status=$?
+      if [ "$status" != 0 ]; then
+        [ "$status" != "$NO_TIME_LEFT" ] || mask_table=''
+        echo "signoz-purge: submission of the rewrite of $table partition $partition $(within "$status"); $left" >&2
+        return 1
+      fi
+      until status=0; mask_id=$(mask_lookup "$deadline") || status=$?; [ -n "$mask_id" ]; do
+        [ "$status" != "$NO_TIME_LEFT" ] && [ "$SECONDS" -lt "$deadline" ] || { echo "signoz-purge: mutation of the rewrite of $table partition $partition not seen in system.mutations within RECLAIM_SECONDS (${RECLAIM_SECONDS} s); $left" >&2; return 1; }
+        sleep 1
+      done
+      while :; do
+        finished='' reason='' status=0
+        state=$(ch_by "$deadline" -q "SELECT is_done, latest_fail_reason FROM system.mutations WHERE database = '${table%%.*}' AND table = '${table#*.}' AND mutation_id = '$mask_id' FORMAT TSV") || status=$?
+        [ "$status" != 0 ] || IFS=$'\t' read -r finished reason <<<"$state"
+        [ "$finished" != 1 ] || break
+        [ -z "$reason" ] || { echo "signoz-purge: rewrite of $table partition $partition failed, mutation $mask_id killed: $reason; $left" >&2; return 1; }
+        if [ "$status" = "$NO_TIME_LEFT" ] || [ "$SECONDS" -ge "$deadline" ]; then
+          if [ "$status" = 0 ] || [ "$status" = 124 ] || [ "$status" = "$NO_TIME_LEFT" ]; then echo "signoz-purge: $table partition $partition not rewritten within RECLAIM_SECONDS (${RECLAIM_SECONDS} s), mutation $mask_id killed; $left" >&2
+          else echo "signoz-purge: state of the rewrite mutation $mask_id of $table unreadable (ClickHouse error above), mutation killed; $left" >&2; fi
+          return 1
+        fi
+        sleep 1
+      done
+      mask_table='' mask_partition='' mask_since='' mask_id=''
+      echo "APPLY DELETED MASK $table $partition: $(((${EPOCHREALTIME/./} - started) / 1000)) ms"
+    done
+  done
+}
+if [ "$mode" = rewrite ]; then
+  for table in "${rewritten[@]}"; do
+    engine=$(ch_by $((SECONDS + RECLAIM_SECONDS)) -q "SELECT engine FROM system.tables WHERE database = '${table%%.*}' AND name = '${table#*.}'") || { echo "signoz-purge: engine of $table unreadable" >&2; exit 1; }
+    [[ $engine == *MergeTree ]] || { echo "signoz-purge: $table is not an existing MergeTree table (engine '${engine}')" >&2; exit 2; }
+  done
+  trap 'kill_rewrite $((SECONDS + STOP_WAIT_SECONDS))' EXIT
+  trap 'exit 143' TERM INT
+  reclaim "${rewritten[@]}" || exit 1
+  echo "signoz-purge: done"
+  exit 0
+fi
+
+hosts_literal=$(literal "${hosts[@]}")
+if [ "$mode" = stale ]; then
+  kept=$(ch --param_hosts="$hosts_literal" -q "SELECT DISTINCT s FROM ($PAIRS) WHERE h IN {hosts:Array(String)} AND s != '' ORDER BY s FORMAT TSV")
+  mapfile -t services <<<"$kept"
+  [ -n "$kept" ] || { echo "signoz-purge: no service seen on ${hosts[*]}" >&2; exit 1; }
+fi
+
+pending=$(ch -q "SELECT count() FROM system.mutations WHERE NOT is_done AND startsWith(database, 'signoz')")
+[ "$pending" = 0 ] || { echo "signoz-purge: $pending unfinished ClickHouse mutations on SigNoz tables (system.mutations), refusing to add more" >&2; exit 1; }
+
+services_literal=$(literal "${services[@]}")
+params=(--param_hosts="$hosts_literal" --param_services="$services_literal")
+run=signoz-purge-$(date +%s)-$$
+tag="notEmpty('$run')"
+labels=$(match "$(json host.name)" "$(json service.name)")
+collector="$(json __name__) = 'worker.collector.active' AND $(json service.name) = 'worker-metrics' AND $(json project) = 'projects' AND $(json instance) IN {hosts:Array(String)}"
+[ "$mode" = stale ] || labels="($labels OR ($collector))"
+resources=$(match "resources_string['host.name']" "resources_string['service.name']")
+purged=${HELPER_PREFIX}fingerprints_$$
+logged=${HELPER_PREFIX}logs_$$
+spanned=${HELPER_PREFIX}spans_$$
+valued=${HELPER_PREFIX}values_$$
+used=${HELPER_PREFIX}used_$$
+declare -A helpers=([$purged]="fingerprint UInt64" [$logged]="id String" [$spanned]="trace_id String, span_id String" [$valued]="source String, tag_type String, tag_key String, string_value String" [$used]="source String, tag_type String, tag_key String, string_value String")
+ours="startsWith(database, 'signoz') AND NOT is_done AND (position(command, '$run') > 0"
+for helper in "${!helpers[@]}"; do ours+=" OR position(command, '$helper') > 0"; done
+ours+=")"
+cleanup() {
+  set +e
+  local deadline=$((SECONDS + STOP_WAIT_SECONDS)) running
+  kill_rewrite "$deadline"
+  ch_by "$deadline" -q "KILL MUTATION WHERE $ours SYNC FORMAT Null"
+  while running=$(ch_by "$deadline" -q "SELECT count() FROM system.mutations WHERE $ours") && [ "$running" != 0 ] && [ $SECONDS -lt $deadline ]; do sleep 1; done
+  [ "${running:-1}" = 0 ] || echo "signoz-purge: mutations of $run still running after ${STOP_WAIT_SECONDS} s, see system.mutations" >&2
+  for helper in "${!helpers[@]}"; do ch_by "$deadline" -q "DROP TABLE IF EXISTS $helper" || echo "signoz-purge: helper table $helper not dropped within ${STOP_WAIT_SECONDS} s" >&2; done
+}
+trap cleanup EXIT
+trap 'exit 143' TERM INT
+for helper in "${!helpers[@]}"; do
+  ch -q "DROP TABLE IF EXISTS $helper"
+  ch -q "CREATE TABLE $helper (${helpers[$helper]}) ENGINE = MergeTree ORDER BY tuple()"
+done
+
+series="fingerprint IN (SELECT fingerprint FROM $purged)"
+logs="$resources AND id IN (SELECT id FROM $logged)"
+spans="$resources AND (trace_id, span_id) IN (SELECT trace_id, span_id FROM $spanned)"
+# a mutation refuses a UNION subquery: every value of a row comes out of one ARRAY JOIN
+values_of() {
+  local fields="arrayMap((k, v) -> ('tag', toString(k), v), mapKeys(attributes_string), mapValues(attributes_string)), arrayMap((k, v) -> ('resource', toString(k), v), mapKeys(resources_string), mapValues(resources_string))"
+  [ "$1" != signoz_traces.signoz_index_v3 ] || fields+=", [('spanfield', 'name', toString(name))]"
+  echo "SELECT t.1 AS tag_type, t.2 AS tag_key, t.3 AS string_value FROM $1 ARRAY JOIN arrayConcat($fields) AS t WHERE $2"
+}
+unshared() { echo "tag_data_type = 'string' AND (tag_type, tag_key, string_value) IN (SELECT tag_type, tag_key, string_value FROM $valued WHERE source = '$1') AND (tag_type, tag_key, string_value) NOT IN (SELECT tag_type, tag_key, string_value FROM $used WHERE source = '$1')"; }
+# one list drives the plan, the deletes and the final count; a row of a source table is deleted only once captured, and after what derives from it (trace summary, tag values), so an interrupted pass leaves nothing a rerun cannot find again
+statements=(
+  "signoz_traces.trace_summary|trace_id IN (SELECT trace_id FROM $spanned)"
+  "signoz_metrics.samples_v4|$series"
+  "signoz_metrics.samples_v4_agg_5m|$series"
+  "signoz_metrics.samples_v4_agg_30m|$series"
+  "signoz_metrics.exp_hist|$series"
+  "signoz_metrics.time_series_v4|$labels|$series"
+  "signoz_metrics.time_series_v4_6hrs|$labels|$series"
+  "signoz_metrics.time_series_v4_1day|$labels|$series"
+  "signoz_metrics.time_series_v4_1week|$labels|$series"
+  "signoz_metrics.metadata|$(named attr_name attr_string_value)"
+  "signoz_logs.tag_attributes_v2|$(unshared logs signoz_logs.logs_v2)"
+  "signoz_logs.logs_v2|$resources|$logs"
+  "signoz_logs.logs_v2_resource|$labels"
+  "signoz_logs.tag_attributes_v2|$(named tag_key string_value)"
+  "signoz_traces.tag_attributes_v2|$(unshared traces signoz_traces.signoz_index_v3)"
+  "signoz_traces.signoz_index_v3|$resources|$spans"
+  "signoz_traces.traces_v3_resource|$labels"
+  "signoz_traces.top_level_operations|$(served serviceName)"
+  "signoz_traces.tag_attributes_v2|$(named tag_key string_value)"
+  "signoz_meter.samples|$labels"
+  "signoz_meter.samples_agg_1d|$labels"
+  "signoz_metadata.attributes_metadata|$(match "resource_attributes['host.name']" "resource_attributes['service.name']")"
+)
+[ "$mode" = stale ] || statements+=(
+  "signoz_metrics.metadata|metric_name = 'worker.collector.active' AND attr_name = 'instance' AND attr_string_value IN {hosts:Array(String)}"
+  "signoz_metadata.attributes_metadata|resource_attributes['service.name'] = 'worker-metrics' AND attributes['project'] = 'projects' AND attributes['instance'] IN {hosts:Array(String)}"
+)
+if [ "$mode" = project-late ]; then
+  status=0
+  recreated "${hosts[0]}" || status=$?
+  [ "$status" != 2 ] || exit 1
+  if [ "$status" = 0 ]; then
+    echo "signoz-purge: ${hosts[0]} exists again, its meter row and day aggregate shared with the deleted project are kept"
+    statements=(
+      "signoz_meter.samples|$labels AND unix_milli <= $((purged_at * 1000))"
+      "signoz_meter.samples_agg_1d|$labels AND unix_milli < $((purged_at / DAY_SECONDS * DAY_SECONDS * 1000))"
+    )
+  else
+    statements=(
+      "signoz_meter.samples|$labels"
+      "signoz_meter.samples_agg_1d|$labels"
+    )
+  fi
+fi
+table_of() { echo "${1%%|*}"; }
+matching() { local rest=${1#*|}; echo "${rest%%|*}"; }
+deleted() { local rest=${1#*|}; [ "${rest#*|}" = "$rest" ] && echo "$rest" || echo "${rest%%|*} AND ${rest#*|}"; }
+capture() {
+  local table
+  for table in time_series_v4 time_series_v4_6hrs time_series_v4_1day time_series_v4_1week; do
+    ch "${params[@]}" -q "INSERT INTO $purged SELECT DISTINCT fingerprint FROM signoz_metrics.$table WHERE $labels"
+  done
+  ch "${params[@]}" -q "INSERT INTO $logged SELECT id FROM signoz_logs.logs_v2 WHERE $resources"
+  ch "${params[@]}" -q "INSERT INTO $spanned SELECT trace_id, span_id FROM signoz_traces.signoz_index_v3 WHERE $resources"
+  ch "${params[@]}" -q "INSERT INTO $valued SELECT 'logs', * FROM ($(values_of signoz_logs.logs_v2 "$logs"))"
+  ch "${params[@]}" -q "INSERT INTO $valued SELECT 'traces', * FROM ($(values_of signoz_traces.signoz_index_v3 "$spans"))"
+  # values still carried by a row the pass does not delete, read outside any mutation
+  ch "${params[@]}" -q "TRUNCATE TABLE $used"
+  ch "${params[@]}" -q "INSERT INTO $used SELECT DISTINCT 'logs', * FROM ($(values_of signoz_logs.logs_v2 "(t.1, t.2, t.3) IN (SELECT tag_type, tag_key, string_value FROM $valued WHERE source = 'logs') AND NOT ($logs)"))"
+  ch "${params[@]}" -q "INSERT INTO $used SELECT DISTINCT 'traces', * FROM ($(values_of signoz_traces.signoz_index_v3 "(t.1, t.2, t.3) IN (SELECT tag_type, tag_key, string_value FROM $valued WHERE source = 'traces') AND NOT ($spans)"))"
+}
+counts=()
+for statement in "${statements[@]}"; do
+  counts+=("(SELECT count() FROM $(table_of "$statement") WHERE $(matching "$statement"))")
+done
+remaining=$(IFS=+; echo "SELECT ${counts[*]}")
+
+if [ "$mode" = stale ]; then
+  echo "kept hosts: ${hosts[*]}"
+  echo "kept services: ${services[*]}"
+  echo "purged hosts and services:"
+  ch "${params[@]}" -q "SELECT DISTINCT h, s FROM ($PAIRS) WHERE $(match h s) ORDER BY h, s FORMAT TSV"
+  capture
+  echo "rows each delete would remove:"
+  for statement in "${statements[@]}"; do
+    printf '%s\t%s\n' "$(ch "${params[@]}" -q "SELECT count() FROM $(table_of "$statement") WHERE $(deleted "$statement")")" "$(table_of "$statement")"
+  done
+  [ "$action" = --purge ] || exit 0
+fi
+
+# a deleted host's last exports can still be in the SigNoz collector's batches: purge again until nothing matches
+for pass in $(seq "$PASSES"); do
+  [ "$mode" = stale ] && [ "$pass" = 1 ] || [ "$mode" = project-late ] || capture
+  # one delete at a time: ClickHouse runs every queued mutation at once, and twenty of them overrun the 5 GiB of the container
+  for statement in "${statements[@]}"; do
+    echo "DELETE FROM $(table_of "$statement")"
+    ch "${params[@]}" -q "DELETE FROM $(table_of "$statement") WHERE $(deleted "$statement") AND $tag"
+  done
+  left=$(ch "${params[@]}" -q "$remaining")
+  if [ "$left" = 0 ]; then
+    if [ "$mode" = project ]; then
+      install -d -m 700 "$PENDING"
+      date +%s >"$PENDING/.${hosts[0]}.new" && mv -f "$PENDING/.${hosts[0]}.new" "$PENDING/${hosts[0]}" || { echo "signoz-purge: late re-purge of ${hosts[0]} not recorded in $PENDING" >&2; exit 1; }
+    fi
+    mapfile -t purged_tables < <(for statement in "${statements[@]}"; do table_of "$statement"; done | sort -u)
+    reclaim "${purged_tables[@]}" || exit 1
+    [ "$mode" != project-late ] || [ "$(cat "$PENDING/${hosts[0]}" 2>/dev/null)" != "$purged_at" ] || rm -f "$PENDING/${hosts[0]}"
+    echo "signoz-purge: done"
+    exit 0
+  fi
+  [ "$pass" = "$PASSES" ] || { echo "signoz-purge: $left rows arrived during pass $pass, next pass in ${SETTLE_SECONDS} s"; sleep "$SETTLE_SECONDS"; }
+done
+echo "signoz-purge: $left rows still match after $PASSES passes" >&2
+exit 1

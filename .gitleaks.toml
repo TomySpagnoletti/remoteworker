@@ -1,0 +1,84 @@
+title = "RemoteWorker"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "tailscale-key"
+description = "Tailscale API access token, auth key, OAuth client secret, SCIM or webhook key"
+regex = '''\btskey-(?:api|auth|client|scim|webhook)-[A-Za-z0-9]{8,}-[A-Za-z0-9]{16,}'''
+keywords = ["tskey-"]
+
+[[rules]]
+id = "supabase-access-token"
+description = "Supabase personal access token"
+regex = '''\bsbp_[A-Za-z0-9]{40,}\b'''
+keywords = ["sbp_"]
+
+[[rules]]
+id = "google-oauth-client-secret"
+description = "Google OAuth client secret"
+regex = '''\bGOCSPX-[A-Za-z0-9_-]{28}'''
+keywords = ["gocspx-"]
+
+[[rules]]
+id = "langfuse-api-key"
+description = "Langfuse public or secret API key"
+regex = '''\b[ps]k-lf-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b'''
+keywords = ["pk-lf-", "sk-lf-"]
+
+[[rules]]
+id = "resend-api-key"
+description = "Resend API key"
+regex = '''\bre_[A-Za-z0-9_]{16,}'''
+entropy = 3.5
+keywords = ["re_"]
+
+[[rules]]
+id = "vercel-token"
+description = "Vercel personal, integration, app access, app refresh token or API key"
+regex = '''\bvc[piark]_[A-Za-z0-9]{24,}'''
+keywords = ["vcp_", "vci_", "vca_", "vcr_", "vck_"]
+
+[[rules]]
+id = "anthropic-oauth-token"
+description = "Claude Code OAuth token from claude setup-token"
+regex = '''\bsk-ant-oat01-[A-Za-z0-9_-]{80,}'''
+keywords = ["sk-ant-oat01-"]
+
+[[rules]]
+id = "argon2-hash"
+description = "Argon2 password hash, which keys the admin UI sessions, raw or with each $ escaped as in .env.local"
+regex = '''\\?\$argon2(?:id|i|d)\\?\$v=\d+\\?\$m=\d+,t=\d+,p=\d+\\?\$[A-Za-z0-9+/]{16,}\\?\$[A-Za-z0-9+/]{32,}'''
+keywords = ["$argon2"]
+
+[[allowlists]]
+description = "Public fingerprints of Google's Linux package signing key (Go archives, Chrome repository) and of the Composer installer key, pinned by the worker CLI"
+condition = "AND"
+paths = ['''(^|/)scripts/worker$''']
+regexes = [
+  '''^EB4C1BFD4F042F6DDDCCEC917721F63BD38B4796$''',
+  '''^d8f3e350437bf3b5342dbf046064ebd1f017ebc720955433194360a01cfd074f$''',
+]
+
+[[allowlists]]
+description = "Sample Sec-WebSocket-Key of RFC 6455 section 1.3, sent by the relay probes"
+condition = "AND"
+paths = ['''(^|/)docs/admin\.md$''', '''(^|/)scripts/worker-refresh$''', '''(^|/)scripts/happier-relay-test$''']
+regexes = ['''^dGhlIHNhbXBsZSBub25jZQ==$''']
+
+[[allowlists]]
+description = "Fake credentials of the test fixtures"
+condition = "AND"
+paths = ['''(^|/)admin-ui/tests/''', '''(^|/)scripts/worker-secret-test$''']
+regexes = [
+  '''^re_TestKey0123456789abcd$''',
+  '''^re_NewKey0123456789abcdef$''',
+  '''^ghp_classicTokenNotFineGrained0123456789$''',
+  '''^GOCSPX-0123456789abcdefghij$''',
+  '''^GOCSPX-g00gleS3cretValue_0123456789$''',
+  '''^sbp_0123456789abcdef0123456789abcdef01234567$''',
+  '''^Qm9vdHN0cmFwUGFpcmluZ0tleTAxMjM0NTY3ODlhYmNk$''',
+  '''^c2VjcmV0UGFpcmluZ1ZhbHVlMDEyMzQ1Njc4OWFiY2Rl$''',
+  '''^kE2eInvalidCNTRL$''',
+]

@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+set -uo pipefail
+. "$(dirname "$(readlink -f "$0")")/test-lib.sh"
+TW=/usr/local/sbin/worker-throwaway
+STATE=/var/lib/worker-throwaway
+BAD=t-AAAA
+config() { incus --project projects config get "$1" "$2" </dev/null; }
+exists() { [ -n "$(incus --project projects list "^$1\$" -f csv -c n </dev/null)" ]; }
+absent() { ! exists "$1"; }
+code() { "$@" >/dev/null 2>&1; echo $?; }
+purge_case() { ( eval "$(sed -n '/^langfuse_purge() {$/,/^}$/p' "$TW")"; incus() { head -c 1000000 /dev/zero | tr '\0' 9; head -c 1000000 /dev/zero | tr '\0' 9 >&2; }; langfuse_purge t-x 1000000000 2>"$1" | wc -c; wc -c <"$1"; rm -f "$1" ) | paste -sd' '; }
+check "the Langfuse purge reads at most 64 bytes of answer and 4096 of errors from admin" equals "$(purge_case "$(mktemp)")" "64 4096"
+
+sleep 900 &
+OWNER=$!
+DEAD=$($TW launch t-tw "$OWNER" --memory 1GiB) || { kill "$OWNER"; exit 1; }
+LIVE=$($TW launch t-tw $$) || { kill "$OWNER"; $TW drop "$DEAD"; exit 1; }
+cleanup() {
+  [ -z "${fake-}" ] || systemctl stop "$fake.timer" "$fake.service" 2>/dev/null
+  kill "$OWNER" 2>/dev/null
+  rm -f "$STATE/$BAD"
+  for name in "$DEAD" "$LIVE"; do
+    if exists "$name"; then
+      [ -n "$(config "$name" user.worker-throwaway)" ] || incus --project projects config set "$name" user.worker-throwaway "$MARK" </dev/null
+      $TW drop "$name" >/dev/null || miss "$name not dropped"
+    fi
+  done
+}
+trap cleanup EXIT
+MARK=$(config "$LIVE" user.worker-throwaway)
+
+check "usage error on unknown subcommand" equals "$(code $TW list)" 64
+check "drop refuses a name outside t-*" equals "$(code $TW drop template)" 64
+check "drop refuses a name it did not launch" equals "$(code $TW drop t-never-launched)" 1
+check "mark is boot id, owner pid, owner start, creation time" bash -c '[[ $1 =~ ^$2:$3:[0-9]+:$4$ ]]' _ "$(config "$DEAD" user.worker-throwaway)" "$(cat /proc/sys/kernel/random/boot_id)" "$OWNER" "$(cut -d' ' -f1 "$STATE/$DEAD")"
+check "state file: creation time and owner, no deletion time yet" bash -c '[[ $(cat "$1") =~ ^[0-9]+\ [0-9a-f-]+:$2:[0-9]+$ ]]' _ "$STATE/$DEAD" "$OWNER"
+check "worker-refresh skips the throwaway" equals "$(config "$DEAD" user.worker-refresh)" skip
+check "memory option applied" equals "$(config "$DEAD" limits.memory)" 1GiB
+check "default memory 4GiB" equals "$(config "$LIVE" limits.memory)" 4GiB
+check "container booted with otelcol and dev's session" incus --project projects exec "$LIVE" -- sh -c 'systemctl is-active --quiet otelcol-contrib && [ -d "/run/user/$(id -u dev)" ]'
+
+incus --project projects config unset "$LIVE" user.worker-throwaway </dev/null
+check "drop refuses an instance without mark" equals "$(code $TW drop "$LIVE")" 1
+check "unmarked instance kept" exists "$LIVE"
+incus --project projects config set "$LIVE" user.worker-throwaway "$MARK" </dev/null
+
+fakebin=$(mktemp -d) || exit 1
+printf '#!/bin/sh\ncase " $* " in *" ^%s\\$ "*) echo "Error: transient" >&2; exit 1 ;; esac\nexec %s "$@"\n' "$LIVE" "$(command -v incus)" >"$fakebin/incus"
+chmod 755 "$fakebin/incus"
+out=$(PATH=$fakebin:$PATH $TW sweep 2>&1)
+status=$?
+rm -rf "$fakebin"
+check "sweep: an Incus error on a live owner's throwaway is reported" sh -c '[ "$1" = 1 ] && printf "%s" "$2" | grep -q "cannot read whether $3 exists"' _ "$status" "$out" "$LIVE"
+check "sweep: that throwaway is kept" exists "$LIVE"
+
+kill "$OWNER"
+wait "$OWNER" 2>/dev/null
+: >"$STATE/$BAD"
+out=$($TW sweep 2>&1)
+status=$?
+check "sweep reports the invalid state entry" equals "$status" 1
+check "sweep drops the throwaway of a dead owner" grep -qx "dropped $DEAD" <<<"$out"
+check "dead owner's throwaway deleted" absent "$DEAD"
+check "sweep goes on after a failed drop" grep -qx "rechecked $DEAD" <<<"$out"
+check "sweep keeps the throwaway of a live owner" exists "$LIVE"
+check "recent state kept for the Langfuse recheck, with its deletion time" bash -c 'read -r created owner deleted <"$1" && [ "$deleted" -ge "$created" ]' _ "$STATE/$DEAD"
+rm "$STATE/$BAD"
+
+check "drop deletes and purges" $TW drop "$LIVE"
+fake=worker-throwaway-recheck-t$$
+systemd-run --quiet --unit="$fake" --on-active=1 sleep 60
+sleep 4
+check "a recheck timer whose sweep is running is active but not waiting (not counted as the next recheck)" sh -c '[ -n "$(systemctl list-units --type=timer --state=active --plain --no-legend "$1.timer")" ] && [ -z "$(systemctl list-units --type=timer --state=waiting --plain --no-legend "$1.timer")" ]' _ "$fake"
+systemctl stop "$fake.timer" "$fake.service" 2>/dev/null
+check "a Langfuse recheck sweep is scheduled while a state file waits" sh -c '[ -n "$(systemctl list-units --type=timer --state=active --plain --no-legend "worker-throwaway-recheck-*")" ]'
+check "dropped instance absent" absent "$LIVE"
+trap - EXIT
+cleanup
+finish_checks

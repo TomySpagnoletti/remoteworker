@@ -1,0 +1,378 @@
+#!/usr/bin/env python3
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import sys
+import unittest
+
+sys.dont_write_bytecode = True
+
+path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "worker-backup-helper")
+spec = importlib.util.spec_from_loader("helper", importlib.machinery.SourceFileLoader("helper", path))
+helper = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(helper)
+
+PROJECTS = [{"name": "default", "config": {"features.storage.volumes": "true"}}, {"name": "projects", "config": {"features.storage.volumes": "true"}}]
+ROOT = {"type": "disk", "pool": "incus", "path": "/"}
+
+
+def instance(project, name, **volumes):
+    devices = {"root": ROOT}
+    devices.update({dev: {"type": "disk", "pool": "incus", "source": src, "path": "/" + dev} for dev, src in volumes.items()})
+    return {"project": project, "name": name, "expanded_devices": devices}
+
+
+def snap(sid, *tags):
+    return {"id": sid, "tags": list(tags)}
+
+
+class Retention(unittest.TestCase):
+    snaps = [
+        snap("a1", "weekly", "run-20260901T010000Z"), snap("am", "weekly", "run-20260901T010000Z", "manifest"),
+        snap("b1", "weekly", "run-20260908T010000Z"), snap("bm", "weekly", "run-20260908T010000Z", "manifest"),
+        snap("c1", "weekly", "run-20260915T010000Z"), snap("cm", "weekly", "run-20260915T010000Z", "manifest"),
+        snap("d1", "weekly", "run-20260922T010000Z"),
+        snap("l1", "weekly"),
+        snap("x1", "weekly", "run-20260101T000000"), snap("xm", "weekly", "run-20990101T000000", "manifest"),
+    ]
+
+    def test_kept_are_the_last_committed_runs(self):
+        self.assertEqual(helper.kept(self.snaps, 2), [("run-20260908T010000Z", "bm"), ("run-20260915T010000Z", "cm")])
+        self.assertEqual(helper.kept([snap("d1", "weekly", "run-20260922T010000Z")], 2), [])
+
+    def test_forget_keeps_kept_manifests_and_what_they_reference(self):
+        manifests = {"bm": weekly_doc("run-20260908T010000Z", "b1"), "cm": weekly_doc("run-20260915T010000Z", "c1", "a1")}
+        self.assertEqual(helper.forget(self.snaps, manifests), ["am", "d1", "l1", "x1", "xm"])
+
+    def test_forget_refuses_a_manifest_with_a_missing_snapshot(self):
+        with self.assertRaises(helper.MessageError) as raised:
+            helper.forget(self.snaps, {"cm": weekly_doc("run-20260915T010000Z", "c1", "gone")})
+        self.assertEqual(raised.exception.args[0], helper.message("retention_missing_snapshots", {"snapshot": "cm", "run": "run-20260915T010000Z", "missing": ["gone"]}))
+
+    def test_previous_is_the_latest_committed_run_before(self):
+        self.assertEqual(helper.previous(self.snaps, "run-20260922T010000Z"), "cm")
+        self.assertEqual(helper.previous(self.snaps, "run-20260908T010000Z"), "am")
+        self.assertIsNone(helper.previous(self.snaps, "run-20260801T010000Z"))
+
+    def test_nightly_references(self):
+        self.assertEqual(helper.referenced({"mode": "nightly", "run": "r", "files": {"snapshot": "f"}, "incus-db": {"snapshot": "i"}}), ["i", "f"])
+        self.assertEqual(helper.referenced({"mode": "nightly", "run": "r", "files": {"snapshot": "f"}}), ["f"])
+
+
+def rendered(notes):
+    return {k: helper.render(m) for k, m in notes.items()}
+
+
+def weekly_doc(run, *sids):
+    return {"mode": "weekly", "run": run, "volumes": [], "instances": [{"project": "p", "name": "i%d" % n, "path": "/p/i%d.tar" % n, "snapshot": sid, "volumes": []} for n, sid in enumerate(sids)]}
+
+
+class Targets(unittest.TestCase):
+    def test_volumes_next_to_their_instance_and_staging_excluded(self):
+        instances = [instance("projects", "p1", data="d1"), instance("default", "admin", docker="admin-docker")]
+        volumes = [{"type": "custom", "project": p, "name": n} for p, n in (("default", "admin-docker"), ("default", "admin-docker/nightly"), ("default", "backups"), ("default", "images"), ("projects", "backups"), ("projects", "d1"), ("projects", "spare"))] + [{"type": "container", "project": "default", "name": "admin"}]
+        self.assertEqual(helper.targets(instances, volumes, PROJECTS, "incus", {"backups", "images"}), [
+            ("volume", "default", "admin-docker"), ("instance", "default", "admin"),
+            ("volume", "projects", "d1"), ("instance", "projects", "p1"),
+            ("volume", "projects", "backups"), ("volume", "projects", "spare"),
+        ])
+
+
+class Hashes(unittest.TestCase):
+    def test_names_and_listing(self):
+        lines = ["aa  restic/data/aa/aa\n", "bb  restic/index/bb\n"]
+        self.assertEqual(helper.hashes(lines, ["aa", "bb"]), (2, [], []))
+        self.assertEqual(helper.hashes(lines + ["cc  restic/data/cd/cd\n"], ["aa"]), (3, ["restic/data/cd/cd"], []))
+        self.assertEqual(helper.hashes(lines, ["aa", "bb", "dd"]), (2, [], ["dd"]))
+
+
+class Integrity(unittest.TestCase):
+    def test_keeps_only_the_three_checks(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "integrity.json")
+            open(path, "w").write(json.dumps({"slice": {"slice": "1/4"}, "remote_hash": None}))
+            helper.integrity(path, "structure", "ok", helper.message("structure_checked"))
+            helper.integrity(path, "remote_hash", "failed", helper.message("hashes_mismatch", {"files": 12, "differing": 1, "differing_names": ["data/aa"], "unhashed": 0, "unhashed_names": []}))
+            doc = helper.load(path)
+        self.assertEqual(sorted(doc), ["remote_hash", "restore", "structure"])
+        self.assertIsNone(doc["restore"])
+        self.assertEqual({k: v for k, v in doc["structure"].items() if k != "at"}, {"code": "structure_checked", "args": {}, "diagnostic": None, "ok": True})
+        self.assertEqual((doc["remote_hash"]["ok"], doc["remote_hash"]["args"]["files"]), (False, 12))
+
+
+class Report(unittest.TestCase):
+    def test_weekly_record_states_groups_and_sizes(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            put = lambda name, text: open(os.path.join(d, name), "w").write(text)
+            instances = [instance("default", "admin", docker="admin-docker"), instance("projects", "p1", data="d1"), instance("projects", "p2")]
+            put("instances.json", json.dumps(instances))
+            put("projects.json", json.dumps(PROJECTS))
+            put("targets", "volume default admin-docker\ninstance default admin\nvolume projects d1\ninstance projects p1\ninstance projects p2\n")
+            put("items", "default/volumes/admin-docker.tar\tS2\t200\t20\ndefault/admin.tar\tS1\t100\t10\nprojects/volumes/d1.tar\tS4\t400\t40\n")
+            put("failures", "".join(json.dumps(dict(m, step=step)) + "\n" for step, m in (("weekly:projects/p1.tar", helper.message("restic_backup_failed", {"exit": 1})), ("weekly:projects/p1.tar", helper.message("left_out_kept", {"run": "run-20261004T010000Z", "causes": [helper.message("export_failed")], "earlier": ["run-20260927T010000Z"]})), ("weekly:storagebox", helper.message("storagebox_unreadable", diagnostic="ssh: connect timed out")))))
+            put("manifest.json", json.dumps({"mode": "weekly", "run": "run-20261004T010000Z", "volumes": [{"project": "default", "pool": "incus", "name": "admin-docker", "path": "/default/volumes/admin-docker.tar", "snapshot": "S2"}, {"project": "projects", "pool": "incus", "name": "d1", "path": "/projects/volumes/d1.tar", "snapshot": "O4"}], "instances": [{"project": "default", "name": "admin", "path": "/default/admin.tar", "snapshot": "S1", "volumes": []}, {"project": "projects", "name": "p1", "path": "/projects/p1.tar", "snapshot": "O3", "volumes": []}]}))
+            put("snapshots.json", json.dumps([snap("O3", "weekly", "run-20260927T010000Z"), snap("O4", "weekly", "run-20260927T010000Z"), snap("S1", "weekly", "run-20261004T010000Z")]))
+            put("manifest-id", "M\n")
+            rec = helper.record("weekly", "run-20261004T010000Z", "1", "1", "incus", d)
+        by = {e["element"]: e for e in rec["elements"]}
+        self.assertEqual((rec["outcome"], rec["committed"], rec["manifest"]), ("partial", True, "M"))
+        self.assertEqual({k: (v["state"], v["group"], v["label"], v["project"]) for k, v in by.items()}, {
+            "default/admin.tar": ("committed", "system", "admin", None),
+            "default/volumes/admin-docker.tar": ("committed", "system", "admin-docker", None),
+            "projects/p1.tar": ("substitute", "project", "p1", "p1"),
+            "projects/volumes/d1.tar": ("substitute", "project", "d1", "p1"),
+            "projects/p2.tar": ("missing", "project", "p2", "p2"),
+        })
+        self.assertEqual((by["default/admin.tar"]["read_bytes"], by["default/admin.tar"]["added_bytes"], by["default/admin.tar"]["snapshot_run"]), (100, 10, "run-20261004T010000Z"))
+        self.assertEqual((by["projects/p1.tar"]["snapshot"], by["projects/p1.tar"]["snapshot_run"]), ("O3", "run-20260927T010000Z"))
+        self.assertEqual(by["projects/p1.tar"]["reasons"][0], {"code": "restic_backup_failed", "args": {"exit": 1}, "diagnostic": None})
+        self.assertEqual(by["projects/p1.tar"]["reasons"][1]["code"], "left_out_kept")
+        self.assertEqual(by["projects/volumes/d1.tar"]["read_bytes"], 400)
+        self.assertEqual(rec["failures"], [{"code": "storagebox_unreadable", "args": {}, "diagnostic": "ssh: connect timed out", "step": "weekly:storagebox"}])
+
+    def test_nightly_record_of_an_uncommitted_run(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            open(os.path.join(d, "items"), "w").write("files\tF\t10\t1\n")
+            open(os.path.join(d, "failures"), "w").write(json.dumps(dict(helper.message("incus_dump_failed"), step="nightly:incus-db")) + "\n" + json.dumps(dict(helper.message("nothing_new", {"run": "run-20261004T003000Z"}), step="nightly:manifest")) + "\n")
+            with open(os.path.join(d, "failures"), "a") as f:
+                f.write(json.dumps(dict(helper.message("unit_failed", {"mode": "weekly"}), step="weekly")) + "\n")
+            rec = helper.record("nightly", "run-20261004T003000Z", "1", "0", "incus", d)
+        self.assertEqual([(e["element"], e["state"], e["label"], e["snapshot"]) for e in rec["elements"]], [("incus-db", "failed", "incus-db", None), ("files", "exported", "files", "F")])
+        self.assertEqual((rec["outcome"], rec["manifest"], rec["failures"]), ("failed", None, [{"code": "nothing_new", "args": {"run": "run-20261004T003000Z"}, "diagnostic": None, "step": "nightly:manifest"}]))
+        self.assertEqual(rec["elements"][0]["reasons"], [helper.message("incus_dump_failed")])
+
+
+class Reassigned(unittest.TestCase):
+    def test_volume_moved_to_another_instance_keeps_the_failing_owner_pair_across_runs(self):
+        before = [instance("projects", "p1", data="v"), instance("projects", "p2")]
+        after = [instance("projects", "p1"), instance("projects", "p2", data="v")]
+        targets = [("instance", "projects", "p1"), ("volume", "projects", "v"), ("instance", "projects", "p2")]
+        tags = {"A0": "run-0", "B0": "run-0", "V0": "run-0", "B1": "run-1", "V1": "run-1", "B2": "run-2", "V2": "run-2"}
+        r0, _ = helper.weekly_manifest("run-0", "incus", {"projects/p1.tar": "A0", "projects/p2.tar": "B0", "projects/volumes/v.tar": "V0"}, targets, before, PROJECTS, None, tags)
+        r1, n1 = helper.weekly_manifest("run-1", "incus", {"projects/p2.tar": "B1", "projects/volumes/v.tar": "V1"}, targets, after, PROJECTS, r0, tags)
+        r2, _ = helper.weekly_manifest("run-2", "incus", {"projects/p2.tar": "B2", "projects/volumes/v.tar": "V2"}, targets, after, PROJECTS, r1, tags)
+        p1 = next(i for i in r2["instances"] if i["name"] == "p1")
+        self.assertEqual((p1["snapshot"], p1["volumes"][0]["snapshot"]), ("A0", "V0"))
+        self.assertEqual(n1["projects/p1.tar"], helper.message("left_out_kept", {"run": "run-1", "causes": [helper.message("export_failed")], "earlier": ["run-0"]}))
+        self.assertEqual(sorted(v["snapshot"] for v in r2["volumes"]), ["V0", "V2"])
+        snaps = [snap(sid, "weekly", run) for sid, run in tags.items()] + [snap("M%d" % n, "weekly", "run-%d" % n, "manifest") for n in range(3)]
+        self.assertEqual(sorted(helper.forget(snaps, {"M1": r1, "M2": r2})), ["B0", "M0"])
+
+    def test_earlier_manifest_without_volume_snapshots_still_carries_its_pair(self):
+        prior = Manifest().prior()
+        for i in prior["instances"]:
+            for v in i["volumes"]:
+                del v["snapshot"]
+        doc, _ = Manifest().build({k: v for k, v in Manifest.fresh.items() if k != "default/admin.tar"}, prior)
+        admin = next(i for i in doc["instances"] if i["name"] == "admin")
+        self.assertEqual((admin["snapshot"], admin["volumes"][0]["snapshot"]), ("O1", "O2"))
+
+
+class Throwaway(unittest.TestCase):
+    def test_throwaway_instances_are_never_backed_up(self):
+        throwaway = dict(instance("projects", "t-x-1"), config={"user.worker-throwaway": "boot:1:2:3"})
+        self.assertEqual(helper.targets([instance("projects", "p1"), throwaway], [], PROJECTS, "incus", set()), [("instance", "projects", "p1")])
+
+
+class Manifest(unittest.TestCase):
+    instances = [instance("default", "admin", docker="admin-docker"), instance("projects", "p1", data="d1"), instance("projects", "p2")]
+    targets = [("volume", "default", "admin-docker"), ("instance", "default", "admin"), ("volume", "projects", "d1"), ("instance", "projects", "p1"), ("instance", "projects", "p2"), ("volume", "projects", "spare")]
+    fresh = {"default/admin.tar": "S1", "default/volumes/admin-docker.tar": "S2", "projects/p1.tar": "S3", "projects/volumes/d1.tar": "S4", "projects/p2.tar": "S5", "projects/volumes/spare.tar": "S6"}
+    origin = {"O1": "run-OLD", "O2": "run-OLD", "O3": "run-OLD", "O4": "run-OLD", "O6": "run-OLD"}
+
+    def build(self, fresh, prior=None, instances=None):
+        return helper.weekly_manifest("run-X", "incus", fresh, self.targets, instances or self.instances, PROJECTS, prior, self.origin)
+
+    def prior(self):
+        doc, notes = self.build({"default/admin.tar": "O1", "default/volumes/admin-docker.tar": "O2", "projects/p1.tar": "O3", "projects/volumes/d1.tar": "O4", "projects/volumes/spare.tar": "O6"})
+        return doc
+
+    def test_full_run_pairs_instances_with_their_volumes(self):
+        doc, notes = self.build(self.fresh)
+        self.assertEqual(notes, {})
+        self.assertEqual([(i["name"], i["snapshot"], [v["project"] + "/" + v["name"] for v in i["volumes"]]) for i in doc["instances"]], [("admin", "S1", ["default/admin-docker"]), ("p1", "S3", ["projects/d1"]), ("p2", "S5", [])])
+        self.assertEqual([v["snapshot"] for v in doc["volumes"]], ["S2", "S4", "S6"])
+        json.dumps(doc)
+
+    def test_failed_instance_keeps_its_last_good_pair(self):
+        fresh = {k: v for k, v in self.fresh.items() if k != "default/admin.tar"}
+        doc, notes = self.build(fresh, self.prior())
+        self.assertEqual({i["name"]: i["snapshot"] for i in doc["instances"]}, {"admin": "O1", "p1": "S3", "p2": "S5"})
+        self.assertEqual({v["name"]: v["snapshot"] for v in doc["volumes"]}, {"admin-docker": "O2", "d1": "S4", "spare": "S6"})
+        self.assertEqual(rendered(notes), {"default/admin.tar": "left out of run-X (export failed), export of run-OLD kept", "default/volumes/admin-docker.tar": "exported in run-X but left out with default/admin.tar, export of run-OLD kept"})
+
+    def test_failed_volume_keeps_its_instance_pair(self):
+        fresh = {k: v for k, v in self.fresh.items() if k != "projects/volumes/d1.tar"}
+        doc, notes = self.build(fresh, self.prior())
+        self.assertEqual({i["name"]: i["snapshot"] for i in doc["instances"]}["p1"], "O3")
+        self.assertEqual({v["name"]: v["snapshot"] for v in doc["volumes"]}["d1"], "O4")
+        self.assertEqual(helper.render(notes["projects/p1.tar"]), "left out of run-X (volume incus/projects/d1 not exported), export of run-OLD kept")
+
+    def test_failure_without_earlier_export_is_missing(self):
+        fresh = {k: v for k, v in self.fresh.items() if k != "projects/p2.tar"}
+        doc, notes = self.build(fresh, self.prior())
+        self.assertNotIn("p2", [i["name"] for i in doc["instances"]])
+        self.assertEqual(rendered(notes), {"projects/p2.tar": "no export in run-X (export failed) nor in an earlier committed run"})
+
+    def test_volume_project_follows_features(self):
+        projects = [PROJECTS[0], {"name": "projects", "config": {}}]
+        doc, notes = helper.weekly_manifest("run-X", "incus", self.fresh, self.targets, self.instances, projects, None, {})
+        self.assertEqual(helper.render(notes["projects/p1.tar"]), "no export in run-X (volume incus/default/d1 not exported) nor in an earlier committed run")
+
+    def test_standalone_volume_kept_from_earlier_run(self):
+        fresh = {k: v for k, v in self.fresh.items() if k != "projects/volumes/spare.tar"}
+        doc, notes = self.build(fresh, self.prior())
+        self.assertEqual({v["name"]: v["snapshot"] for v in doc["volumes"]}["spare"], "O6")
+        self.assertEqual(rendered(notes), {"projects/volumes/spare.tar": "left out of run-X (export failed), export of run-OLD kept"})
+
+    def test_deleted_instance_is_not_carried(self):
+        doc, notes = self.build({k: v for k, v in self.fresh.items() if not k.startswith("projects/p1")}, self.prior(), [i for i in self.instances if i["name"] != "p1"])
+        self.assertNotIn("p1", [i["name"] for i in doc["instances"]])
+
+    def test_volume_attached_to_two_instances_is_an_error_and_both_keep_their_last_pair(self):
+        instances = self.instances + [instance("projects", "p3", data="d1")]
+        doc, notes = helper.weekly_manifest("run-X", "incus", {k: v for k, v in self.fresh.items() if not k.startswith("projects/p1") and k != "projects/volumes/d1.tar"}, self.targets, instances, PROJECTS, self.prior(), self.origin)
+        self.assertEqual({i["name"]: i["snapshot"] for i in doc["instances"]}["p1"], "O3")
+        self.assertNotIn("p3", [i["name"] for i in doc["instances"]])
+        self.assertEqual(notes["projects/volumes/d1.tar"], helper.message("volume_shared", {"users": ["projects/p1", "projects/p3"]}))
+        self.assertEqual(notes["projects/p1.tar"]["args"]["causes"], [helper.message("volume_also_attached", {"volume": "projects/d1", "others": ["projects/p3"]})])
+        self.assertEqual(helper.render(notes["projects/volumes/d1.tar"]), "attached to several instances (projects/p1, projects/p3), one volume belongs to one instance: not exported")
+        self.assertEqual(helper.render(notes["projects/p1.tar"]), "left out of run-X (volume projects/d1 also attached to projects/p3), export of run-OLD kept")
+        self.assertEqual(helper.render(notes["projects/p3.tar"]), "no export in run-X (volume projects/d1 also attached to projects/p1) nor in an earlier committed run")
+        self.assertEqual([t for t in helper.targets(instances, [{"type": "custom", "project": "projects", "name": "d1"}], PROJECTS, "incus", set()) if t[1] == "projects"], [("instance", "projects", "p2")])
+
+    def test_nightly_keeps_the_last_dump(self):
+        doc, notes = helper.nightly_manifest("run-X", {"files": "F2"}, {"mode": "nightly", "run": "run-OLD", "files": {"snapshot": "F1"}, "incus-db": {"snapshot": "I1"}}, {"I1": "run-OLD"})
+        self.assertEqual(doc, {"mode": "nightly", "run": "run-X", "incus-db": {"snapshot": "I1"}, "files": {"snapshot": "F2"}})
+        self.assertEqual(rendered(notes), {"incus-db": "left out of run-X, snapshot of run-OLD kept"})
+        doc, notes = helper.nightly_manifest("run-X", {"files": "F2"}, None, {})
+        self.assertNotIn("incus-db", doc)
+        self.assertEqual(rendered(notes), {"incus-db": "not in run-X nor in an earlier committed run"})
+
+
+class Messages(unittest.TestCase):
+    def test_every_template_renders_from_its_own_arguments(self):
+        for code, template in helper.MESSAGES.items():
+            keys = re.findall(r"{(\w+)}", template)
+            m = helper.message(code, {k: [helper.message("export_failed")] if k == "causes" else ["a", None] if k == "earlier" else 7 if k in helper.NUMBERS else ["a", "b"] if k in helper.LISTS else "x" for k in keys})
+            self.assertNotIn("{", helper.render(m), code)
+
+    def test_every_code_worker_backup_emits_exists(self):
+        source = open(os.path.join(os.path.dirname(path), "worker-backup")).read()
+        used = set(re.findall(r'(?:\bfail "[^"]+" |\bhash_failed |report_failure "?\$\w+"? |helper integrity "\$INTEGRITY" \w+ \w+ |failure=\()([a-z_]+)\b', source)) | set(re.findall(r'echo "([a-z_]+) \w+=', source))
+        self.assertTrue({"restic_backup_failed", "restic_list_failed", "storagebox_ssh_failed", "not_exported"} <= used, used)
+        self.assertGreater(len(used), 30)
+        self.assertEqual(used - set(helper.MESSAGES), set())
+
+    def test_nested_cause_list_keys_and_readable_values(self):
+        m = helper.parse_message("not_exported", ["+", "backup_still_running", "url=/1.0/instances/p1", "seconds=3600"])
+        self.assertEqual(m, helper.message("not_exported", {"causes": [helper.message("backup_still_running", {"url": "/1.0/instances/p1", "seconds": 3600})]}))
+        self.assertEqual(helper.render(m), "backup operation on /1.0/instances/p1 still running after 60m00s, not exported")
+        m = helper.parse_message("retention_order", ["kept=run-A", "kept=run-B", "run=run-C"])
+        self.assertEqual(m["args"]["kept"], ["run-A", "run-B"])
+        self.assertEqual(helper.render(m), "committed runs 'run-A run-B' sort after run-C (clock or forged run tag), nothing removed")
+        self.assertEqual(helper.parse_message("retention_order", ["kept=run-A", "run=run-C"])["args"]["kept"], ["run-A"])
+        self.assertEqual(helper.render(helper.parse_message("storagebox_low", ["used_bytes=%d" % (900 * 2 ** 30), "size_bytes=%d" % 2 ** 40, "free_percent=12", "min_percent=15"])), "900.0 GiB used of 1.0 TiB, 12% free, below 15%")
+        self.assertEqual(helper.render(helper.parse_message("restic_backup_rejected", ["exit=0", "read_bytes=0", "added_bytes=0", "seconds=1", "snapshot=ab12cd34"])), "restic backup exited 0, 0 B read, 0 B stored, 0m01s, snapshot ab12cd34")
+        self.assertEqual(helper.render(helper.message("retention_missing_snapshots", {"snapshot": "cm", "run": "run-X", "missing": ["a1", "b2"]})), "manifest cm of run-X references snapshots absent from the repository: a1 b2, nothing removed")
+        with self.assertRaises(ValueError):
+            helper.parse_message("not_exported", ["+"])
+
+    def test_negative_answer_code_matches_worker_backup(self):
+        source = open(os.path.join(os.path.dirname(path), "worker-backup")).read()
+        self.assertEqual(re.findall(r"^NO=(\d+)$", source, re.M), [str(helper.NO)])
+
+    def test_unknown_earlier_run_and_diagnostic(self):
+        self.assertEqual(helper.render(helper.message("nightly_left_out_kept", {"run": "run-X", "earlier": [None]})), "left out of run-X, snapshot of an unknown run kept")
+        self.assertEqual(helper.render(helper.message("forget_failed", diagnostic="Fatal: repository is already locked")), "restic forget --prune failed: Fatal: repository is already locked")
+
+    def test_parse_turns_words_into_arguments_and_refuses_the_rest(self):
+        self.assertEqual(helper.parse_message("restic_backup_failed", ["exit=3"]), helper.message("restic_backup_failed", {"exit": 3}))
+        self.assertEqual(helper.parse_message("unit_failed", ["mode=weekly", "--", "Main", "process", "exited"]), helper.message("unit_failed", {"mode": "weekly"}, "Main process exited"))
+        self.assertEqual(helper.parse_message("restore_identical", ["probe=/etc/hostname", "snapshot=12345678"])["args"]["snapshot"], "12345678")
+        for code, words in (("no_such_code", []), ("restic_backup_failed", []), ("restic_backup_failed", ["3"]), ("restic_backup_failed", ["exit=x"])):
+            with self.assertRaises((ValueError, KeyError)):
+                helper.parse_message(code, words)
+
+
+class Cli(unittest.TestCase):
+    def run_cli(self, *args):
+        import subprocess
+        return subprocess.run([sys.executable, path] + list(args), input="", capture_output=True, text=True)
+
+    def test_fail_appends_a_coded_line_and_prints_its_text(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            failures = os.path.join(d, "failures")
+            result = self.run_cli("fail", failures, "weekly:storagebox", "storagebox_low", "used_bytes=90", "size_bytes=100", "free_percent=10", "min_percent=15")
+            self.assertEqual((result.returncode, result.stdout), (0, "90 B used of 100 B, 10% free, below 15%\n"))
+            self.assertEqual([json.loads(l) for l in open(failures)], [{"code": "storagebox_low", "args": {"used_bytes": 90, "size_bytes": 100, "free_percent": 10, "min_percent": 15}, "diagnostic": None, "step": "weekly:storagebox"}])
+            self.assertEqual(self.run_cli("fail", failures, "weekly:x", "no_such_code").returncode, 2)
+            self.assertEqual(len(open(failures).readlines()), 1)
+
+    def test_negative_answers_exit_3_unlike_a_crash(self):
+        import subprocess
+        import tempfile
+        self.assertEqual(subprocess.run([sys.executable, path, "listed", "p1"], input="", capture_output=True, text=True).returncode, 2)
+        self.assertEqual(subprocess.run([sys.executable, path, "listed", "p1"], input="[]", capture_output=True, text=True).returncode, 3)
+        self.assertEqual(subprocess.run([sys.executable, path, "busy", "/1.0/instances/p1"], input="{}", capture_output=True, text=True).returncode, 3)
+        with tempfile.TemporaryDirectory() as d:
+            put = lambda name, doc: json.dump(doc, open(os.path.join(d, name), "w"))
+            put("snapshots.json", [snap("c1", "weekly", "run-20260915T010000Z")])
+            put("cm.json", weekly_doc("run-20260915T010000Z", "c1", "gone"))
+            result = self.run_cli("forget", os.path.join(d, "failures"), "weekly:retention", os.path.join(d, "snapshots.json"), os.path.join(d, "cm.json"))
+            self.assertEqual((result.returncode, result.stdout), (3, "manifest cm of run-20260915T010000Z references snapshots absent from the repository: gone, nothing removed\n"))
+            self.assertEqual(json.loads(open(os.path.join(d, "failures")).read())["code"], "retention_missing_snapshots")
+
+    def test_render_prints_without_recording(self):
+        result = self.run_cli("render", "unit_failed", "mode=nightly")
+        self.assertEqual(result.stdout, "worker-backup@nightly.service failed, was killed, timed out or never got the lock, see journalctl -u worker-backup@nightly\n")
+
+    def test_integrity_stores_the_code(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            doc = os.path.join(d, "integrity.json")
+            result = self.run_cli("integrity", doc, "restore", "ok", "restore_identical", "probe=/etc/hostname", "snapshot=ab12cd34")
+            self.assertEqual(result.stdout, "/etc/hostname restored from nightly snapshot ab12cd34, identical to the live file\n")
+            self.assertEqual({k: v for k, v in helper.load(doc)["restore"].items() if k != "at"}, {"code": "restore_identical", "args": {"probe": "/etc/hostname", "snapshot": "ab12cd34"}, "diagnostic": None, "ok": True})
+
+    def test_crash_is_exit_2_not_a_decision(self):
+        import subprocess
+        result = subprocess.run([sys.executable, path, "busy"], input="{}", capture_output=True, text=True)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("IndexError", result.stderr)
+
+
+class Listed(unittest.TestCase):
+    def test_by_name_whatever_the_project_suffix(self):
+        urls = ["/1.0/instances/admin", "/1.0/instances/p1?project=projects"]
+        self.assertTrue(helper.listed(urls, "p1"))
+        self.assertTrue(helper.listed(urls, "admin"))
+        self.assertFalse(helper.listed(urls, "p"))
+        self.assertFalse(helper.listed([], "p1"))
+
+
+class Busy(unittest.TestCase):
+    def test_only_running_backup_operations_on_that_item(self):
+        backup = {"running": [{"resources": {"instances": ["/1.0/instances/foo"], "backups": ["/1.0/instances/foo/backups/backup0"]}}]}
+        self.assertTrue(helper.busy(backup, "/1.0/instances/foo"))
+        self.assertFalse(helper.busy(backup, "/1.0/instances/fo"))
+        self.assertFalse(helper.busy({"running": [{"resources": {"instances": ["/1.0/instances/foo"]}}]}, "/1.0/instances/foo"))
+        self.assertFalse(helper.busy({"success": backup["running"]}, "/1.0/instances/foo"))
+        self.assertFalse(helper.busy({}, "/1.0/instances/foo"))
+
+
+class Summary(unittest.TestCase):
+    def test_summary_line(self):
+        lines = ['{"message_type":"status"}', json.dumps({"message_type": "summary", "total_bytes_processed": 2048, "data_added_packed": 1024, "total_duration": 75.2, "snapshot_id": "abcdef0123"})]
+        self.assertEqual(helper.summary(lines), "abcdef0123 2048 1024 75 2.0 KiB read, 1.0 KiB stored, 1m15s, snapshot abcdef01")
+        self.assertIsNone(helper.summary(['{"message_type":"exit_error"}', "not json"]))
+
+
+if __name__ == "__main__":
+    unittest.main()

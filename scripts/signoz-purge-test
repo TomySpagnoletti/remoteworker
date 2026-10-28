@@ -1,0 +1,547 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+purge=${1:-/usr/local/sbin/signoz-purge}
+PENDING=/var/lib/signoz-purge/pending
+# written only by the isolated harness: names its Incus stub reports as existing
+ISOLATED_INCUS=/run/signoz-purge-test-incus/existing
+ISOLATION_MARKER=signoz_test_isolation.marker
+HELPER_PREFIX=$(sed -n 's/^HELPER_PREFIX=//p' "$purge")
+[ -n "$HELPER_PREFIX" ] || { echo "signoz-purge-test: HELPER_PREFIX not found in $purge" >&2; exit 1; }
+SOCKET=/run/signoz-purge.sock
+LOCK=/run/signoz-purge/lock
+failures=0
+check() {
+  local label=$1
+  shift
+  if "$@"; then echo "ok   $label"; else echo "FAIL $label"; failures=$((failures + 1)); fi
+}
+
+work=$(mktemp -d)
+seeded_hosts=()
+finish() {
+  local status=$? pid
+  set +e
+  trap '' TERM INT HUP
+  # a purge still running would hold the lock and could record a pending entry after the cleanup; jobs -p lists only this shell's live children
+  for pid in $(jobs -p); do kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null; done
+  wait
+  [ -z "${suffix-}" ] || stop_socket_purges
+  [ -z "${merges_stopped-}" ] || ch -q "SYSTEM START MERGES $merges_stopped"
+  [ ${#seeded_hosts[@]} -eq 0 ] || unseed || { echo "signoz-purge-test: seeded rows of ${seeded_hosts[*]} still present" >&2; status=1; }
+  [ -z "${suffix-}" ] || rm -f "$PENDING"/t-*-"$suffix" "$PENDING"/t-*-"$suffix"-x
+  rm -rf "$work"
+  exit "$status"
+}
+trap finish EXIT
+trap 'exit 143' TERM INT HUP
+mkdir "$work/shim"
+cat > "$work/shim/docker" <<'SHIM'
+#!/usr/bin/env bash
+echo "$*" >> "$SHIM_LOG"
+case "$*" in
+  *system.mutations*) echo "${SHIM_PENDING:-0}" ;;
+  *) echo 0 ;;
+esac
+SHIM
+chmod 755 "$work/shim/docker"
+
+refused() {
+  local expected=$1
+  shift
+  local status=0
+  SHIM_LOG=$work/calls PATH="$work/shim:$PATH" "$purge" "$@" >"$work/out" 2>&1 || status=$?
+  [ "$status" = "$expected" ]
+}
+
+for name in admin Admin template remoteworker REMOTEWORKER default; do
+  rm -f "$work/calls"
+  check "reserved name $name refused before any query" bash -c "$(declare -f refused); work=$work purge=$purge refused 2 project $name && grep -q 'reserved name' $work/out && [ ! -e $work/calls ]"
+done
+for name in '' 1abc a_b 'a;b' "$(printf 'x%.0s' {1..64})"; do
+  check "invalid name '${name:0:12}' refused" refused 2 project "$name"
+done
+check "usage without a mode" refused 2
+env_case() { ( eval "$(sed -n '/^env_value() {$/,/^}$/p' "$purge")"; INCUS_ENV=$work/env; printf '%s\n' "$2" >"$INCUS_ENV"; env_value "$1" 2>&1; echo " exit $?" ) | tr -d '\n'; }
+check "incus.env: a plain KEY=value line is read" [ "$(env_case INCUS_URL 'A=1
+INCUS_URL=https://10.10.0.1:8443')" = "https://10.10.0.1:8443 exit 0" ]
+for bad in 'INCUS_URL="https://10.10.0.1:8443"' "INCUS_URL='https://10.10.0.1:8443'" 'export INCUS_URL=https://10.10.0.1:8443' 'INCUS_URL= https://10.10.0.1:8443' 'INCUS_URL=' 'INCUS_URL=https://10.10.0.1:8443
+INCUS_URL=https://10.10.0.2:8443' 'OTHER=1'; do
+  check "incus.env: refused: ${bad%%$'\n'*}" bash -c 'case $1 in *" exit 1") ;; *) echo "     got $1"; exit 1 ;; esac' _ "$(env_case INCUS_URL "$bad")"
+done
+incus_case() { ( eval "$(sed -n '/^env_value() {$/,/^}$/p; /^recreated() {$/,/^}$/p' "$purge")"; INCUS_CLIENT=$work/client INCUS_ENV=$work/client/incus.env; mkdir -p "$INCUS_CLIENT"; printf '%s\n' INCUS_URL=https://10.10.0.1:8443 INCUS_SERVER_NAME=incus.test >"$INCUS_ENV"; curl() { printf '%s\n' "$@" >"$work/curl-args"; echo 404; }; recreated alpha; echo "exit $?"; grep -E '^(/|https://)' "$work/curl-args" | sed "s|$work|<work>|" | paste -sd' '; rm -rf "$INCUS_CLIENT" ); }
+check "recreated takes the Incus address, name, certificates and key from the root copy INCUS_CLIENT alone" bash -c '[ "$1" = "$2" ] || { echo "     got $1"; exit 1; }' _ "$(incus_case | paste -sd' ')" "exit 1 /dev/null <work>/client/server.crt <work>/client/client.crt <work>/client/client.key https://incus.test:8443/1.0/instances/alpha?project=projects"
+check "the root copy of the Incus client lives outside every adminui path, and signoz-purge reads no adminui path" bash -c 'case $(sed -n "s/^INCUS_CLIENT=//p" "$1") in /etc/?*) ;; *) exit 1 ;; esac; ! grep -q "/home/adminui" "$1"' _ "$purge"
+check "stale without a kept host" refused 2 stale --list
+rm -f "$work/calls"
+for missing in signoz_logs.no_such_table signoz_logs.distributed_logs_v2; do
+  check "rewrite refuses $missing, not an existing MergeTree table, and names it" bash -c 'status=0; out=$("$1" rewrite "$2" 2>&1) || status=$?; [ "$status" = 2 ] && grep -q "$2 is not an existing MergeTree table" <<<"$out"' _ "$purge" "$missing"
+done
+check "unfinished mutations refused before any delete" bash -c "$(declare -f refused); export SHIM_PENDING=3; work=$work purge=$purge refused 1 project alpha-guard && grep -q 'unfinished ClickHouse mutations' $work/out && ! grep -q DELETE $work/calls"
+
+ch() { /usr/local/sbin/signoz-sql "$@" </dev/null; }
+trace_of() { printf %s "$1" | md5sum | cut -c1-32; }
+fingerprint_of() { echo $((16#$(trace_of "$1" | cut -c1-12))); }
+seed() {
+  local host=$1 service=project:$1 trace fingerprint resource labels
+  trace=$(trace_of "$host")
+  fingerprint=$(fingerprint_of "$host")
+  resource="map('host.name', '$host', 'service.name', '$service')"
+  attributes="map('prompt', 'prompt of $host', 'model', '$shared')"
+  labels="'{\"host.name\":\"$host\",\"service.name\":\"$service\",\"__name__\":\"signoz_purge_test\"}'"
+  ch -q "INSERT INTO signoz_logs.logs_v2 (ts_bucket_start, resource_fingerprint, timestamp, id, body, resources_string, attributes_string) VALUES (intDiv(toUnixTimestamp(now()), 1800) * 1800, '$host', toUnixTimestamp64Nano(now64(9)), '$trace', 'signoz-purge-test', $resource, $attributes)"
+  ch -q "INSERT INTO signoz_logs.logs_v2_resource (labels, fingerprint, seen_at_ts_bucket_start) VALUES ($labels, '$host', intDiv(toUnixTimestamp(now()), 1800) * 1800)"
+  ch -q "INSERT INTO signoz_traces.signoz_index_v3 (ts_bucket_start, resource_fingerprint, timestamp, trace_id, span_id, parent_span_id, name, kind, resources_string, attributes_string) VALUES (intDiv(toUnixTimestamp(now()), 1800) * 1800, '$host', now64(9), '$trace', '${trace:0:16}', '', 'span of $host', 2, $resource, $attributes)"
+  ch -q "INSERT INTO signoz_traces.traces_v3_resource (labels, fingerprint, seen_at_ts_bucket_start) VALUES ($labels, '$host', intDiv(toUnixTimestamp(now()), 1800) * 1800)"
+  ch -q "INSERT INTO signoz_metrics.time_series_v4 (metric_name, fingerprint, unix_milli, labels, inserted_at_unix_milli) VALUES ('signoz_purge_test', $fingerprint, intDiv(toUnixTimestamp(now()), 3600) * 3600000, $labels, toUnixTimestamp(now()) * 1000)"
+  ch -q "INSERT INTO signoz_metrics.samples_v4 (metric_name, fingerprint, unix_milli, value, inserted_at_unix_milli) VALUES ('signoz_purge_test', $fingerprint, toUnixTimestamp(now()) * 1000, 1, toUnixTimestamp(now()) * 1000)"
+  ch -q "INSERT INTO signoz_metadata.attributes_metadata (unix_milli, data_source, resource_fingerprint, attrs_fingerprint, resource_attributes, attributes) VALUES (toUnixTimestamp(now()) * 1000, 'logs', $fingerprint, $fingerprint, map('host.name', '$host', 'service.name', '$service:claude'), map())"
+  local db
+  for db in signoz_logs signoz_traces; do
+    ch -q "INSERT INTO $db.tag_attributes_v2 (unix_milli, tag_key, tag_type, tag_data_type, string_value, number_value) VALUES (toUnixTimestamp(now()) * 1000, 'prompt', 'tag', 'string', 'prompt of $host', NULL), (toUnixTimestamp(now()) * 1000, 'model', 'tag', 'string', '$shared', NULL)"
+  done
+  ch -q "INSERT INTO signoz_traces.tag_attributes_v2 (unix_milli, tag_key, tag_type, tag_data_type, string_value, number_value) VALUES (toUnixTimestamp(now()) * 1000, 'name', 'spanfield', 'string', 'span of $host', NULL)"
+}
+# only a ClickHouse built for the test carries this table, and on it the test's rows must be the only ones
+isolated() {
+  [ "$(ch -q "EXISTS TABLE $ISOLATION_MARKER")" = 1 ] && [ "$(ch -q "SELECT (SELECT count() FROM signoz_metrics.time_series_v4 WHERE position(labels, '$suffix') = 0) + (SELECT count() FROM signoz_logs.logs_v2 WHERE position(resources_string['host.name'], '$suffix') = 0) + (SELECT count() FROM signoz_traces.signoz_index_v3 WHERE position(resources_string['host.name'], '$suffix') = 0) + (SELECT count() FROM signoz_meter.samples WHERE position(labels, '$suffix') = 0) + (SELECT count() FROM signoz_meter.samples_agg_1d WHERE position(labels, '$suffix') = 0) + (SELECT count() FROM signoz_metrics.time_series_v4_6hrs WHERE position(labels, '$suffix') = 0) + (SELECT count() FROM signoz_metrics.time_series_v4_1day WHERE position(labels, '$suffix') = 0) + (SELECT count() FROM signoz_metrics.time_series_v4_1week WHERE position(labels, '$suffix') = 0) + (SELECT count() FROM signoz_logs.logs_v2_resource WHERE position(labels, '$suffix') = 0) + (SELECT count() FROM signoz_traces.traces_v3_resource WHERE position(labels, '$suffix') = 0) + (SELECT count() FROM signoz_traces.top_level_operations WHERE position(serviceName, '$suffix') = 0) + (SELECT count() FROM signoz_metrics.metadata WHERE position(attr_string_value, '$suffix') = 0 AND attr_name IN ('host.name', 'service.name', 'instance')) + (SELECT count() FROM signoz_metadata.attributes_metadata WHERE NOT arrayExists(v -> position(v, '$suffix') > 0, mapValues(resource_attributes)) AND NOT arrayExists(v -> position(v, '$suffix') > 0, mapValues(attributes)))")" = 0 ]
+}
+late_span() {
+  local host=$1 trace
+  trace=$(trace_of "$host")
+  ch -q "INSERT INTO signoz_traces.signoz_index_v3 (ts_bucket_start, resource_fingerprint, timestamp, trace_id, span_id, parent_span_id, name, kind, resources_string, attributes_string) VALUES (intDiv(toUnixTimestamp(now()), 1800) * 1800, '$host', now64(9), '$trace', '${trace:16:16}', '${trace:0:16}', 'late span of $host', 2, map('host.name', '$host', 'service.name', 'project:$host'), map('prompt', 'late prompt of $host'))"
+  ch -q "INSERT INTO signoz_traces.tag_attributes_v2 (unix_milli, tag_key, tag_type, tag_data_type, string_value, number_value) VALUES (toUnixTimestamp(now()) * 1000, 'prompt', 'tag', 'string', 'late prompt of $host', NULL), (toUnixTimestamp(now()) * 1000, 'name', 'spanfield', 'string', 'late span of $host', NULL)"
+}
+late_span_gone() { [ "$(ch -q "SELECT (SELECT count() FROM signoz_traces.signoz_index_v3 WHERE trace_id = '$(trace_of "$1")') + (SELECT count() FROM signoz_traces.tag_attributes_v2 WHERE string_value IN ('late prompt of $1', 'late span of $1'))")" = 0 ]; }
+# purges requested through the socket run in their own signoz-purge@ units, outside this shell: stopped by unit, systemctl stop waiting until each is down
+socket_purges() { pgrep -f "signoz-purge project t-[a-z]+-$suffix(-x)?\$" | xargs -r ps -o unit= -p | grep '^signoz-purge@' | sort -u; }
+stop_socket_purges() {
+  local unit
+  for unit in $(socket_purges); do systemctl stop "$unit"; done
+  [ -z "$(socket_purges)" ]
+}
+pending_of() { cat "$PENDING/$1" 2>/dev/null; }
+meter() { ch -q "INSERT INTO signoz_meter.samples (temporality, metric_name, description, unit, type, is_monotonic, labels, fingerprint, unix_milli, value) VALUES ('Delta', 'signoz.meter.log.count', '', '1', 'Sum', true, '{\"host.name\":\"$1\",\"service.name\":\"project:$1\"}', $(fingerprint_of "meter-$1-$2"), $2 * 1000, 1)"; }
+day_count() { ch -q "SELECT count() FROM signoz_meter.samples_agg_1d WHERE JSONExtractString(labels, 'host.name') = '$1' AND unix_milli = $2 * 1000"; }
+meter_count() { ch -q "SELECT count() FROM signoz_meter.samples WHERE JSONExtractString(labels, 'host.name') = '$1'"; }
+seed_collector() {
+  local host=$1 project=$2 fingerprint
+  fingerprint=$(fingerprint_of "collector-$project-$host")
+  ch -q "INSERT INTO signoz_metrics.time_series_v4 (metric_name, fingerprint, unix_milli, labels, inserted_at_unix_milli) VALUES ('worker.collector.active', $fingerprint, intDiv(toUnixTimestamp(now()), 3600) * 3600000, '{\"__name__\":\"worker.collector.active\",\"service.name\":\"worker-metrics\",\"host.name\":\"remoteworker\",\"project\":\"$project\",\"instance\":\"$host\",\"state\":\"active\"}', toUnixTimestamp(now()) * 1000)"
+  ch -q "INSERT INTO signoz_metrics.samples_v4 (metric_name, fingerprint, unix_milli, value, inserted_at_unix_milli) VALUES ('worker.collector.active', $fingerprint, toUnixTimestamp(now()) * 1000, 1, toUnixTimestamp(now()) * 1000)"
+  ch -q "INSERT INTO signoz_metadata.attributes_metadata (unix_milli, data_source, resource_fingerprint, attrs_fingerprint, resource_attributes, attributes) VALUES (toUnixTimestamp(now()) * 1000, 'metrics', $fingerprint, $fingerprint, map('host.name', 'remoteworker', 'service.name', 'worker-metrics', 'worker.origin', 'host'), map('project', '$project', 'instance', '$host', 'state', 'active'))"
+  [ "$project" != projects ] || ch -q "INSERT INTO signoz_metrics.metadata (temporality, metric_name, attr_name, attr_type, attr_datatype, attr_string_value, first_reported_unix_milli, last_reported_unix_milli) VALUES ('Unspecified', 'worker.collector.active', 'instance', 'Point', 'String', '$host', toUnixTimestamp(now()) * 1000, toUnixTimestamp(now()) * 1000)"
+}
+collector_counts() {
+  local fingerprint
+  fingerprint=$(fingerprint_of "collector-$2-$1")
+  ch -q "SELECT (SELECT count() FROM signoz_metrics.time_series_v4 WHERE fingerprint = $fingerprint), (SELECT count() FROM signoz_metrics.samples_v4 WHERE fingerprint = $fingerprint), (SELECT count() FROM signoz_metrics.metadata WHERE metric_name = 'worker.collector.active' AND attr_name = 'instance' AND attr_string_value = '$1'), (SELECT count() FROM signoz_metadata.attributes_metadata WHERE resource_attributes['service.name'] = 'worker-metrics' AND attributes['project'] = '$2' AND attributes['instance'] = '$1') FORMAT TSV"
+}
+counts() {
+  local host=$1 trace fingerprint
+  trace=$(trace_of "$host")
+  fingerprint=$(fingerprint_of "$host")
+  ch -q "SELECT
+    (SELECT count() FROM signoz_logs.logs_v2 WHERE resources_string['host.name'] = '$host'),
+    (SELECT count() FROM signoz_logs.logs_v2_resource WHERE JSONExtractString(labels, 'host.name') = '$host'),
+    (SELECT count() FROM signoz_traces.signoz_index_v3 WHERE resources_string['host.name'] = '$host'),
+    (SELECT count() FROM signoz_traces.trace_summary WHERE trace_id = '$trace'),
+    (SELECT count() FROM signoz_traces.traces_v3_resource WHERE JSONExtractString(labels, 'host.name') = '$host'),
+    (SELECT count() FROM signoz_traces.top_level_operations WHERE serviceName = 'project:$host'),
+    (SELECT count() FROM signoz_metrics.time_series_v4 WHERE fingerprint = $fingerprint),
+    (SELECT count() FROM signoz_metrics.samples_v4 WHERE fingerprint = $fingerprint),
+    (SELECT count() FROM signoz_metadata.attributes_metadata WHERE resource_attributes['host.name'] = '$host'),
+    (SELECT toUInt8(count() > 0) FROM signoz_logs.tag_attributes_v2 WHERE tag_type = 'tag' AND tag_key = 'prompt' AND string_value = 'prompt of $host'),
+    (SELECT toUInt8(count() > 0) FROM signoz_traces.tag_attributes_v2 WHERE tag_type = 'tag' AND tag_key = 'prompt' AND string_value = 'prompt of $host'),
+    (SELECT toUInt8(count() > 0) FROM signoz_traces.tag_attributes_v2 WHERE tag_type = 'spanfield' AND tag_key = 'name' AND string_value = 'span of $host')
+    FORMAT TSV"
+}
+present() { ! counts "$1" | tr '\t' '\n' | grep -qx 0; }
+gone() { [ -z "$(counts "$1" | tr '\t' '\n' | grep -vx 0)" ]; }
+unchanged() {
+  local now
+  now=$(counts "$1")
+  [ "$now" = "${seeded[$1]}" ] || { echo "     $1: seeded ${seeded[$1]}, now $now"; return 1; }
+}
+# exact deletes of what seed and seed_collector wrote, independent of the purge under test
+unseed() {
+  local host values=() fingerprints=() traces=() names=() project
+  for host in "${seeded_hosts[@]}"; do
+    [[ $host =~ ^t-[a-z]+-$suffix(-x)?$ ]] || { echo "signoz-purge-test: unseed refuses '$host', not a host of this run" >&2; return 1; }
+    values+=("'$host'" "'project:$host'")
+    names+=("'prompt of $host'" "'span of $host'" "'late prompt of $host'" "'late span of $host'")
+    traces+=("'$(trace_of "$host")'")
+    fingerprints+=("$(fingerprint_of "$host")")
+    for project in projects default; do fingerprints+=("$(fingerprint_of "collector-$project-$host")"); done
+  done
+  names+=("'$shared'")
+  local IFS=,
+  local in="(${values[*]})" fps="(${fingerprints[*]})"
+  local statements=(
+    "signoz_logs.logs_v2 WHERE resources_string['host.name'] IN $in"
+    "signoz_logs.logs_v2_resource WHERE JSONExtractString(labels, 'host.name') IN $in"
+    "signoz_traces.signoz_index_v3 WHERE resources_string['host.name'] IN $in"
+    "signoz_traces.traces_v3_resource WHERE JSONExtractString(labels, 'host.name') IN $in"
+    "signoz_traces.trace_summary WHERE trace_id IN (${traces[*]})"
+    "signoz_traces.top_level_operations WHERE serviceName IN $in"
+    "signoz_logs.tag_attributes_v2 WHERE string_value IN $in OR string_value IN (${names[*]})"
+    "signoz_traces.tag_attributes_v2 WHERE string_value IN $in OR string_value IN (${names[*]})"
+    "signoz_metrics.metadata WHERE attr_string_value IN $in"
+    "signoz_metadata.attributes_metadata WHERE resource_attributes['host.name'] IN $in OR (resource_attributes['service.name'] = 'worker-metrics' AND attributes['instance'] IN $in)"
+    "signoz_meter.samples WHERE JSONExtractString(labels, 'host.name') IN $in"
+    "signoz_meter.samples_agg_1d WHERE JSONExtractString(labels, 'host.name') IN $in"
+  )
+  local table
+  for table in samples_v4 samples_v4_agg_5m samples_v4_agg_30m time_series_v4 time_series_v4_6hrs time_series_v4_1day time_series_v4_1week; do
+    statements+=("signoz_metrics.$table WHERE fingerprint IN $fps")
+  done
+  local statement left=() tables=()
+  for statement in "${statements[@]}"; do
+    [ "$(ch -q "SELECT count() FROM $statement")" = 0 ] || ch --lightweight_deletes_sync=2 --allow_nondeterministic_mutations=1 -q "DELETE FROM $statement" || return 1
+    left+=("(SELECT count() FROM $statement)")
+  done
+  mapfile -t tables < <(printf '%s\n' "${statements[@]%% *}" | sort -u)
+  "$purge" rewrite "${tables[@]}" >"$work/unseed-rewrite" 2>&1 || { sed 's/^/     /' "$work/unseed-rewrite"; return 1; }
+  IFS=+
+  [ "$(ch -q "SELECT ${left[*]}")" = 0 ]
+}
+purged_tables() { sed -n "s/^DELETE FROM \(signoz_[a-z_]*\)\.\([a-z0-9_]*\)$/('\1', '\2')/p" "$1" | sort -u | paste -sd, -; }
+unmasked() { local tables; tables=$(purged_tables "$1") && [ -n "$tables" ] && [ "$(ch -q "SELECT count() FROM system.parts WHERE active AND has_lightweight_delete AND (database, table) IN ($tables)")" = 0 ]; }
+unfinished() { ch -q "SELECT count() FROM system.mutations WHERE NOT is_done AND startsWith(database, 'signoz')"; }
+late_unmasked() { [ "$(sed -n 's/^DELETE FROM //p' "$work/late" | sort -u | paste -sd' ' -)" = "signoz_meter.samples signoz_meter.samples_agg_1d" ] && unmasked "$work/late"; }
+budget() { sed -n "s/^$1=//p" "$purge"; }
+on_disk() { ch --apply_deleted_mask=0 -q "SELECT (SELECT count() FROM signoz_logs.logs_v2 WHERE resources_string['host.name'] = '$1') + (SELECT count() FROM signoz_traces.signoz_index_v3 WHERE resources_string['host.name'] = '$1') + (SELECT count() FROM signoz_metrics.time_series_v4 WHERE fingerprint = $(fingerprint_of "$1")) + (SELECT count() FROM signoz_metrics.samples_v4 WHERE fingerprint = $(fingerprint_of "$1"))"; }
+logs_bytes() { ch -q "SELECT sum(bytes_on_disk) FROM system.parts WHERE active AND database = 'signoz_logs' AND table = 'logs_v2'"; }
+leftovers() { [ "$(ch -q "SELECT (SELECT count() FROM system.mutations WHERE NOT is_done AND position(command, 'signoz-purge-') > 0) + (SELECT count() FROM system.tables WHERE database = '${HELPER_PREFIX%%.*}' AND startsWith(name, '${HELPER_PREFIX#*.}'))")" = 0 ]; }
+shared_kept() { [ "$(ch -q "SELECT (SELECT toUInt8(count() > 0) FROM signoz_logs.tag_attributes_v2 WHERE tag_key = 'model' AND string_value = '$shared') + (SELECT toUInt8(count() > 0) FROM signoz_traces.tag_attributes_v2 WHERE tag_key = 'model' AND string_value = '$shared')")" = "$1" ]; }
+unlocked() { flock -n "$LOCK" true; }
+
+suffix=$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')
+target=t-purge-$suffix
+shared=signoz-purge-test-shared-$suffix
+neighbour=$target-x
+kept=t-keep-$suffix
+stale=t-stale-$suffix
+stopped=t-stop-$suffix
+first=t-first-$suffix
+second=t-second-$suffix
+socketed=t-sock-$suffix
+hangup=t-hang-$suffix
+late=t-late-$suffix
+declare -A seeded
+for host in "$target" "$neighbour" "$kept" "$stale" "$stopped" "$first" "$second" "$socketed" "$hangup" "$late"; do
+  seeded_hosts+=("$host")
+  seed "$host"
+  seeded[$host]=$(counts "$host")
+  check "$host seeded in every table" present "$host"
+done
+
+seed_collector "$target" projects
+seed_collector "$target" default
+seed_collector "$neighbour" projects
+"$purge" project "$target" >"$work/target"
+check "project mode purges logs, traces, metrics and metadata of the project" gone "$target"
+check "project mode rewrites the parts it deleted from: the project's rows are gone from the disk, not only masked" [ "$(on_disk "$target")" = 0 ]
+check "project mode leaves no deleted-row mask in the active parts of the tables it purges" unmasked "$work/target"
+check "a socket purge fits RuntimeMaxSec of its unit: lock wait, pauses between passes, RECLAIM_SECONDS and STOP_WAIT_SECONDS of the cleanup leave at least 300 s for the deletes" sh -c '[ -n "$1" ] && [ $(($2 + $3 + ($4 - 1) * $5 + $6 + 300)) -le "$1" ]' _ "$(sed -n 's/^RuntimeMaxSec=//p' /etc/systemd/system/signoz-purge@.service)" "$(budget LOCK_WAIT_SECONDS)" "$(budget RECLAIM_SECONDS)" "$(budget PASSES)" "$(budget SETTLE_SECONDS)" "$(budget STOP_WAIT_SECONDS)"
+check "project mode purges the host-observed collector series and attribute metadata of the instance of project projects" [ "$(collector_counts "$target" projects)" = "$(printf '0\t0\t0\t0')" ]
+check "project mode keeps the collector series and attribute metadata of a same-named instance of another Incus project" [ "$(collector_counts "$target" default | cut -f1,2,4)" = "$(printf '1\t1\t1')" ]
+check "project mode keeps the collector series of an instance that only starts with the name" [ "$(collector_counts "$neighbour" projects)" = "$(printf '1\t1\t1\t1')" ]
+check "project mode keeps a tag value other hosts still report" shared_kept 2
+check "project mode keeps a name that only starts with the project" unchanged "$neighbour"
+check "project mode keeps another host" unchanged "$kept"
+
+mapfile -t kept_hosts < <(ch -q "SELECT DISTINCT JSONExtractString(labels, 'host.name') AS h FROM signoz_logs.logs_v2_resource WHERE h != '' AND h != '$stale'
+  UNION DISTINCT SELECT DISTINCT JSONExtractString(labels, 'host.name') AS h FROM signoz_metrics.time_series_v4 WHERE h != '' AND h != '$stale'
+  UNION DISTINCT SELECT DISTINCT JSONExtractString(labels, 'host.name') AS h FROM signoz_traces.traces_v3_resource WHERE h != '' AND h != '$stale'
+  UNION DISTINCT SELECT DISTINCT JSONExtractString(labels, 'host.name') AS h FROM signoz_meter.samples WHERE h != '' AND h != '$stale'
+  UNION DISTINCT SELECT DISTINCT resource_attributes['host.name'] AS h FROM signoz_metadata.attributes_metadata WHERE h != '' AND h != '$stale'
+  FORMAT TSV")
+"$purge" stale --list "${kept_hosts[@]}" > "$work/plan"
+pairs=$(sed -n '/^purged hosts and services:$/,/^rows each delete would remove:$/p' "$work/plan" | sed '1d;$d')
+planned=$(sed '1,/^rows each delete would remove:$/d' "$work/plan")
+check "stale plan lists the stale host" grep -q "^$stale	" <<<"$pairs"
+check "stale plan gives one well-formed count per delete" bash -c '[ -n "$1" ] && ! grep -qvE "^[0-9]+	signoz_[a-z_]+\.[a-z0-9_]+\$" <<<"$1"' _ "$planned"
+check "stale plan counts the stale host's rows" [ "$(awk -F'\t' '$2 == "signoz_logs.logs_v2" {print $1}' <<<"$planned")" -ge 1 ]
+cat >"$work/stall-sql" <<'STALL'
+#!/usr/bin/env bash
+if [ -n "${STALL_ON-}" ]; then case "$*" in *"$STALL_ON"*) date +%s >"$STALL_MARK"; exec sleep 600 ;; esac; fi
+if [ -n "${SLOW_ON-}" ]; then case "$*" in *"$SLOW_ON"*) date +%s >"$STALL_MARK"; sleep "$SLOW_SECONDS" ;; esac; fi
+if [ -n "${STALL_KILL-}" ]; then case "$*" in *"KILL QUERY"*) exec sleep 600 ;; esac; fi
+if [ -n "${SEND_THEN_FAIL_ON-}" ]; then case "$*" in *"$SEND_THEN_FAIL_ON"*) /usr/local/sbin/signoz-sql "$@" </dev/null; echo "Code: 210. DB::NetException: connection lost after the request, by the test stub" >&2; exit 210 ;; esac; fi
+if [ -n "${FAIL_ON-}" ]; then case "$*" in *"$FAIL_ON"*) date +%s >"$STALL_MARK"; echo "Code: 36. DB::Exception: refused by the test stub" >&2; exit 36 ;; esac; fi
+exec /usr/local/sbin/signoz-sql "$@"
+STALL
+sed -e 's/^RECLAIM_SECONDS=.*/RECLAIM_SECONDS=12/' -e "s|^CH=(/usr/local/sbin/signoz-sql |CH=($work/stall-sql |" "$purge" >"$work/purge-stall"
+chmod 755 "$work/stall-sql" "$work/purge-stall"
+stall_elapsed() { echo $(($(date +%s) - $(cat "$work/stall-mark" 2>/dev/null || echo 0))); }
+# a stale purge deletes every host it is not told to keep: the test runs one only on a ClickHouse holding nothing but test hosts
+if isolated; then
+  "$purge" stale --purge "${kept_hosts[@]}" >/dev/null
+  check "stale mode purges a host outside the kept list" gone "$stale"
+  check "stale mode rewrites the parts it deleted from: the stale host's rows are gone from the disk" [ "$(on_disk "$stale")" = 0 ]
+  check "stale mode keeps a kept host" unchanged "$kept"
+  check "stale mode keeps another kept host" unchanged "$neighbour"
+  bulk=t-bulk-$suffix
+  seeded_hosts+=("$bulk")
+  empty=$(logs_bytes)
+  ch -q "INSERT INTO signoz_logs.logs_v2 (ts_bucket_start, resource_fingerprint, timestamp, id, body, resources_string) SELECT intDiv(toUnixTimestamp(now()), 1800) * 1800, '$bulk', toUnixTimestamp64Nano(now64(9)) + number, concat('$bulk-', toString(number)), randomPrintableASCII(500), map('host.name', '$bulk', 'service.name', 'project:$bulk') FROM numbers(100000)"
+  filled=$(logs_bytes)
+  "$purge" project "$bulk" >"$work/bulk"
+  emptied=$(logs_bytes)
+  check "project mode gives back at once the disk bytes of the purged rows (active parts of logs_v2: $empty before the rows, $filled with them, $emptied after the purge; $(grep -c '^APPLY DELETED MASK ' "$work/bulk") partitions rewritten in $(awk '/^APPLY DELETED MASK / {s += $(NF - 1)} END {print s + 0}' "$work/bulk") ms, logs_v2 in $(awk '/^APPLY DELETED MASK signoz_logs.logs_v2 / {s += $(NF - 1)} END {print s + 0}' "$work/bulk") ms)" sh -c '[ $(($2 - $1)) -gt 10000000 ] && [ $(($3 - $1)) -lt $((($2 - $1) / 20)) ]' _ "$empty" "$filled" "$emptied"
+  stuck=t-stuck-$suffix
+  seeded_hosts+=("$stuck")
+  seed "$stuck"
+  sed -e 's/^RECLAIM_SECONDS=.*/RECLAIM_SECONDS=15/' -e '/^reclaim() {$/a\
+  ch -q "SYSTEM STOP MERGES signoz_logs.logs_v2"; date +%s >"$STALL_MARK"' "$purge" >"$work/purge-short"
+  chmod 755 "$work/purge-short"
+  merges_stopped=signoz_logs.logs_v2
+  status=0
+  rm -f "$work/stall-mark"
+  STALL_MARK=$work/stall-mark "$work/purge-short" project "$stuck" >"$work/stuck" 2>&1 || status=$?
+  elapsed=$(stall_elapsed)
+  stuck_mutations=$(unfinished)
+  stuck_on_disk=$(on_disk "$stuck")
+  ch -q "SYSTEM START MERGES $merges_stopped" && merges_stopped=
+  before=$failures
+  check "a rewrite still running when RECLAIM_SECONDS runs out (copy with 15 s, merges of logs_v2 stopped): exit 1 as soon as no polling read fits before the deadline ($elapsed s after the rewrite stage started), the deadline named, its mutation killed, rows purged but still on the disk" sh -c '[ "$1" = 2 ] && [ "$2" = 1 ] && [ "$6" -le 12 ] && grep -q "signoz_logs.logs_v2 partition .* not rewritten within RECLAIM_SECONDS (15 s), mutation .* killed; rows purged" "$3" && [ "$4" = 0 ] && [ "$5" -gt 0 ]' _ "$(diff "$purge" "$work/purge-short" | grep -c '^>')" "$status" "$work/stuck" "$stuck_mutations" "$stuck_on_disk" "$elapsed"
+  [ "$failures" = "$before" ] || { echo "     status $status, mutations $stuck_mutations, on disk $stuck_on_disk"; sed 's/^/     /' "$work/stuck"; }
+  check "the purged rows of the stopped rewrite stay purged" gone "$stuck"
+  "$purge" project "$stuck" >"$work/stuck-again"
+  check "the next purge rewrites the masks an earlier purge left ($(grep -c '^APPLY DELETED MASK signoz_logs.logs_v2 ' "$work/stuck-again") logs_v2 partitions): rows gone from the disk, no mutation left" sh -c '[ "$1" = 0 ] && [ "$2" = 0 ]' _ "$(on_disk "$stuck")" "$(unfinished)"
+  check "the next purge leaves no deleted-row mask in the tables it purges" unmasked "$work/stuck-again"
+  check "test copy of the purge with a stalling client: two lines changed" [ "$(diff "$purge" "$work/purge-stall" | grep -c '^>')" = 2 ]
+  seeded_hosts+=("t-refused-$suffix")
+  seed "t-refused-$suffix"
+  rm -f "$work/stall-mark"
+  status=0
+  FAIL_ON="ALTER TABLE" STALL_MARK=$work/stall-mark "$work/purge-stall" project "t-refused-$suffix" >"$work/refused" 2>&1 || status=$?
+  elapsed=$(stall_elapsed)
+  check "a rewrite the server refuses: exit 1, the ClickHouse error named, the cleanup searches for the mutation, finds none and says why ($elapsed s after the refusal)" sh -c '[ "$1" = 1 ] && grep -q "submission of the rewrite of .* failed (ClickHouse error above)" "$2" && grep -q "no rewrite mutation of .* to kill (the submission was rejected or never registered)" "$2" && [ "$3" -le 25 ] && [ "$4" = 0 ]' _ "$status" "$work/refused" "$elapsed" "$(unfinished)"
+  "$purge" project "t-refused-$suffix" >/dev/null
+  sent=t-sent-$suffix
+  seeded_hosts+=("$sent")
+  seed "$sent"
+  sed -e '/^reclaim() {$/a\
+  ch -q "SYSTEM STOP MERGES signoz_logs.logs_v2"' "$work/purge-stall" >"$work/purge-sent"
+  chmod 755 "$work/purge-sent"
+  merges_stopped=signoz_logs.logs_v2
+  status=0
+  SEND_THEN_FAIL_ON="ALTER TABLE" "$work/purge-sent" project "$sent" >"$work/sent" 2>&1 || status=$?
+  sent_mutations=$(unfinished)
+  sent_on_disk=$(on_disk "$sent")
+  ch -q "SYSTEM START MERGES $merges_stopped" && merges_stopped=
+  check "a rewrite registered by ClickHouse whose client then fails (not a timeout): exit 1, the error named, the cleanup finds and kills the mutation, none left unfinished while merges are stopped, rows purged but still on the disk" sh -c '[ "$1" = 1 ] && grep -q "submission of the rewrite of signoz_logs.logs_v2 partition .* failed (ClickHouse error above)" "$2" && ! grep -q "no rewrite mutation" "$2" && [ "$3" = 0 ] && [ "$4" -gt 0 ]' _ "$status" "$work/sent" "$sent_mutations" "$sent_on_disk"
+  "$purge" project "$sent" >/dev/null
+  check "the next purge rewrites what the failed submission left: rows gone from the disk" [ "$(on_disk "$sent")" = 0 ]
+  eval "$(sed -n '/^CH=(/p; /^TIMEOUT_EXCEEDED=/p; /^CLIENT_MARGIN_SECONDS=/p; /^KILL_GRACE_SECONDS=/p; /^CANCEL_SECONDS=/p; /^CALL_RESERVE_SECONDS=/p; /^NO_TIME_LEFT=/p; /^ch_by() {$/,/^}$/p' "$purge")"
+  started=$SECONDS
+  mapped=0
+  ch_by $((SECONDS + CALL_RESERVE_SECONDS)) -q "SELECT 1" >/dev/null 2>&1 || mapped=$?
+  check "a call with no more than CALL_RESERVE_SECONDS left is not run and says so (NO_TIME_LEFT, not the 124 of a call stopped at its deadline)" sh -c '[ "$1" = "$2" ] && [ "$2" != 124 ] && [ "$3" -le 1 ]' _ "$mapped" "$NO_TIME_LEFT" "$((SECONDS - started))"
+  raw=0
+  /usr/local/sbin/signoz-sql --max_execution_time=1 -q "SELECT sleepEachRow(1) FROM numbers(10) SETTINGS max_block_size = 1 FORMAT Null" </dev/null 2>/dev/null || raw=$?
+  mapped=0
+  started=$SECONDS
+  ch_by $((SECONDS + 11)) -q "SELECT sleepEachRow(1) FROM numbers(30) SETTINGS max_block_size = 1 FORMAT Null" 2>/dev/null || mapped=$?
+  took=$((SECONDS - started))
+  check "a query stopped by the server's max_execution_time exits with TIMEOUT_EXCEEDED of signoz-purge ($raw), which ch_by reports as a deadline (124) within its 11 s deadline ($took s)" sh -c '[ "$1" = "$2" ] && [ "$3" = 124 ] && [ "$4" -ge 2 ] && [ "$4" -le 11 ]' _ "$raw" "$TIMEOUT_EXCEEDED" "$mapped" "$took"
+  eval "$(sed -n '/^CH=(/p' "$work/purge-stall")"
+  mapped=0
+  started=$SECONDS
+  STALL_ON="SELECT 'query and cancellation stalled'" STALL_KILL=1 STALL_MARK=$work/stall-mark ch_by $((SECONDS + 20)) -q "SELECT 'query and cancellation stalled'" 2>/dev/null || mapped=$?
+  took=$((SECONDS - started))
+  eval "$(sed -n '/^CH=(/p' "$purge")"
+  check "a query and its cancellation both stalled: ch_by reports the deadline (124) within its 20 s deadline plus 1 s of clock granularity ($took s)" sh -c '[ "$1" = 124 ] && [ "$2" -le 21 ]' _ "$mapped" "$took"
+  seeded_hosts+=("t-notime-$suffix")
+  seed "t-notime-$suffix"
+  rm -f "$work/stall-mark"
+  status=0
+  SLOW_ON="SELECT now()" SLOW_SECONDS=5 STALL_MARK=$work/stall-mark "$work/purge-stall" project "t-notime-$suffix" >"$work/late-alter" 2>&1 || status=$?
+  elapsed=$(stall_elapsed)
+  check "a submission left no time by a slow SELECT now(): exit 1, the deadline named, no search for a mutation never submitted ($elapsed s after the slow call)" sh -c '[ "$1" = 1 ] && grep -q "submission of the rewrite of .* not done within RECLAIM_SECONDS" "$2" && ! grep -q "no rewrite mutation" "$2" && [ "$3" -lt 8 ] && [ "$4" = 0 ]' _ "$status" "$work/late-alter" "$elapsed" "$(unfinished)"
+  "$purge" project "t-notime-$suffix" >/dev/null
+  for stall in has_lightweight_delete "ALTER TABLE"; do
+    host=t-stall$([ "$stall" = "ALTER TABLE" ] && echo submit || echo query)-$suffix
+    seeded_hosts+=("$host")
+    seed "$host"
+    rm -f "$work/stall-mark"
+    status=0
+    STALL_ON=$stall STALL_MARK=$work/stall-mark "$work/purge-stall" project "$host" >"$work/stalled" 2>&1 || status=$?
+    elapsed=$(stall_elapsed)
+    if [ "$stall" = "ALTER TABLE" ]; then expected="submission of the rewrite of signoz_logs.logs_v2 partition .* not done within RECLAIM_SECONDS (12 s)"; bound=30; else expected="reading the masked parts of signoz_logs.logs_v2 not done within RECLAIM_SECONDS (12 s)"; bound=10; fi
+    check "a stalled ClickHouse client during the rewrite ($stall): exit 1 within ${bound} s of the stall ($elapsed s), the timeout named, no mutation left, rows purged" sh -c '[ "$1" = 1 ] && [ "$2" -le "$3" ] && grep -q "$4" "$5" && [ "$6" = 0 ]' _ "$status" "$elapsed" "$bound" "$expected" "$work/stalled" "$(unfinished)"
+    check "the rows of the stalled purge ($stall) stay purged" gone "$host"
+    "$purge" project "$host" >/dev/null
+    check "the next purge after the stall ($stall) rewrites what it left: rows gone from the disk" [ "$(on_disk "$host")" = 0 ]
+  done
+else
+  echo "skip stale --purge: this ClickHouse holds data other than the test's, only the plan is checked"
+  "$purge" project "$stale" >/dev/null
+  check "stale test host removed by a project purge" gone "$stale"
+fi
+
+status=0
+setsid "$purge" project "$stopped" > "$work/stopped" 2>&1 &
+pid=$!
+# cut once the logs themselves are gone: an attribute value deleted after its log would then be lost for good
+for _ in $(seq 600); do
+  grep -qx 'DELETE FROM signoz_logs.logs_v2_resource' "$work/stopped" && break
+  kill -0 "$pid" 2>/dev/null || break
+  sleep 0.1
+done
+kill -TERM -- "-$pid"
+wait "$pid" || status=$?
+check "interrupted purge exits on TERM" [ "$status" = 143 ]
+check "interrupted purge leaves no mutation nor helper table" leftovers
+check "interrupted purge releases the lock" unlocked
+"$purge" project "$stopped" >/dev/null
+check "purge after an interruption completes" gone "$stopped"
+
+"$purge" project "$late" > "$work/late" 2>&1 &
+pid=$!
+for _ in $(seq 600); do
+  grep -q '^DELETE FROM signoz_logs.logs_v2_resource' "$work/late" && break
+  kill -0 "$pid" 2>/dev/null || break
+  sleep 0.1
+done
+late_span "$late"
+seed "$late"
+status=0
+wait "$pid" || status=$?
+check "rows arriving during a purge are purged by a later pass" bash -c "[ $status = 0 ] && grep -q 'rows arrived during pass 1' $work/late"
+check "the late rows are gone" gone "$late"
+check "a span arriving under an already captured trace id is purged with its new attribute value" late_span_gone "$late"
+
+"$purge" project "$first" > "$work/first" 2>&1 & one=$!
+"$purge" project "$second" > "$work/second" 2>&1 & two=$!
+one_status=0 two_status=0
+wait "$one" || one_status=$?
+wait "$two" || two_status=$?
+check "concurrent purges both succeed" [ "$one_status$two_status" = 00 ]
+check "one concurrent purge waits for the other" [ "$(cat "$work/first" "$work/second" | grep -c 'waiting for another purge')" = 1 ]
+check "the first concurrent purge erased its project" gone "$first"
+check "the second concurrent purge erased its project" gone "$second"
+check "neighbour kept through every purge" unchanged "$neighbour"
+
+send() {
+  runuser -u "$1" -- node -e '
+    const [path, payload, mode] = process.argv.slice(1)
+    const socket = require("net").createConnection(path)
+    socket.on("connect", () => (mode === "hangup" ? socket.end(JSON.parse(payload), () => socket.destroy()) : socket.write(JSON.parse(payload))))
+    socket.pipe(process.stdout)
+    socket.on("error", (error) => { console.error(error.code); process.exit(3) })' "$SOCKET" "$2" "${3:-}"
+}
+answers() { send adminui "$1" | tail -1 | grep -qx "signoz-purge-status $2"; }
+refuses() { local output; output=$(send adminui "$1"); [ "$(tail -1 <<<"$output")" = "signoz-purge-status 2" ] && grep -qF "$2" <<<"$output"; }
+check "adminui purges a project through the socket" answers "\"$socketed\\n\"" 0
+# the held lock keeps the socket purge waiting inside its unit, so the cleanup meets it still running
+flock "$LOCK" sleep 60 &
+holder=$!
+rm -f "$PENDING/$socketed"
+send adminui "\"$socketed\\n\"" >/dev/null &
+for _ in $(seq 100); do [ -n "$(socket_purges)" ] && break; sleep 0.1; done
+running=$(socket_purges)
+stopped=0
+stop_socket_purges || stopped=$?
+kill "$holder"
+wait
+check "a socket purge still running is stopped by the cleanup, unit down, nothing recorded after it" bash -c '[ -n "$1" ] && [ "$2" = 0 ] && [ -z "$(systemctl list-units --plain --no-legend --state=active,activating,deactivating "$1")" ] && [ ! -e "$3" ]' _ "$running" "$stopped" "$PENDING/$socketed"
+check "the socket purge erased the project" gone "$socketed"
+check "the socket refuses a reserved name" answers '"admin\n"' 2
+check "the socket refuses an invalid name" answers '"a;b\n"' 2
+check "the socket refuses a line longer than a project name" refuses "\"$(printf 'x%.0s' {1..200})\\n\"" "longer than a project name"
+check "the socket refuses a NUL byte" refuses "\"$kept\\u0000x\\n\"" "NUL byte"
+check "the socket refuses data after the request line" refuses "\"$kept\\nadmin\\n\"" "data after the request line"
+check "the socket refuses a NUL byte after the request line" refuses "\"$kept\\n\\u0000\"" "data after the request line"
+check "the socket refuses a request without a line end" refuses "\"$kept\"" "no complete request line"
+check "the refusals left the kept host" unchanged "$kept"
+check "another user cannot connect to the socket" bash -c "$(declare -f send); SOCKET=$SOCKET; send nobody '\"$kept\\n\"' 2>&1 | grep -qx EACCES"
+since=$(date '+%Y-%m-%d %H:%M:%S')
+send adminui "\"$hangup\\n\"" hangup >/dev/null || true
+for _ in $(seq 300); do
+  journalctl -t signoz-purge --since "$since" -q -o cat | grep -q "^request $hangup exited" && break
+  sleep 0.2
+done
+check "a client hang-up ends the purge and is logged" bash -c "journalctl -t signoz-purge --since '$since' -q -o cat | grep -qx 'request $hangup exited [1-9][0-9]*'"
+check "the hang-up left no mutation nor helper table" leftovers
+check "the hang-up released the lock" unlocked
+check "the lock lives in a root-only directory" bash -c "[ \"\$(stat -c '%a %U' /run/signoz-purge)\" = '700 root' ] && [ ! -e /run/signoz-purge.lock ]"
+check "finished purge units are collected" bash -c "[ -z \"\$(systemctl list-units --all --plain --no-legend 'signoz-purge@*' | grep -v ' active ')\" ]"
+as_adminui() { runuser -u adminui -- systemctl "$@" >/dev/null 2>&1; }
+check "adminui cannot start a purge unit" bash -c "$(declare -f as_adminui); ! as_adminui start signoz-purge@t-unit-$suffix.service"
+check "adminui cannot start a purge unit in flush mode" bash -c "$(declare -f as_adminui); ! as_adminui --job-mode=flush start signoz-purge@t-unit-$suffix.service"
+check "adminui cannot stop the socket" bash -c "$(declare -f as_adminui); ! as_adminui stop signoz-purge.socket"
+check "no purge mutation nor helper table left" leftovers
+check "lock free at the end" unlocked
+
+"$purge" project "$neighbour" >/dev/null
+"$purge" project "$kept" >/dev/null
+"$purge" project "$hangup" >/dev/null
+check "neighbour test host removed" gone "$neighbour"
+check "kept test host removed" gone "$kept"
+check "hang-up test host removed" gone "$hangup"
+check "neighbour collector series removed with its project" [ "$(collector_counts "$neighbour" projects)" = "$(printf '0\t0\t0\t0')" ]
+check "a tag value no remaining host reports is removed with the last one" shared_kept 0
+purged_at=$(pending_of "$kept")
+check "a project purge records its late re-purge" [ -n "$purged_at" ]
+check "an entry waits until SigNoz has flushed its meter past the deletion" sh -c 'flushed=$(/usr/local/sbin/signoz-sql -q "SELECT max(unix_milli) FROM signoz_meter.samples" </dev/null) && [ "$flushed" -le $(($4 * 1000)) ] || exit 0; "$1" late "$2" >/dev/null && [ "$(cat "$3/$2")" = "$4" ]' _ "$purge" "$kept" "$PENDING" "$purged_at"
+# the entry's own time is used and the test never writes an entry itself
+late_case() {
+  meter "$kept" $((purged_at - 600))
+  meter "$kept" $((purged_at + 1200))
+  meter "$kept" $((purged_at + 4000))
+  "$purge" project-late "$kept" "$purged_at" >"$work/late"
+}
+if [ -d "${ISOLATED_INCUS%/*}" ]; then
+  flush=t-flush-$suffix
+  seeded_hosts+=("$flush")
+  meter "$kept" $((purged_at - 600))
+  meter "$flush" $((purged_at + 1))
+  late_status=0
+  "$purge" late "$kept" >/dev/null || late_status=$?
+  check "the first meter flush after the deletion triggers the late re-purge: entry cleared, meter rows of the project gone" sh -c '[ "$1" = 0 ] && [ -z "$2" ] && [ "$3" = 0 ]' _ "$late_status" "$(pending_of "$kept")" "$(meter_count "$kept")"
+  "$purge" project "$flush" >/dev/null
+  "$purge" project "$kept" >/dev/null
+  purged_at=$(pending_of "$kept")
+  late_case
+  check "late re-purge of a name that does not exist again removes every meter row of the name, a first flush more than an hour after the deletion included, and clears the entry" sh -c '[ -z "$1" ] && [ "$2" = 0 ]' _ "$(pending_of "$kept")" "$(meter_count "$kept")"
+  "$purge" project "$kept" >/dev/null
+  # deleted at 23:50 UTC: its last meter row, at 00:20 the next day, opens that day's aggregate
+  next_day=$((($(date +%s) / 86400 - 1) * 86400))
+  meter "$kept" $((next_day + 1201))
+  before=$(day_count "$kept" "$next_day")
+  "$purge" project-late "$kept" $((next_day - 600)) >/dev/null
+  check "late re-purge of a deletion just before midnight also removes the next day's aggregate" [ "$before:$(day_count "$kept" "$next_day")" = "1:0" ]
+  "$purge" project "$kept" >/dev/null
+  purged_at=$(pending_of "$kept")
+  echo "$kept" >>"$ISOLATED_INCUS"
+  seed "$kept"
+  recreated=$(counts "$kept")
+  late_case
+  check "late re-purge of a name created again keeps the shared hour and the new project's data" sh -c '[ "$1" = 2 ] && [ "$2" = "$3" ]' _ "$(meter_count "$kept")" "$(counts "$kept")" "$recreated"
+  check "late re-purge leaves no deleted-row mask in the meter tables it purges (signoz_meter.samples and samples_agg_1d)" late_unmasked
+  sed -i "/^$kept\$/d" "$ISOLATED_INCUS"
+  "$purge" project "$kept" >/dev/null
+  purged_at=$(pending_of "$kept")
+  meter "$kept" $((purged_at + 1200))
+  status=0
+  STALL_ON=has_lightweight_delete STALL_MARK=$work/stall-mark "$work/purge-stall" project-late "$kept" "$purged_at" >"$work/late-stall" 2>&1 || status=$?
+  check "a late re-purge whose rewrite fails exits 1 and keeps its pending entry for the next timer run" sh -c '[ "$1" = 1 ] && [ -n "$3" ] && [ "$2" = "$3" ] && grep -q "not done within RECLAIM_SECONDS" "$4"' _ "$status" "$(pending_of "$kept")" "$purged_at" "$work/late-stall"
+  "$purge" project-late "$kept" "$purged_at" >/dev/null
+  check "the next late re-purge rewrites the meter tables, then clears the entry" sh -c '[ -z "$1" ] && [ "$2" = 0 ]' _ "$(pending_of "$kept")" "$(meter_count "$kept")"
+else
+  echo "skip late re-purge cases: they need the isolated harness's Incus stub"
+fi
+split=t-split-$suffix
+seeded_hosts+=("$split")
+for day in 0 1; do ch -q "INSERT INTO signoz_logs.logs_v2 (ts_bucket_start, resource_fingerprint, timestamp, id, body, resources_string) VALUES (intDiv(toUnixTimestamp(now()) - $day * 86400, 1800) * 1800, '$split', toUnixTimestamp64Nano(now64(9)) - $day * 86400000000000, '$split-$day', 'signoz-purge-test', map('host.name', '$split', 'service.name', 'project:$split'))"; done
+check "a host seeded in two partitions of logs_v2 for the cleanup case" [ "$(ch -q "SELECT uniqExact(_partition_id) FROM signoz_logs.logs_v2 WHERE resources_string['host.name'] = '$split'")" = 2 ]
+check "test cleanup removes what the purge keeps on purpose (collector series of the other Incus project)" unseed
+check "test cleanup rewrites every partition it deleted from: the two-partition host is gone from the disk" [ "$(on_disk "$split")" = 0 ]
+check "test cleanup leaves no deleted-row mask in the active parts of the tables the purge handles" unmasked "$work/target"
+seeded_hosts=()
+
+[ "$failures" = 0 ] || { echo "signoz-purge-test: $failures failures" >&2; exit 1; }
+echo "signoz-purge-test: all checks passed"
