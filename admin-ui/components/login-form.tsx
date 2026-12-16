@@ -11,7 +11,8 @@ import { Label } from "@/components/ui/label"
 export function LoginForm() {
   const t = useTranslations()
   const [state, action, pending] = useActionState(login, null)
-  const error = state && !state.ok ? state.error : null
+  const failure = state && !state.ok ? state : null
+  const error = failure?.error ?? null
   return (
     <form action={action} className="flex flex-col gap-3">
       <div className="flex flex-col gap-1.5">
@@ -19,7 +20,7 @@ export function LoginForm() {
         <Input id="password" name="password" type="password" autoComplete="current-password" required autoFocus aria-invalid={error ? true : undefined} aria-describedby={error ? "login-error" : undefined} />
         {error && (
           <p id="login-error" role="alert" className="text-xs text-destructive" data-testid="login-error">
-            {t(`errors.${error}`)}
+            {t(`errors.${error}`, failure?.values)}
           </p>
         )}
       </div>

@@ -1,7 +1,10 @@
+import { readdirSync } from "node:fs"
+import { basename, dirname, join } from "node:path"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { APP_ENV } from "../support/app-env"
 import { RELAY } from "../support/happier-status"
 import { CLI_SETTINGS } from "@/lib/cli-config"
+import { LOGIN_BLOCK_MINUTES } from "@/lib/auth/rate-limit"
 import { RELAY_FILE } from "@/lib/site"
 
 const state = vi.hoisted(() => ({
@@ -12,7 +15,6 @@ const state = vi.hoisted(() => ({
   instances: [] as { name: string; config: Record<string, string> }[],
   prefix: { prefix: "proj-" } as { prefix: string } | { error: string },
   relay: {} as { relay: string } | { error: string },
-  tsAuthKey: "",
   tailnet: [] as string[] | Error,
   tailnetDomains: [] as string[],
   tailnetDomain: { domain: "example.ts.net" } as { domain: string } | { error: string },
@@ -27,11 +29,6 @@ vi.mock("next/headers", () => ({
 }))
 
 vi.mock("@/lib/auth/password", () => ({ verifyPassword: vi.fn() }))
-
-vi.mock("@/lib/env", async (original) => {
-  const real = await original<typeof import("@/lib/env")>()
-  return { ...real, env: () => ({ ...real.env(), TS_AUTHKEY: state.tsAuthKey }) }
-})
 
 vi.mock("@/lib/site", async (original) => ({ ...(await original<typeof import("@/lib/site")>()), tailnetDomain: async () => state.tailnetDomain, projectPrefix: async () => state.prefix, happierRelay: async () => state.relay }))
 
@@ -66,6 +63,7 @@ vi.mock("@/lib/server", async (original) => ({
 const actions = await import("@/app/actions")
 const { verifyPassword } = await import("@/lib/auth/password")
 const { provisionSteps } = await import("@/lib/worker/pipelines")
+const { workerAuthKeys } = await import("@/lib/server")
 const { loginLimiter } = await import("@/lib/auth/rate-limit")
 const { createSessionToken, deriveSessionKey, SESSION_COOKIE } = await import("@/lib/auth/session")
 
@@ -95,7 +93,6 @@ beforeEach(() => {
   state.instances = []
   state.prefix = { prefix: "proj-" }
   state.relay = { relay: RELAY }
-  state.tsAuthKey = "tskey-global"
   state.tailnet = []
   state.tailnetDomains.length = 0
   state.tailnetDomain = { domain: "example.ts.net" }
@@ -138,7 +135,14 @@ describe("pages without a session", () => {
     ["/projects/new", () => import("@/app/(admin)/projects/new/page")],
     ["/deleted", () => import("@/app/(admin)/deleted/page")],
     ["/projects/[name]", () => import("@/app/(admin)/projects/[name]/page")],
+    ["/automations", () => import("@/app/(admin)/automations/page")],
+    ["/backups", () => import("@/app/(admin)/backups/page")],
   ]
+
+  it("covers every page behind the session", () => {
+    const routes = readdirSync(join(import.meta.dirname, "../../app/(admin)"), { recursive: true, encoding: "utf8" }).filter((path) => basename(path) === "page.tsx").map((path) => `/${dirname(path)}`.replace(/\/\.$/, "/"))
+    expect(routes.sort()).toEqual(pages.map(([route]) => route).sort())
+  })
 
   it.each(pages)("%s redirects to /login before any work", async (_route, load) => {
     const page = (await load()).default
@@ -195,11 +199,11 @@ describe("project creation", () => {
     expect(provisionSteps).not.toHaveBeenCalled()
   })
 
-  it("sends the form token to the new container and never returns it", async () => {
+  it("sends the form token and the auth key factory of the OAuth client to the new container and never returns the token", async () => {
     signIn()
     state.incusOpen = true
     expect(await redirectTarget(actions.createProject(null, form("ghp_from_the_form")))).toBe("/projects/alpha?tab=operations")
-    expect(vi.mocked(provisionSteps).mock.calls[0][3]).toEqual({ image: "template", tailnetDomain: "example.ts.net", hostname: "proj-alpha", secrets: { tsAuthKey: "tskey-global", githubToken: "ghp_from_the_form" } })
+    expect(vi.mocked(provisionSteps).mock.calls[0][3]).toEqual({ image: "template", tailnetDomain: "example.ts.net", hostname: "proj-alpha", secrets: { githubToken: "ghp_from_the_form", authKeys: workerAuthKeys } })
   })
 
   it("refuses to create a project under a Tailscale name another container already has", async () => {
@@ -379,7 +383,7 @@ describe("login", () => {
     verify.mockResolvedValue(false)
     for (let i = 0; i < 5; i++) expect(await actions.login(null, passwordForm())).toEqual({ ok: false, error: "invalidPassword" })
     verify.mockClear()
-    expect(await actions.login(null, passwordForm())).toEqual({ ok: false, error: "rateLimited" })
+    expect(await actions.login(null, passwordForm())).toEqual({ ok: false, error: "rateLimited", values: { minutes: String(LOGIN_BLOCK_MINUTES) } })
     expect(verify).not.toHaveBeenCalled()
   })
 

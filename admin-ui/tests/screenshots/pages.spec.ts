@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs"
+import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { expect, test, type Page } from "@playwright/test"
 import fr from "../../messages/fr.json" with { type: "json" }
@@ -6,7 +6,7 @@ import { E2E_HISTORY_DIR } from "../support/e2e"
 import { STALE_DEVICE } from "../support/fixture/fake-apis"
 import { hostFile } from "../support/fixture/paths"
 import { login, shoot, type Viewport } from "../support/fixture/shoot"
-import { expectHeaderChipsApart, expectHeaderChipsOnOneLine } from "../support/project-header"
+import { expectHeaderChipsApart, expectHeaderChipsOnOneLine, expectReasonUnderActions } from "../support/project-header"
 import { PROJECTS_FILE, RELAY_FILE, SERVICES_FILE } from "@/lib/site"
 import { LONG_NAME, writeHost } from "../support/fixture/world"
 import { PROJECT_TABS } from "@/lib/project-tabs"
@@ -28,6 +28,14 @@ function recordUpdates(project: string, count: number) {
   writeFileSync(join(E2E_HISTORY_DIR, `${project}.jsonl`), `${lines.join("\n")}\n`)
 }
 
+const KEY_CHAIN = { code: "commandFailed", values: { code: 1, detail: "backend error: invalid key" }, cleanup: { code: "tailscaleKeyNotDeleted", values: { key: "kFixtureKeyCNTRL", message: "Tailscale refused to delete auth key kFixtureKeyCNTRL (500)" }, cleanup: { code: "sliceNotStopped", values: { code: 1 } } } }
+
+function recordFailedJoin(project: string) {
+  const createdAt = Date.now() - 60_000
+  const steps = [{ id: "create", state: "done" }, { id: "start", state: "done" }, { id: "waitTailscaled", state: "done" }, { id: "tailscale", state: "failed", error: KEY_CHAIN }, { id: "hostKey", state: "skipped" }, { id: "github", state: "done" }, { id: "clone", state: "done" }, { id: "recordRepoPath", state: "done" }, { id: "startBrowser", state: "skipped" }, { id: "trustRepository", state: "done" }]
+  appendFileSync(join(E2E_HISTORY_DIR, `${project}.jsonl`), `${JSON.stringify({ id: "00000000-0000-4000-8000-999999999999", kind: "provision", project, state: "failed", createdAt, finishedAt: createdAt + 140_000, steps, info: {}, awaitingInput: false, cancelRequested: false, output: "" })}\n`)
+}
+
 const heading = async (page: Page) => expect(page.getByRole("heading", { level: 1 })).toBeVisible()
 const visit = (path: string, ready: (page: Page, viewport: Viewport) => Promise<void> = heading) => async (page: Page, viewport: Viewport) => {
   await page.goto(path)
@@ -45,6 +53,7 @@ test("captures every page at desktop and mobile width, each width from its first
       await expect(shot.getByRole("columnheader")).toHaveCount(3)
       const table = shot.locator('[data-slot="table-container"]')
       expect(await table.evaluate((container) => container.scrollWidth > container.clientWidth)).toBe(viewport === "mobile")
+      expect(await table.evaluate((container) => getComputedStyle(container).backgroundAttachment)).toBe("local, local, scroll, scroll")
       if (viewport === "mobile") await shoot(context, "projects-scrolled", async (scrolled) => {
         await scrolled.goto("/")
         const tailscale = scrolled.getByTestId(`project-${NAME}`).getByTestId("tailscale-name")
@@ -62,6 +71,7 @@ test("captures every page at desktop and mobile width, each width from its first
   await expect(page.getByTestId("tab-operations")).toHaveAttribute("data-state", "active")
   await expect(page.getByTestId("job-provision").first()).toHaveAttribute("data-state", "failed")
   recordUpdates(LONG_NAME, RECORDED_UPDATES)
+  recordFailedJoin(LONG_NAME)
   for (const [project, label] of [[NAME, "project"], [LONG_NAME, "project-long"]]) {
     for (const tab of ["overview", "guidance", "connections", "operations"]) {
       await shoot(context, `${label}-${tab}`, async (shot, viewport) => {
@@ -83,6 +93,8 @@ test("captures every page at desktop and mobile width, each width from its first
         if (tab === "operations") await expect(shot.getByTestId("job-started").first()).toBeVisible()
         if (tab === "operations" && project === LONG_NAME) {
           await expect(shot.getByTestId("job-list").locator(":scope > li")).toHaveCount(15)
+          const tailscale = shot.getByTestId("job-provision").locator('[data-step="tailscale"]')
+          await expect(tailscale.locator('[data-testid^="step-error"]')).toHaveText([fr.jobs.error.commandFailed.replace("{code}", "1"), "backend error: invalid key", fr.jobs.error.tailscaleKeyNotDeleted.replace("{key}", "kFixtureKeyCNTRL").replace("{message}", "Tailscale refused to delete auth key kFixtureKeyCNTRL (500)"), fr.jobs.error.sliceNotStopped.replace("{code}", "1")])
           await expect(shot.getByRole("button", { name: fr.jobs.more })).toBeVisible()
         }
       })
@@ -91,13 +103,26 @@ test("captures every page at desktop and mobile width, each width from its first
   await shoot(context, "project-long-operations-more", async (shot) => {
     await shot.goto(`/projects/${LONG_NAME}?tab=operations`)
     await shot.getByRole("button", { name: fr.jobs.more }).click()
-    await expect(shot.getByTestId("job-list").locator(":scope > li")).toHaveCount(RECORDED_UPDATES)
+    await expect(shot.getByTestId("job-list").locator(":scope > li")).toHaveCount(RECORDED_UPDATES + 1)
     await expect(shot.getByRole("button", { name: fr.jobs.more })).toHaveCount(0)
   })
   await shoot(context, "project-stopped", visit("/projects/beta", async (shot, viewport) => {
     await expectHeaderChipsApart(shot)
+    await expectReasonUnderActions(shot)
     if (viewport === "desktop") await expectHeaderChipsOnOneLine(shot)
   }))
+  await shoot(
+    context,
+    "project-stopped-update-hint",
+    visit("/projects/beta", async (shot) => {
+      await shot.getByRole("button", { name: fr.updates.agents }).locator("..").hover()
+      const hint = shot.getByRole("tooltip")
+      await expect(hint).toContainText(fr.updates.blocked)
+      const reason = (await shot.getByTestId("disabled-reason").boundingBox())!
+      await expect.poll(async () => (await hint.boundingBox())!.y, { message: "the hint opens below the reason line, never over it" }).toBeGreaterThanOrEqual(reason.y + reason.height)
+    }),
+    { only: "desktop" }
+  )
   for (const tab of ["screen", "files"]) {
     await shoot(
       context,
@@ -184,6 +209,17 @@ test("captures every page at desktop and mobile width, each width from its first
     await shot.getByLabel(fr.create.repo).fill(`https://github.com/octocat/${NAME}.git`)
     await shot.getByLabel(fr.create.suffix).fill("deux")
   })
+  await shoot(context, "new-project-refused", async (shot) => {
+    const token = `ghp_${"0".repeat(36)}`
+    await shot.goto("/projects/new")
+    await shot.getByLabel(fr.create.repo).fill("octocat/2FA_app")
+    await expect(shot.getByTestId("computed-name")).toContainText("2fa-app")
+    await shot.getByLabel(fr.token.label).fill(token)
+    await shot.getByRole("button", { name: fr.create.submit }).click()
+    await expect(shot.locator("#repo-error")).toContainText("2fa-app")
+    await expect(shot.getByTestId("computed-name")).toBeEmpty()
+    await expect(shot.getByLabel(fr.token.label)).toHaveValue(token)
+  })
 
   await shoot(
     context,
@@ -197,6 +233,9 @@ test("captures every page at desktop and mobile width, each width from its first
   await shoot(context, "automations", async (shot) => {
     await shot.goto("/automations")
     await shot.getByTestId("mechanism-worker-refresh-lines").getByText(fr.automation.statusLines).click()
+    const lines = shot.getByTestId("mechanism-worker-refresh-lines").locator("pre")
+    await expect(lines).toBeVisible()
+    expect(await lines.evaluate((pre) => pre.scrollHeight - pre.clientHeight)).toBe(0)
   })
 })
 
@@ -320,6 +359,48 @@ test("shows an unreadable Happier relay on the Happier row of a project only", a
   } finally {
     writeFileSync(hostFile(RELAY_FILE), relay)
   }
+})
+
+test("shows a refused differentiating text once, under its field", async ({ page }) => {
+  await login(page)
+  await page.goto("/projects/new")
+  await page.getByLabel(fr.create.repo).fill(`octocat/${NAME}`)
+  await page.getByLabel(fr.create.suffix).fill("Deux Mots")
+  await expect(page.getByTestId("computed-name")).toHaveText(fr.errors.suffixInvalid)
+  await page.getByLabel(fr.token.label).fill(`ghp_${"0".repeat(36)}`)
+  await page.getByRole("button", { name: fr.create.submit }).click()
+  await expect(page.locator("#suffix-error")).toHaveText(fr.errors.suffixInvalid)
+  await expect(page.getByTestId("computed-name")).toBeEmpty()
+  await page.getByLabel(fr.create.suffix).fill("Trois Mots")
+  await expect(page.locator("#suffix-error")).toHaveCount(0)
+  await expect(page.getByTestId("computed-name")).toHaveText(fr.errors.suffixInvalid)
+  await expect(page.getByLabel(fr.create.suffix)).not.toHaveAttribute("aria-describedby", /suffix-error/)
+})
+
+test("drops the refusal of a field once its value differs from the one submitted, and shows it again on that value", async ({ page }) => {
+  const repo = page.getByLabel(fr.create.repo)
+  const token = page.getByLabel(fr.token.label)
+  await login(page)
+  await page.goto("/projects/new")
+  await repo.fill("octocat/2FA_app")
+  await token.fill(`ghp_${"0".repeat(36)}`)
+  await page.getByRole("button", { name: fr.create.submit }).click()
+  await expect(page.locator("#repo-error")).toContainText("2fa-app")
+  await repo.fill("octocat/3FA_app")
+  await expect(page.locator("#repo-error")).toHaveCount(0)
+  await expect(repo).not.toHaveAttribute("aria-invalid", "true")
+  await expect(page.getByTestId("computed-name")).toContainText("3fa-app")
+  await repo.fill("octocat/2FA_app")
+  await expect(page.locator("#repo-error")).toContainText("2fa-app")
+  await expect(page.getByTestId("computed-name")).toBeEmpty()
+
+  await repo.fill(`octocat/${NAME}-refused`)
+  await token.fill("")
+  await page.getByRole("button", { name: fr.create.submit }).click()
+  await expect(page.locator("#githubToken-error")).toHaveText(fr.errors.tokenInvalid)
+  await token.fill(`ghp_${"1".repeat(36)}`)
+  await expect(page.locator("#githubToken-error")).toHaveCount(0)
+  await expect(page.locator("form").getByRole("alert")).toHaveCount(0)
 })
 
 test("refuses project creation while the prefix of the Tailscale names is unreadable, and sizes the name rule on the prefix otherwise", async ({ page, context }) => {

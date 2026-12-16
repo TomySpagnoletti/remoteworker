@@ -7,6 +7,7 @@ import { projectNameMax, TAILSCALE_LABEL_MAX } from "@/lib/project-name"
 import { ADMIN_SERVICE_IDS } from "@/lib/worker/script-constants"
 import { built } from "@/lib/built"
 import { errorMessage } from "@/lib/settled"
+import { childEnv } from "@/lib/child-env"
 
 export const INCUS_PROJECT = "projects"
 export const TEMPLATE_IMAGE = "template"
@@ -23,6 +24,7 @@ export const RELAY_FILE = built(process.env.WORKER_RELAY_FILE, "WORKER_RELAY_FIL
 export const PROJECTS_FILE = built(process.env.WORKER_PROJECTS_FILE, "WORKER_PROJECTS_FILE", "worker-secret")
 export const PROJECT_PREFIX_KEY = built(process.env.WORKER_PROJECT_PREFIX_KEY, "WORKER_PROJECT_PREFIX_KEY", "worker-secret")
 const PROJECT_PREFIX = new RegExp(built(process.env.WORKER_PROJECT_PREFIX_PATTERN, "WORKER_PROJECT_PREFIX_PATTERN", "worker-secret"))
+const TAILNET_DOMAIN = new RegExp(built(process.env.WORKER_TAILNET_DOMAIN_PATTERN, "WORKER_TAILNET_DOMAIN_PATTERN", "worker-secret"))
 const RELAY_VARIABLE = built(process.env.WORKER_RELAY_VARIABLE, "WORKER_RELAY_VARIABLE", "worker-secret")
 const RELAY_URL = new RegExp(built(process.env.WORKER_RELAY_PATTERN, "WORKER_RELAY_PATTERN", "worker"))
 const SERVICE_LABEL = new RegExp(built(process.env.WORKER_SERVICE_NAME, "WORKER_SERVICE_NAME", "worker-secret"))
@@ -101,7 +103,7 @@ export const adminServices = cache(async (): Promise<{ services: AdminServices }
   }
 })
 
-const statusSchema = z.object({ BackendState: z.literal("Running"), MagicDNSSuffix: z.string().regex(/^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/) })
+const statusSchema = z.object({ BackendState: z.literal("Running"), MagicDNSSuffix: z.string().regex(TAILNET_DOMAIN) })
 
 export function parseTailnetDomain(json: string): string {
   return statusSchema.parse(JSON.parse(json)).MagicDNSSuffix
@@ -111,7 +113,7 @@ export type TailnetDomain = { domain: string } | { error: string }
 
 async function readTailnetDomain(): Promise<TailnetDomain> {
   try {
-    return { domain: parseTailnetDomain((await promisify(execFile)("tailscale", ["status", "--json", "--peers=false"], { timeout: STATUS_TIMEOUT_MS })).stdout) }
+    return { domain: parseTailnetDomain((await promisify(execFile)("tailscale", ["status", "--json", "--peers=false"], { timeout: STATUS_TIMEOUT_MS, env: childEnv() })).stdout) }
   } catch (error) {
     return { error: errorMessage(error) }
   }

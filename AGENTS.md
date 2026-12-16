@@ -5,13 +5,13 @@ Working rules for any agent (Claude, Codex, subagents) on this repo and on the s
 ## Roles
 - The main agent acts as server administrator and manager: it runs the runbooks, drives the subagents, checks their work. It does not develop.
 - Development (UI, scripts, hooks, collectors): one Opus subagent implements, another Opus subagent does the adversarial review. Unit, integration and end-to-end tests mandatory on everything developed, even minimal.
-- After any substantial work: Codex review (`--model gpt-6-astra --effort xhigh`, read-only; the rescue subagent hands back control before the end, fetch the result with the `status` and `result` commands of the Codex companion from this directory), then a Sonnet sweep of the docs and of the conversation. The display name “GPT-6 Astra” is refused as a model identifier.
+- After any substantial work: independent review by a `reviewer` subagent run on the Fable model (read-only), then a Sonnet sweep of the docs and of the conversation.
 
 ## Conduct of the main agent
 - Arbitration: ask the administrator the question as soon as it arises, through the questions tool (notification on the mobile device), recommendation first; move forward on the rest meanwhile, never stay blocked.
 - Production: only the main agent deploys (host, `admin`, UI, Tailscale policy); the subagents test on throwaway containers and modify production only with the main agent's explicit go-ahead.
 - Delivery: only from the tag (`git archive`), never the working tree; the rsync dry run is read before the copy; before each commit, the diff and the untracked files are searched for any installation-specific or personal value (placeholders of the [README](README.md), identifiers of the tailnet and of the Storage Box, addresses, IPs).
-- Review: rounds of the Opus reviewer and of Codex until both give GO, scope check against the administrator's request (nothing forgotten, nothing added), Sonnet sweep, and only then the tag.
+- Review: rounds of the Opus reviewer and of the Fable reviewer until both give GO, scope check against the administrator's request (nothing forgotten, nothing added), Sonnet sweep, and only then the tag.
 - Subagents: only one end-to-end run at a time in `admin` (ports 3101 to 3104), assigned by the main agent; after them, check that no process, local server, wait loop or temporary file remains.
 - Checking a past request: reread the message in the JSONL transcript on disk, never from memory.
 - Processes: on the host and in `admin`, never `pkill`, `killall` or stopping by pattern; only PIDs recorded at launch, or `systemctl stop` of a named unit. A cleanup (trap) never depends on a variable local to a function that has already returned.

@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+set -uo pipefail
+test=${1:-$(dirname "$(readlink -f "$0")")/signoz-purge-test}
+work=$(mktemp -d) || exit 1
+trap 'rm -rf -- "${work:?}"' EXIT
+functions=$(sed -n '/^socket_units() {$/,/^}$/p; /^active_units() /p; /^stop_socket_purges() {$/,/^}$/p; /^purge_units_idle() {$/,/^}$/p; /^release_pending() {$/,/^}$/p' "$test")
+idle_polls=$(sed -n 's/^IDLE_POLLS=//p' "$test")
+[ -n "$idle_polls" ] || { echo "FAIL IDLE_POLLS not found in $test"; exit 1; }
+for name in socket_units active_units stop_socket_purges purge_units_idle release_pending; do
+  grep -q "^$name() " <<<"$functions" || { echo "FAIL $name not found in $test"; exit 1; }
+done
+fails=0
+mkdir "$work/bin"
+cat >"$work/bin/journalctl" <<'EOF'
+#!/usr/bin/env bash
+case $JOURNAL in
+  fail) exit 1 ;;
+  garbage) echo 'not json' ;;
+  *) printf '%s\n' '{"__REALTIME_TIMESTAMP":"1700000000500000","MESSAGE":"request t-sock-ab","_SYSTEMD_UNIT":"signoz-purge@3-1-0.service"}' ;;
+esac
+EOF
+cat >"$work/bin/systemctl" <<'EOF'
+#!/usr/bin/env bash
+echo "$*" >>"$CALLS"
+case $1 in
+  stop) [ "$STOP" = fail ] && exit 1; [ "$STOP" = ignored ] || echo "$2" >>"$STOPPED" ;;
+  list-units) [ "$LIST" = fail ] && exit 1; shift 4
+    if [ "$*" = 'signoz-purge@*' ]; then
+      [ "$LIST" = globfail ] && exit 1
+      echo x >>"$POLLS"
+      [ "$UNLOGGED" = always ] || [ "$(wc -l <"$POLLS")" -le "$UNLOGGED" ] && echo "signoz-purge@9-9-0.service loaded active running"
+      exit 0
+    fi
+    for unit; do grep -qxF "$unit" "$STOPPED" || echo "$unit loaded active running"; done ;;
+esac
+EOF
+chmod 755 "$work/bin/journalctl" "$work/bin/systemctl"
+case_of() {
+  local label=$1 expected=$2 status=0
+  shift 2
+  : >"$work/calls"; : >"$work/stopped"; : >"$work/err"; : >"$work/polls"
+  install -d "$work/pending" && printf '1700000000\n' >"$work/pending/t-sock-ab"
+  env "$@" CALLS="$work/calls" STOPPED="$work/stopped" POLLS="$work/polls" PATH="$work/bin:$PATH" bash -c "$functions"'
+    sleep() { :; }
+    PENDING=$1 run_from=1700000000000000 seeded_hosts=(t-sock-ab t-purge-ab) IDLE_POLLS=$2
+    release_pending' _ "$work/pending" "$idle_polls" 2>"$work/err" || status=$?
+  if [ "$expected" = 0 ]; then
+    [ "$status" = 0 ] && [ ! -e "$work/pending/t-sock-ab" ] && grep -qx 'stop signoz-purge@3-1-0.service' "$work/calls"
+  else
+    [ "$status" != 0 ] && [ -e "$work/pending/t-sock-ab" ] && grep -q 'cleanup failed: the socket purge units of this run are not proven stopped' "$work/err"
+  fi && echo "ok   $label" || { echo "FAIL $label (status $status: $(tr '\n' ' ' <"$work/err"))"; fails=$((fails + 1)); }
+}
+case_of "a socket purge unit named by the journal is stopped, then the pending entry is removed" 0 JOURNAL=ok STOP=ok LIST=ok UNLOGGED=0
+case_of "an unreadable journal is a cleanup failure, the pending entry kept" 1 JOURNAL=fail STOP=ok LIST=ok UNLOGGED=0
+case_of "an unparsable journal is a cleanup failure, the pending entry kept" 1 JOURNAL=garbage STOP=ok LIST=ok UNLOGGED=0
+case_of "a failed systemctl stop is a cleanup failure, the pending entry kept" 1 JOURNAL=ok STOP=fail LIST=ok UNLOGGED=0
+case_of "an unreadable unit list is a cleanup failure, the pending entry kept" 1 JOURNAL=ok STOP=ok LIST=fail UNLOGGED=0
+case_of "a unit still active after its stop is a cleanup failure, the pending entry kept" 1 JOURNAL=ok STOP=ignored LIST=ok UNLOGGED=0
+case_of "a purge unit that ends within the idle wait, its request line not in the journal, lets the pending entry be removed" 0 JOURNAL=ok STOP=ok LIST=ok UNLOGGED=$((idle_polls - 1))
+case_of "a purge unit still running after the idle wait, its request line not in the journal, is a cleanup failure, the pending entry kept" 1 JOURNAL=ok STOP=ok LIST=ok UNLOGGED=always
+case_of "an unreadable list of all purge units is a cleanup failure, the pending entry kept" 1 JOURNAL=ok STOP=ok LIST=globfail UNLOGGED=0
+[ "$fails" = 0 ] || { echo "$fails check(s) failed"; exit 1; }
+echo "all checks passed"

@@ -78,7 +78,18 @@ export function ProjectTabs({ panels, busy }: { panels: Record<ProjectTab, React
   const t = useTranslations("project.tabs")
   const { active, choose } = useActiveTab()
   const list = useRef<HTMLDivElement>(null)
+  const requested = useRef(active)
   const [overflow, setOverflow] = useState<Overflow>(undefined)
+  useEffect(() => {
+    requested.current = active
+  }, [active])
+  // Radix Tabs activates a clicked tab twice (its focus, then its mousedown) before the new value renders
+  const activate = (value: string) => {
+    const tab = projectTab(value)
+    if (tab === requested.current) return
+    requested.current = tab
+    choose(tab)
+  }
   useEffect(() => {
     const container = list.current!
     const update = () => setOverflow(overflowOf(container))
@@ -98,7 +109,7 @@ export function ProjectTabs({ panels, busy }: { panels: Record<ProjectTab, React
     setOverflow(overflowOf(container))
   }, [active])
   return (
-    <Tabs value={active} onValueChange={(value) => choose(projectTab(value))} className="gap-4" data-active-tab={active}>
+    <Tabs value={active} onValueChange={activate} className="gap-4" data-active-tab={active}>
       <div className="relative w-fit max-w-full">
         <TabsList ref={list} className="max-w-full justify-start overflow-x-auto" data-overflow={overflow}>
           {PROJECT_TABS.map((tab) => (

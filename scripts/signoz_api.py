@@ -2,6 +2,7 @@ import json, urllib.error, urllib.parse, urllib.request
 
 API = "http://127.0.0.1:8080"
 ENV = "/opt/worker/signoz/.env"
+RULES_PAGE = 200
 
 
 class ApiError(Exception):
@@ -17,9 +18,12 @@ def request(path, data=None, token=None, method=None, timeout=60):
     try:
         with urllib.request.urlopen(req, timeout=timeout) as response:
             body = response.read()
-            return json.loads(body) if body else {}
     except urllib.error.HTTPError as error:
         raise ApiError(f"{method} {path}: HTTP {error.code} {error.read()[:500].decode(errors='replace')}") from None
+    try:
+        return json.loads(body) if body else {}
+    except ValueError:
+        raise ApiError(f"{method} {path}: answer is not JSON: {body[:200].decode(errors='replace')}") from None
 
 
 class Client:
@@ -31,3 +35,13 @@ class Client:
 
     def call(self, path, data=None, method=None, timeout=60):
         return request(path, data, self.token, method, timeout)
+
+    def rules(self):
+        found = []
+        while True:
+            page = self.call(f"/api/v3/rules?sort=name&order=asc&limit={RULES_PAGE}&offset={len(found)}")["data"]
+            found += page["rules"]
+            if not page["rules"] or len(found) >= page["total"]:
+                if len(found) != page["total"]:
+                    raise ApiError(f"GET /api/v3/rules: {len(found)} rules listed, total {page['total']}")
+                return found

@@ -2,7 +2,7 @@
 set -uo pipefail
 
 if [ "${1:-}" != inside ]; then
-  [ $# -eq 0 ] || { echo "usage: worker-backup-test (on the host, from a directory holding worker-backup, worker-backup-helper and worker-backup-test)" >&2; exit 2; }
+  [ $# -eq 0 ] || { echo "usage: worker-backup-test (on the host, from a directory holding worker-backup, worker-backup-helper, test-lib.sh and worker-backup-test)" >&2; exit 2; }
   dir=$(cd "$(dirname "$0")" && pwd)
   name=$(/usr/local/sbin/worker-throwaway launch t-backup $$ --memory 2GiB) || exit 1
   trap '/usr/local/sbin/worker-throwaway drop "$name" || { echo "FAIL: $name not deleted or its SigNoz or Langfuse data not purged" >&2; exit 1; }' EXIT
@@ -11,6 +11,7 @@ if [ "${1:-}" != inside ]; then
   incus --project projects file push --quiet --mode 0755 /usr/local/bin/restic "$name/usr/local/bin/restic" &&
     incus --project projects file push --quiet --mode 0755 "$dir/worker-backup" "$name/usr/local/sbin/worker-backup" &&
     incus --project projects file push --quiet --mode 0755 "$dir/worker-backup-helper" "$name/usr/local/lib/worker/worker-backup-helper" &&
+    incus --project projects file push --quiet --mode 0644 "$dir/test-lib.sh" "$name/root/test/test-lib.sh" &&
     incus --project projects file push --quiet --mode 0755 "$dir/worker-backup-test" "$name/root/test/worker-backup-test" || exit 1
   incus --project projects exec "$name" -- /root/test/worker-backup-test inside
   status=$?
@@ -19,10 +20,9 @@ fi
 
 F=/root/fake
 S=/var/lib/worker-backup/status
-export RESTIC_REPOSITORY=sftp:storagebox:restic RESTIC_PASSWORD_FILE=/mnt/incus/worker/restic-password RESTIC_CACHE_DIR=/var/cache/restic
-passed=0
-failed=0
-ok() { if "$@"; then passed=$((passed + 1)); else failed=$((failed + 1)); echo "FAIL: $*" >&2; fi; }
+eval "$(grep '^export RESTIC_' /usr/local/sbin/worker-backup)"
+. "$(dirname "$0")/test-lib.sh"
+ok() { check "$*" "$@"; }
 has() { grep -Eq -- "$1" "$2"; }
 lacks() { ! grep -Eq -- "$1" "$2"; }
 count() { restic snapshots --json --tag "$1" | python3 -c 'import json, sys; print(len(json.load(sys.stdin)))'; }
@@ -33,9 +33,18 @@ msnap() { manifest "$1" | python3 -c 'import json, sys; m = json.load(sys.stdin)
 exists() { restic snapshots --json "$1" 2>/dev/null | python3 -c 'import json, sys; sys.exit(0 if len(json.load(sys.stdin)) == 1 else 1)'; }
 gone() { ! exists "$1"; }
 subjects() { grep -c '^SUBJECT ' $F/notify.log; }
+R=/var/lib/worker-backup/runs
+record_of() { local d; for d in "$R/$1"/*; do [ -f "$d/id" ] && [ "$(cut -d' ' -f1 "$d/id")" = "$2" ] && { basename "$d"; return 0; }; done; return 1; }
+run_id() { cut -d' ' -f2 "$R/$1/$2/id"; }
+open_runs() { local d; for d in "$R/$1"/*; do [ ! -f "$d/id" ] || [ ! -f "$d/lines" ] || basename "$d"; done; }
+records() { ls "$R/$1" | grep -c .; }
+mails_of() { grep -cx "ID $(cut -d' ' -f4 "$R/$1/$2/id")" $F/notify.log; }
 
 mkdir -p $F/backups /mnt/incus/worker /var/lib/incus/database /var/lib/incus/storage-pools/incus /var/lib/worker-refresh /root/.ssh
 echo cert >/var/lib/incus/server.crt
+install -d -m 700 /var/lib/worker-throwaway
+echo "3 00000000-0000-0000-0000-000000000000:1:2" >/var/lib/worker-throwaway/t-tmp-1
+echo "3 00000000-0000-0000-0000-000000000000:1:2 9" >/var/lib/worker-throwaway/t-old-1
 echo pool-uuid-of-the-test >/etc/worker-pool.uuid
 echo raw >/var/lib/incus/database/global.bin
 echo pool >/var/lib/incus/storage-pools/incus/data
@@ -52,9 +61,14 @@ restic init >/dev/null || { echo "restic init failed" >&2; exit 1; }
 
 cat >/usr/local/sbin/worker-notify <<'EOF'
 #!/bin/sh
+[ "$1" = --id ] && [ $# -eq 3 ] || { echo "worker-notify stub: --id <id> <subject> expected" >&2; exit 2; }
 code=$(cat /root/fake/notify.exit 2>/dev/null || echo 0)
+echo "$2" >>/root/fake/notify.calls
 [ "$code" = 1 ] && exit 1
-{ echo "SUBJECT $1"; cat; } >>/root/fake/notify.log
+if grep -qx -- "$2" /root/fake/notify.ids 2>/dev/null; then cat >/dev/null; exit 0; fi
+echo "$2" >>/root/fake/notify.ids
+{ echo "SUBJECT $3"; echo "ID $2"; cat; } >>/root/fake/notify.log
+[ "$code" = crash ] && exit 1
 exit "$code"
 EOF
 chmod 755 /usr/local/sbin/worker-notify
@@ -121,6 +135,11 @@ elif args[:1] == ["query"]:
 elif args[:5] == ["exec", "admin", "--", "sh", "-c"] and project == "default":
     if os.path.exists(os.path.join(F, "admin-down")):
         sys.exit("Error: Instance is not running")
+    time.sleep(float(read("admin-delay", "0")))
+    if os.path.exists(os.path.join(F, "admin-noise")):
+        for stream in (sys.stdout, sys.stderr):
+            stream.write("Z" * 1000000)
+            stream.flush()
     script = args[5].replace("-o root -g adminui ", "").replace('chown root:adminui "$t"; ', "")
     import subprocess
     sys.exit(subprocess.run(["sh", "-c", script, "_", os.path.join(F, "admin")]).returncode)
@@ -141,9 +160,11 @@ def vol(project, name):
     return {"type": "custom", "project": project, "name": name}
 def save(name, value):
     json.dump(value, open(os.path.join(F, name), "w"))
-save("instances.json", [inst("default", "admin", "admin-docker"), inst("default", "template"), inst("projects", "admin"), inst("projects", "p1", "d1"), dict(inst("projects", "t-tmp-1"), config={"user.worker-throwaway": "boot:1:2:3"})])
+save("instances.json", [inst("default", "admin", "admin-docker"), inst("default", "template"), inst("projects", "admin"), inst("projects", "p1", "d1"), dict(inst("projects", "t-tmp-1"), config={"user.worker-throwaway": "00000000-0000-0000-0000-000000000000:1:2:3"})])
+save("instances-marks.json", [inst("default", "admin", "admin-docker"), inst("default", "template"), inst("projects", "admin"), inst("projects", "p1", "d1"), dict(inst("projects", "t-tmp-1"), config={"user.worker-throwaway": "00000000-0000-0000-0000-000000000000:1:2:3"}), dict(inst("projects", "t-bad-1"), config={"user.worker-throwaway": "boot:1:2:3"}), dict(inst("projects", "p2"), config={"user.worker-throwaway": "00000000-0000-0000-0000-000000000000:1:2:3"}), dict(inst("projects", "t-rex"), config={"user.worker-throwaway": "00000000-0000-0000-0000-000000000000:1:2:3"}), dict(inst("projects", "t-old-1"), config={"user.worker-throwaway": "00000000-0000-0000-0000-000000000000:1:2:3"})])
 save("volumes.json", [vol("default", "admin-docker"), vol("default", "admin-docker/nightly-x"), vol("default", "backups"), vol("default", "images"), vol("projects", "d1")])
 save("instances-shared.json", [inst("default", "admin", "admin-docker"), inst("default", "template"), inst("projects", "admin"), inst("projects", "p1", "d1"), inst("projects", "p3", "d1")])
+save("volumes-unsafe.json", [vol("default", "admin-docker"), vol("default", "backups"), vol("default", "images"), vol("projects", "d1"), vol("projects", "a b"), vol("projects", "a\x1fb")])
 save("volumes-without-d1.json", [vol("default", "admin-docker"), vol("default", "backups"), vol("default", "images")])
 save("projects.json", [{"name": "default", "config": {"features.storage.volumes": "true"}}, {"name": "projects", "config": {"features.storage.volumes": "true"}}])
 FIXTURES
@@ -204,7 +225,6 @@ for g in 1 2 3; do echo "$g" >$F/generation; run weekly; ok [ $? -eq 0 ]; sleep 
 ok has "weekly +COMPLETE" $S
 ok has "weekly:check +ok, repository structure" $S
 ok has "weekly:remote-hash +ok, [0-9]+ files hashed on the Storage Box, every SHA-256 equal to the file name" $S
-ok [ ! -e /var/lib/worker-backup/check-slice ]
 ok python3 -c 'import json, sys; i = json.load(open(sys.argv[1])); assert sorted(i) == ["remote_hash", "restore", "structure"] and i["structure"]["ok"] and i["remote_hash"]["ok"] and i["restore"]["ok"] and i["remote_hash"]["code"] == "hashes_identical" and i["remote_hash"]["args"]["files"] > 10, i' /var/lib/worker-backup/integrity.json
 ok python3 -c '
 import json, sys
@@ -216,7 +236,7 @@ assert e["projects/p1.tar"]["state"] == "committed" and e["projects/p1.tar"]["gr
 assert e["default/admin.tar"]["group"] == "system" and e["default/admin.tar"]["read_bytes"] > 0
 assert "projects/t-tmp-1.tar" not in e
 assert [x["label"] for x in n["committed"]["elements"]] == ["incus-db", "files"]
-assert s["integrity"]["structure"]["ok"] and "slice" not in s["integrity"]
+assert s["integrity"]["structure"]["ok"]
 ' $F/admin/summary.json
 ok [ "$(count weekly)" -eq $((2 * (ITEMS + 1))) ]
 manifest weekly >$F/manifest.json
@@ -327,6 +347,42 @@ ok lacks "weekly:projects/p3.tar +ok" $S
 ok [ "$(msnap weekly /projects/p1.tar)" = "$p1" ]
 ok has "^SUBJECT backup weekly FAILED: projects/p1.tar, projects/p3.tar, projects/volumes/d1.tar$" $F/notify.log
 
+echo "== custom volumes named with white space, control characters or a backslash: each refused alone, the rest committed"
+p1=$(msnap weekly /projects/p1.tar)
+cp $F/volumes.json $F/volumes.saved
+cp $F/volumes-unsafe.json $F/volumes.json
+: >$F/notify.log
+sleep 1
+run weekly
+ok [ $? -eq 3 ]
+mv $F/volumes.saved $F/volumes.json
+ok grep -qE ' weekly:projects/volumes/a\\x20b\.tar +FAILED: name holds white space, control characters or a backslash \(shown escaped\), not exported$' $S
+ok grep -qE ' weekly:projects/volumes/a\\x1fb\.tar +FAILED: name holds white space, control characters or a backslash \(shown escaped\), not exported$' $S
+ok has "weekly +FAILED, run-[0-9TZ]+ committed without" $S
+ok [ "$(msnap weekly /projects/p1.tar)" != "$p1" ]
+ok grep -qxF 'SUBJECT backup weekly FAILED: projects/volumes/a\x1fb.tar, projects/volumes/a\x20b.tar' $F/notify.log
+ok python3 -c '
+import json, sys
+w = json.load(open(sys.argv[1]))["modes"]["weekly"]["latest"]
+e = {x["element"]: x for x in w["elements"]}
+for name in ("projects/volumes/a\\x20b.tar", "projects/volumes/a\\x1fb.tar"):
+    assert (e[name]["state"], [r["code"] for r in e[name]["reasons"]]) == ("missing", ["name_refused"]), e[name]
+assert w["committed"] and e["projects/p1.tar"]["state"] == "committed" and e["projects/volumes/d1.tar"]["state"] == "committed", w
+' $F/admin/summary.json
+
+echo "== throwaway mark: only a running throwaway with its state file is left out, any other marked instance exported"
+cp $F/instances.json $F/instances.saved
+cp $F/instances-marks.json $F/instances.json
+sleep 1
+run weekly
+ok [ $? -eq 0 ]
+mv $F/instances.saved $F/instances.json
+ok python3 -c '
+import json, sys
+e = {x["element"]: x["state"] for x in json.load(open(sys.argv[1]))["modes"]["weekly"]["latest"]["elements"]}
+assert [e.get("projects/%s.tar" % n) for n in ("t-bad-1", "p2", "t-rex", "t-old-1", "t-tmp-1")] == ["committed"] * 4 + [None], e
+' $F/admin/summary.json
+
 echo "== instance deleted during the run: left out without failure nor mail"
 touch $F/vanish-projects-p1
 : >$F/notify.log
@@ -352,51 +408,63 @@ rm $F/storage.backups_volume $F/notify.exit
 ok has "weekly:incus +FAILED: storage.backups_volume .incus/other." $S
 ok lacks "weekly:default/admin.tar" $S
 ok lacks "weekly:retention" $S
-ok has "weekly:mail +FAILED: Resend refused the failure mail" $S
+ok has "weekly:mail +FAILED: failure mail of run-[0-9TZ]+ refused at hand-over or already out of attempts" $S
 ok has "^SUBJECT backup weekly FAILED: incus$" $F/notify.log
 ok [ "$(committed weekly)" = "$kept" ]
 
-echo "== self-update impossible: nothing exported, mail impossible to queue makes the run fail"
+echo "== self-update impossible: nothing exported, mail impossible to queue makes the run fail, its record kept open"
 echo 1 >$F/notify.exit
+: >$F/notify.log
 sleep 1
 HTTPS_PROXY=http://127.0.0.1:9 /usr/local/sbin/worker-backup weekly >/dev/null 2>&1
 ok [ $? -eq 1 ]
-rm $F/notify.exit
 ok has "weekly:restic +FAILED: self-update failed" $S
-ok has "weekly:mail +FAILED: worker-notify could not queue the failure mail \(exit 1\)" $S
+ok has "weekly:mail +FAILED: worker-notify could not queue the failure mail of run-[0-9TZ]+ \(exit 1\)" $S
 ok lacks "weekly:default/admin.tar" $S
-ok [ -n "$(ls /var/lib/worker-backup/mail)" ]
+unqueued=$(open_runs weekly)
+ok [ -n "$unqueued" ]
+ok [ -f "$R/weekly/$unqueued/final" ]
 
-echo "== failure mail still impossible to queue while the next run completes: kept with its own content"
-echo 1 >$F/notify.exit
+echo "== next run while that mail still cannot be queued: it takes the weekly status over, then stops before its backup"
+before=$(records weekly)
+final=$(sha256sum <"$R/weekly/$unqueued/final")
 sleep 1
 run weekly
-ok [ $? -eq 0 ]
+ok [ $? -eq 1 ]
 rm $F/notify.exit
-ok has "weekly:previous +weekly failure mail of the last run still not queued" $S
-ok has "weekly +COMPLETE" $S
-ok [ -n "$(ls /var/lib/worker-backup/mail)" ]
+ok [ "$(records weekly)" -eq $((before + 1)) ]
+stopped=$(open_runs weekly | grep -vx "$unqueued")
+ok [ -n "$stopped" ]
+ok [ "$(head -n 1 /var/lib/worker-backup/published/weekly)" = "owner $stopped" ]
+ok [ "$(sha256sum <"$R/weekly/$unqueued/final")" = "$final" ]
+ok [ "$(subjects)" -eq 0 ]
 
-echo "== leftover backup: operation awaited, archive deleted; failure mail still due handed over first; stale run dir ignored"
+echo "== leftover backup: operation awaited, archive deleted; failure mail still due handed over first; another run's directory ignored"
 echo '["/1.0/instances/admin/backups/backup0"]' >$F/backups.json
 until=$(( $(date +%s) + 15 ))
 echo "$until" >$F/busy-until
 : >$F/deleted.log
 : >$F/notify.log
-mkdir -p /run/worker-backup && echo projects/p1.tar >/run/worker-backup/deleted
+stale=/run/worker-backup/weekly.run-19700101T000000Z.00000000
+mkdir -p "$stale" && echo projects/p1.tar >"$stale/deleted"
 sleep 1
 run weekly
 ok [ $? -eq 0 ]
 ok has "^SUBJECT backup weekly FAILED: restic$" $F/notify.log
 ok has "weekly:restic +FAILED: self-update failed" $F/notify.log
 ok lacks "weekly +COMPLETE" $F/notify.log
-ok [ -z "$(ls /var/lib/worker-backup/mail)" ]
-ok has "weekly:previous +weekly failure mail of the last run handed to worker-notify late" $S
+ok [ "$(mails_of weekly "$unqueued")" -eq 1 ]
+ok [ "$(mails_of weekly "$stopped")" -eq 1 ]
+ok [ -z "$(open_runs weekly)" ]
+ok has "weekly:previous +weekly $(run_id weekly "$unqueued") never finished, its failure mail handed to worker-notify late, its status superseded by a later run" $S
+ok has "weekly:previous +weekly $(run_id weekly "$stopped") never finished, reported by mail, its status superseded by a later run" $S
 ok has "weekly:projects/p1.tar +ok" $S
 ok lacks "t-tmp-1" $S
 ok has "deleted leftover backup backup0 of /1.0/instances/admin" /var/lib/worker-backup/last-weekly.log
 ok has "^/1.0/instances/admin/backups/backup0 " $F/deleted.log
 ok [ "$(awk '{print $2}' $F/deleted.log)" -ge "$until" ]
+ok [ "$(cat "$stale/deleted")" = projects/p1.tar ]
+rm -r "$stale"
 
 echo "== committed runs sorting after this run: nothing removed"
 for t in run-20990101T000000Z run-20990102T000000Z; do echo "future" | restic backup --quiet --tag "weekly,$t,manifest" --stdin --stdin-filename manifest.json >/dev/null; done
@@ -409,47 +477,625 @@ ok python3 -c 'import json, sys; f = json.load(open(sys.argv[1]))["modes"]["week
 ok [ "$(count weekly)" -eq $((n + ITEMS + 1)) ]
 for t in run-20990101T000000Z run-20990102T000000Z; do restic forget --tag "weekly,$t" --unsafe-allow-remove-all --keep-last 0 >/dev/null; done
 
-echo "== run interrupted by SIGTERM: lines left unpublished for its failure unit or the next run, no mail of its own"
+killed_weekly() {
+  INVOCATION_ID=$1 setsid /usr/local/sbin/worker-backup weekly >/dev/null 2>&1 &
+  local pid=$!
+  for _ in $(seq 100); do pgrep -x restic >/dev/null && break; sleep 0.1; done
+  kill -9 -- -"$pid" 2>/dev/null
+  wait "$pid" 2>/dev/null
+  dead=$(record_of weekly "$1") && dead_run=$(run_id weekly "$dead")
+}
+failure_unit() { MONITOR_INVOCATION_ID=$1 /usr/local/sbin/worker-backup report-failure "${2:-weekly}" >/dev/null 2>&1; }
+report_lock_held() { for _ in $(seq 100); do flock -n /run/lock/worker-backup-report-weekly.lock true || return 0; sleep 0.1; done; return 1; }
+live_weekly() {
+  INVOCATION_ID=$1 /usr/local/sbin/worker-backup weekly >/dev/null 2>&1 &
+  live=$!
+  for _ in $(seq 100); do running=$(record_of weekly "$1") && [ -f "$R/weekly/$running/lines" ] && owner_is weekly "$running" && return 0; sleep 0.1; done
+  return 1
+}
+owner_is() { [ "$(head -n 1 /var/lib/worker-backup/published/$1)" = "owner $2" ]; }
+weekly_view() { awk '$2 ~ /^weekly/' $S | sha256sum; }
+closed() { [ -f "$R/$1/$2/id" ] && [ ! -f "$R/$1/$2/lines" ] && [ ! -e "/run/worker-backup/$1.$2" ]; }
+weekly_published() { awk '$2 == "weekly" && $3 == "started," {print $NF}' $S; }
+
+echo "== run interrupted by SIGTERM: lines left in its open record for its failure unit, no mail of its own"
 : >$F/notify.log
-/usr/local/sbin/worker-backup weekly >/dev/null 2>&1 &
+INVOCATION_ID=inv-term /usr/local/sbin/worker-backup weekly >/dev/null 2>&1 &
 pid=$!
 for _ in $(seq 100); do pgrep -x restic >/dev/null && break; sleep 0.1; done
 kill -TERM "$pid"
 wait "$pid"
 ok [ $? -eq 1 ]
-ok has "weekly +FAILED: interrupted during" /var/lib/worker-backup/weekly.tmp
+interrupted=$(record_of weekly inv-term)
+ok has "weekly +FAILED: interrupted during" "$R/weekly/$interrupted/lines"
 ok [ "$(subjects)" -eq 0 ]
-interrupted=$(awk 'NR == 1 {print $NF}' /var/lib/worker-backup/weekly.tmp)
-ok python3 -c 'import json, sys; w = json.load(open(sys.argv[1]))["modes"]["weekly"]["latest"]; assert (w["run"], w["outcome"]) == (sys.argv[2], "failed"), w' $F/admin/summary.json "$interrupted"
-/usr/local/sbin/worker-backup report-failure weekly >/dev/null 2>&1
+ok python3 -c 'import json, sys; w = json.load(open(sys.argv[1]))["modes"]["weekly"]["latest"]; assert (w["run"], w["outcome"]) == (sys.argv[2], "failed"), w' $F/admin/summary.json "$(run_id weekly "$interrupted")"
+failure_unit inv-term
 ok [ $? -eq 0 ]
-ok python3 -c 'import json, sys; w = json.load(open(sys.argv[1]))["modes"]["weekly"]["latest"]; c = [(f["step"], f["code"], f["args"]) for f in w["failures"]]; assert w["run"] == sys.argv[2] and ("weekly", "unit_failed", {"mode": "weekly"}) in c and any(x[1] == "interrupted" for x in c), w' $F/admin/summary.json "$interrupted"
-ok [ ! -f /var/lib/worker-backup/weekly.tmp ]
+ok python3 -c 'import json, sys; w = json.load(open(sys.argv[1]))["modes"]["weekly"]["latest"]; c = [(f["step"], f["code"], f["args"]) for f in w["failures"]]; assert w["run"] == sys.argv[2] and ("weekly", "unit_failed", {"mode": "weekly"}) in c and any(x[1] == "interrupted" for x in c), w' $F/admin/summary.json "$(run_id weekly "$interrupted")"
+ok closed weekly "$interrupted"
 ok has "weekly +FAILED: interrupted during" $S
-ok [ "$(subjects)" -eq 1 ]
+ok [ "$(mails_of weekly "$interrupted")" -eq 1 ]
 
-echo "== run killed without its hook: reported by the next run of either mode"
+echo "== run killed without its hook: reported by the next run of the other mode, from the dead run's own directory"
 : >$F/notify.log
-setsid /usr/local/sbin/worker-backup weekly >/dev/null 2>&1 &
-pid=$!
-for _ in $(seq 100); do pgrep -x restic >/dev/null && break; sleep 0.1; done
-kill -9 -- -"$pid" 2>/dev/null
-wait "$pid" 2>/dev/null
-ok [ -f /var/lib/worker-backup/weekly.tmp ]
+killed_weekly inv-hookless
+ok [ -f "$R/weekly/$dead/lines" ]
+ok [ -d "/run/worker-backup/weekly.$dead" ]
 sleep 1
 run nightly
 ok [ $? -eq 0 ]
-ok [ ! -f /var/lib/worker-backup/weekly.tmp ]
-ok has "nightly:previous +weekly run-" $S
+ok closed weekly "$dead"
+ok has "nightly:previous +weekly $dead_run never finished, reported by mail" $S
 ok has "never finished nor reported" $S
 ok has "^SUBJECT backup weekly FAILED$" $F/notify.log
+ok [ "$(mails_of weekly "$dead")" -eq 1 ]
 ok [ -f /var/lib/worker-backup/last-weekly.failed.log ]
+ok python3 -c 'import json, sys; s = json.load(open(sys.argv[1]))["modes"]; assert s["weekly"]["latest"]["run"] == sys.argv[2] and s["nightly"]["latest"]["run"] != sys.argv[2], s' $F/admin/summary.json "$dead_run"
+
+echo "== dead run reported by its failure unit while the next run starts: one mail"
+: >$F/notify.log
+killed_weekly inv-forward
+echo 3 >$F/admin-delay
+failure_unit inv-forward &
+reporter=$!
+ok report_lock_held
+run nightly
+ok [ $? -eq 0 ]
+wait "$reporter"
+ok [ $? -eq 0 ]
+rm $F/admin-delay
+ok closed weekly "$dead"
+ok has "weekly +FAILED: worker-backup@weekly.service failed" $S
+ok lacks "nightly:previous" $S
+ok [ "$(mails_of weekly "$dead")" -eq 1 ]
+ok [ "$(subjects)" -eq 1 ]
+
+echo "== dead run reported by the next run before its failure unit gets the lock: one mail"
+: >$F/notify.log
+killed_weekly inv-reverse
+echo 3 >$F/admin-delay
+sleep 1
+run nightly &
+next=$!
+ok report_lock_held
+failure_unit inv-reverse
+ok [ $? -eq 0 ]
+wait "$next"
+ok [ $? -eq 0 ]
+rm $F/admin-delay
+ok closed weekly "$dead"
+ok has "nightly:previous +weekly $dead_run never finished, reported by mail" $S
+ok lacks "weekly +FAILED: worker-backup@weekly.service failed" $S
+ok [ "$(mails_of weekly "$dead")" -eq 1 ]
+ok [ "$(subjects)" -eq 1 ]
+
+echo "== failure unit starting after the next run reported its run: one mail"
+: >$F/notify.log
+killed_weekly inv-late
+sleep 1
+run nightly
+ok [ $? -eq 0 ]
+failure_unit inv-late
+ok [ $? -eq 0 ]
+ok [ "$(mails_of weekly "$dead")" -eq 1 ]
+ok [ "$(subjects)" -eq 1 ]
+
+echo "== same-mode restart in the same second takes the status over and reports the dead run, whose failure unit then leaves the running backup alone"
+: >$F/notify.log
+mkdir -p $F/bin
+printf '#!/bin/sh\n[ "$*" = "-u +%%Y%%m%%dT%%H%%M%%SZ" ] && { echo %s; exit 0; }\nexec /bin/date "$@"\n' "$(date -u +%Y%m%dT%H%M%SZ)" >$F/bin/date
+chmod 755 $F/bin/date
+PATH=$F/bin:$PATH killed_weekly inv-old
+PATH=$F/bin:$PATH live_weekly inv-new
+ok [ $? -eq 0 ]
+rm $F/bin/date
+ok [ "$(run_id weekly "$running")" = "$dead_run" ]
+ok [ "$running" != "$dead" ]
+own=$(sha256sum <"$R/weekly/$running/lines")
+wait "$live"
+ok [ $? -eq 0 ]
+ok closed weekly "$dead"
+failure_unit inv-old
+ok [ $? -eq 0 ]
+ok has "weekly +COMPLETE" $S
+ok has "weekly:previous +weekly $dead_run never finished, reported by mail, its status superseded by a later run" $S
+ok [ "$(mails_of weekly "$dead")" -eq 1 ]
+ok [ "$(mails_of weekly "$running")" -eq 0 ]
+
+echo "== unit-only record of an invocation without a record while a same-mode run owns the status: one mail of its own failure only, nothing published"
+sleep 1
+ok live_weekly inv-live
+own=$(sha256sum <"$R/weekly/$running/lines")
+log=$(sha256sum </var/lib/worker-backup/last-weekly.failed.log)
+view=$(weekly_view)
+: >$F/notify.log
+failure_unit inv-unknown
+ok [ $? -eq 0 ]
+failure_unit inv-unknown
+ok [ $? -eq 0 ]
+ok [ "$(weekly_view)" = "$view" ]
+ok owner_is weekly "$running"
+ok [ "$(sha256sum <"$R/weekly/$running/lines")" = "$own" ]
+ok [ "$(sha256sum </var/lib/worker-backup/last-weekly.failed.log)" = "$log" ]
+ok [ "$(subjects)" -eq 1 ]
+ok has "^SUBJECT backup weekly FAILED$" $F/notify.log
+ok has "weekly +FAILED: worker-backup@weekly.service failed.*, log in journalctl -u worker-backup@weekly$" $F/notify.log
+ok lacks "run-" $F/notify.log
+wait "$live"
+ok [ $? -eq 0 ]
+ok [ "$(mails_of weekly "$running")" -eq 0 ]
+ok [ "$(weekly_published)" = "$(run_id weekly "$running")" ]
+
+echo "== unit-only record made while the next weekly owns the status, its mail not queued: mailed once later, the weekly status stays the newer run's"
+: >$F/notify.log
+sleep 1
+ok live_weekly inv-newer
+echo 1 >$F/notify.exit
+failure_unit inv-delayed
+ok [ $? -eq 2 ]
+rm $F/notify.exit
+delayed=$(record_of weekly inv-delayed)
+wait "$live"
+ok [ $? -eq 0 ]
+newer_run=$(run_id weekly "$running")
+ok [ "$(weekly_published)" = "$newer_run" ]
+ok has "weekly +COMPLETE" $S
+sleep 1
+run nightly
+ok [ $? -eq 0 ]
+ok closed weekly "$delayed"
+ok has "nightly:previous +weekly $delayed unit failure, its failure mail handed to worker-notify late" $S
+ok [ "$(weekly_published)" = "$newer_run" ]
+ok has "weekly +COMPLETE" $S
+ok [ "$(mails_of weekly "$delayed")" -eq 1 ]
+ok [ "$(subjects)" -eq 1 ]
+
+echo "== mail not queued by the failure unit, then queued by the next run: one mail"
+: >$F/notify.log
+killed_weekly inv-q1
+echo 1 >$F/notify.exit
+failure_unit inv-q1
+ok [ $? -eq 2 ]
+rm $F/notify.exit
+ok [ -f "$R/weekly/$dead/final" ]
+ok [ ! -f "$R/weekly/$dead/handed" ]
+sleep 1
+run nightly
+ok [ $? -eq 0 ]
+ok closed weekly "$dead"
+ok [ "$(mails_of weekly "$dead")" -eq 1 ]
+ok [ "$(subjects)" -eq 1 ]
+
+echo "== mail not queued by the next run, which takes its status over then stops before its backup, and whose own failure unit reports it once"
+: >$F/notify.log
+killed_weekly inv-q2
+echo 1 >$F/notify.exit
+sleep 1
+INVOCATION_ID=inv-stopped /usr/local/sbin/worker-backup nightly >/dev/null 2>&1
+ok [ $? -eq 1 ]
+stopped=$(record_of nightly inv-stopped)
+ok [ "$(wc -l <"$R/nightly/$stopped/lines")" -eq 1 ]
+ok owner_is nightly "$stopped"
+ok [ -f "$R/weekly/$dead/lines" ]
+ok [ -d "/run/worker-backup/weekly.$dead" ]
+failure_unit inv-stopped nightly
+ok [ $? -eq 2 ]
+ok [ -f "$R/nightly/$stopped/final" ]
+rm $F/notify.exit
+failure_unit inv-q2
+ok [ $? -eq 0 ]
+ok closed weekly "$dead"
+ok [ "$(mails_of weekly "$dead")" -eq 1 ]
+sleep 1
+run nightly
+ok [ $? -eq 0 ]
+ok closed nightly "$stopped"
+ok [ "$(mails_of nightly "$stopped")" -eq 1 ]
+ok [ "$(subjects)" -eq 2 ]
+
+echo "== crash between the weekly status file and the derived view: the owner record stays open and its replay regenerates the view, without handing its mail again"
+: >$F/notify.log
+killed_weekly inv-pub
+mkdir /var/lib/worker-backup/status.new
+failure_unit inv-pub
+ok [ $? -eq 1 ]
+rmdir /var/lib/worker-backup/status.new
+ok owner_is weekly "$dead"
+ok has "worker-backup@weekly.service failed" /var/lib/worker-backup/published/weekly
+ok lacks "weekly +FAILED: worker-backup@weekly.service failed" $S
+ok [ -f "$R/weekly/$dead/lines" ]
+ok [ "$(cat "$R/weekly/$dead/handed")" = 0 ]
+sleep 1
+run nightly
+ok [ $? -eq 0 ]
+ok closed weekly "$dead"
+ok has "weekly +FAILED: worker-backup@weekly.service failed" $S
+ok [ "$(grep -cx "$(cut -d' ' -f4 "$R/weekly/$dead/id")" $F/notify.calls)" -eq 1 ]
+ok [ "$(mails_of weekly "$dead")" -eq 1 ]
+ok [ "$(subjects)" -eq 1 ]
+
+echo "== mail not queued and status not published together: not queued wins, the next run stops, then each failed run is mailed once"
+: >$F/notify.log
+killed_weekly inv-both
+echo 1 >$F/notify.exit
+mkdir /var/lib/worker-backup/status.new
+failure_unit inv-both
+ok [ $? -eq 2 ]
+rmdir /var/lib/worker-backup/status.new
+sleep 1
+INVOCATION_ID=inv-both-next /usr/local/sbin/worker-backup nightly >/dev/null 2>&1
+ok [ $? -eq 1 ]
+rm $F/notify.exit
+both_next=$(record_of nightly inv-both-next)
+ok [ -f "$R/weekly/$dead/lines" ]
+sleep 1
+run nightly
+ok [ $? -eq 0 ]
+ok closed weekly "$dead"
+ok closed nightly "$both_next"
+ok has "nightly:previous +weekly $dead_run never finished, its failure mail handed to worker-notify late" $S
+ok [ "$(mails_of weekly "$dead")" -eq 1 ]
+ok [ "$(mails_of nightly "$both_next")" -eq 1 ]
+ok [ "$(subjects)" -eq 2 ]
+
+echo "== mail queued by worker-notify that then failed to answer: the retry by the next run sends no second mail"
+: >$F/notify.log
+killed_weekly inv-crash
+echo crash >$F/notify.exit
+failure_unit inv-crash
+ok [ $? -eq 2 ]
+rm $F/notify.exit
+sleep 1
+run nightly
+ok [ $? -eq 0 ]
+ok closed weekly "$dead"
+ok [ "$(mails_of weekly "$dead")" -eq 1 ]
+ok [ "$(subjects)" -eq 1 ]
+
+echo "== mail refused by Resend for a dead run: a distinct previous line, the record closed"
+: >$F/notify.log
+killed_weekly inv-refused
+echo 4 >$F/notify.exit
+sleep 1
+run nightly
+ok [ $? -eq 0 ]
+rm $F/notify.exit
+ok closed weekly "$dead"
+ok has "nightly:previous +weekly $dead_run never finished, its failure mail refused at hand-over or already out of attempts" $S
+ok has "weekly:mail +FAILED: failure mail of $dead_run refused at hand-over or already out of attempts" $S
+ok [ "$(mails_of weekly "$dead")" -eq 1 ]
+
+echo "== the next weekly takes the status over while the dead run's failure unit is still queued: the unit mails once and publishes nothing"
+: >$F/notify.log
+killed_weekly inv-queued
+echo 1 >$F/notify.exit
+sleep 1
+INVOCATION_ID=inv-owner /usr/local/sbin/worker-backup weekly >/dev/null 2>&1
+ok [ $? -eq 1 ]
+rm $F/notify.exit
+owner=$(record_of weekly inv-owner)
+ok owner_is weekly "$owner"
+view=$(weekly_view)
+failure_unit inv-queued
+ok [ $? -eq 0 ]
+ok closed weekly "$dead"
+ok owner_is weekly "$owner"
+ok [ "$(weekly_view)" = "$view" ]
+ok [ "$(mails_of weekly "$dead")" -eq 1 ]
+failure_unit inv-owner
+ok [ $? -eq 0 ]
+ok closed weekly "$owner"
+ok has "weekly +FAILED: worker-backup@weekly.service failed" $S
+ok [ "$(mails_of weekly "$owner")" -eq 1 ]
+ok [ "$(subjects)" -eq 2 ]
+
+echo "== invalid status file: an explicit error, nothing published"
+cp -p /var/lib/worker-backup/published/weekly $F/published.saved
+echo "not an owner line" >/var/lib/worker-backup/published/weekly
+view=$(sha256sum <$S)
+: >$F/notify.log
+sleep 1
+INVOCATION_ID=inv-invalid /usr/local/sbin/worker-backup weekly >$F/invalid.out 2>&1
+ok [ $? -eq 1 ]
+ok has "published/weekly holds no valid owner line" $F/invalid.out
+ok [ "$(sha256sum <$S)" = "$view" ]
+ok [ "$(head -n 1 /var/lib/worker-backup/published/weekly)" = "not an owner line" ]
+cp -p $F/published.saved /var/lib/worker-backup/published/weekly
+failure_unit inv-invalid
+ok [ $? -eq 0 ]
+ok closed weekly "$(record_of weekly inv-invalid)"
+ok [ "$(subjects)" -eq 1 ]
+
+echo "== run dead between its record and its log: the earlier log is not taken as its own"
+: >$F/notify.log
+mv /var/lib/worker-backup/last-weekly.log $F/log.saved
+mkdir /var/lib/worker-backup/last-weekly.log
+sleep 1
+INVOCATION_ID=inv-nolog /usr/local/sbin/worker-backup weekly >/dev/null 2>&1
+ok [ $? -eq 1 ]
+rmdir /var/lib/worker-backup/last-weekly.log
+echo "log of an earlier run" >/var/lib/worker-backup/last-weekly.log
+nolog=$(record_of weekly inv-nolog)
+ok [ -f "$R/weekly/$nolog/lines" ]
+ok [ ! -e "$R/weekly/$nolog/log" ]
+failed_log=$(sha256sum </var/lib/worker-backup/last-weekly.failed.log)
+failure_unit inv-nolog
+ok [ $? -eq 0 ]
+ok closed weekly "$nolog"
+ok [ "$(sha256sum </var/lib/worker-backup/last-weekly.failed.log)" = "$failed_log" ]
+ok has "weekly +FAILED: worker-backup@weekly.service failed.*, log in journalctl -u worker-backup@weekly$" $F/notify.log
+mv $F/log.saved /var/lib/worker-backup/last-weekly.log
+
+echo "== weekly handed but unpublished, then the next weekly takes the status over and publishes: the old record closes in its recovery without publishing"
+: >$F/notify.log
+killed_weekly inv-stale
+stale_run=$dead_run
+mkdir /var/lib/worker-backup/status.new
+failure_unit inv-stale
+ok [ $? -eq 1 ]
+rmdir /var/lib/worker-backup/status.new
+ok [ -f "$R/weekly/$dead/handed" ]
+stale=$dead
+ok live_weekly inv-after
+wait "$live"
+ok [ $? -eq 0 ]
+after_run=$(run_id weekly "$running")
+ok closed weekly "$stale"
+ok has "weekly:previous +weekly $stale_run never finished, its mail handed earlier, its status superseded by a later run" $S
+ok [ "$(weekly_published)" = "$after_run" ]
+ok has "weekly +COMPLETE" $S
+sleep 1
+run nightly
+ok [ $? -eq 0 ]
+ok lacks "nightly:previous" $S
+ok [ "$(weekly_published)" = "$after_run" ]
+ok [ "$(mails_of weekly "$stale")" -eq 1 ]
+ok [ "$(subjects)" -eq 1 ]
+
+echo "== the same, the next weekly's own publication failing too: its replay publishes the newer run"
+: >$F/notify.log
+killed_weekly inv-stale2
+mkdir /var/lib/worker-backup/status.new
+failure_unit inv-stale2
+ok [ $? -eq 1 ]
+rmdir /var/lib/worker-backup/status.new
+stale=$dead
+ok live_weekly inv-after2
+newer=$running newer_run=$(run_id weekly "$running")
+mkdir /var/lib/worker-backup/status.new
+wait "$live"
+ok [ $? -eq 1 ]
+rmdir /var/lib/worker-backup/status.new
+ok closed weekly "$stale"
+sleep 1
+run nightly
+ok [ $? -eq 0 ]
+ok closed weekly "$newer"
+ok [ "$(weekly_published)" = "$newer_run" ]
+ok [ "$(mails_of weekly "$stale")" -eq 1 ]
+ok [ "$(mails_of weekly "$newer")" -eq 1 ]
+
+echo "== mail refused at hand-over and the publication failed: the replay keeps the refused wording"
+: >$F/notify.log
+killed_weekly inv-refpub
+echo 4 >$F/notify.exit
+mkdir /var/lib/worker-backup/status.new
+failure_unit inv-refpub
+ok [ $? -eq 1 ]
+rm $F/notify.exit
+rmdir /var/lib/worker-backup/status.new
+ok [ "$(cat "$R/weekly/$dead/handed")" = 4 ]
+sleep 1
+run nightly
+ok [ $? -eq 0 ]
+ok closed weekly "$dead"
+ok has "nightly:previous +weekly $dead_run never finished, its failure mail refused at hand-over or already out of attempts" $S
+ok has "weekly:mail +FAILED: failure mail of $dead_run refused at hand-over or already out of attempts" $S
+ok [ "$(mails_of weekly "$dead")" -eq 1 ]
+
+echo "== integrity.json without exactly its three checks: recording a check result is an explicit failure"
+cp -p /var/lib/worker-backup/integrity.json $F/integrity.saved
+echo '{"structure": null}' >/var/lib/worker-backup/integrity.json
+sleep 1
+run weekly
+ok [ $? -eq 3 ]
+ok has "weekly:check +FAILED: check result not recorded in /var/lib/worker-backup/integrity.json" $S
+ok has "weekly:restore +FAILED: check result not recorded in /var/lib/worker-backup/integrity.json" $S
+ok has "weekly:retention +skipped, the repository is not verified" $S
+cp -p $F/integrity.saved /var/lib/worker-backup/integrity.json
+
+echo "== refused mail whose refused line cannot be written after the publication: the record stays open and its replay adds the line, one mail"
+: >$F/notify.log
+killed_weekly inv-refline
+echo 4 >$F/notify.exit
+mkdir -p $F/bin
+printf '#!/bin/sh\ncase "$*" in *published/weekly.new*) n=$(($(cat %s/sync.count 2>/dev/null || echo 0) + 1)); echo $n >%s/sync.count; [ $n -lt 2 ] || exit 1 ;; esac\nexec /bin/sync "$@"\n' $F $F >$F/bin/sync
+chmod 755 $F/bin/sync
+PATH=$F/bin:$PATH failure_unit inv-refline
+ok [ $? -eq 1 ]
+rm $F/bin/sync $F/sync.count $F/notify.exit
+ok [ -f "$R/weekly/$dead/lines" ]
+ok [ "$(cat "$R/weekly/$dead/handed")" = 4 ]
+ok has "worker-backup@weekly.service failed" /var/lib/worker-backup/published/weekly
+ok lacks "weekly:mail +FAILED: failure mail of $dead_run refused" $S
+sleep 1
+run nightly
+ok [ $? -eq 0 ]
+ok closed weekly "$dead"
+ok has "weekly:mail +FAILED: failure mail of $dead_run refused at hand-over or already out of attempts" $S
+ok [ "$(mails_of weekly "$dead")" -eq 1 ]
+ok [ "$(subjects)" -eq 1 ]
+
+echo "== run stopped between its takeover and its id: the status truthfully shows it started, a unit-only mail, the incomplete record never replayed"
+: >$F/notify.log
+mkdir -p $F/bin
+printf '#!/bin/sh\ncase "$1" in */id.new) exit 1 ;; esac\nexec /bin/mv "$@"\n' >$F/bin/mv
+chmod 755 $F/bin/mv
+sleep 1
+INVOCATION_ID=inv-noid PATH=$F/bin:$PATH /usr/local/sbin/worker-backup weekly >/dev/null 2>&1
+ok [ $? -eq 1 ]
+rm $F/bin/mv
+noid=$(basename "$(dirname "$(ls -d "$R"/weekly/*/id.new)")")
+ok [ ! -e "$R/weekly/$noid/id" ]
+ok owner_is weekly "$noid"
+ok [ "$(awk '$2 == "weekly" {print $3}' $S)" = "started," ]
+ok [ -z "$(record_of weekly inv-noid)" ]
+failure_unit inv-noid
+ok [ $? -eq 0 ]
+ok [ "$(subjects)" -eq 1 ]
+ok has "weekly +FAILED: worker-backup@weekly.service failed.*, log in journalctl -u worker-backup@weekly$" $F/notify.log
+sleep 1
+run nightly
+ok [ $? -eq 0 ]
+ok lacks "nightly:previous +weekly $noid" $S
+ok [ "$(subjects)" -eq 1 ]
+touch -d "@$(($(date +%s) - 2 * 86400))" "$R/weekly/$noid"
+sleep 1
+run nightly
+ok [ $? -eq 0 ]
+ok [ ! -e "$R/weekly/$noid" ]
+
+echo "== run stopped between its status file and the view during its takeover: its failure unit regenerates the view, one mail, the incomplete record never replayed"
+: >$F/notify.log
+mkdir -p $F/bin
+printf '#!/bin/sh\ncase "$1" in */status.new) exit 1 ;; esac\nexec /bin/mv "$@"\n' >$F/bin/mv
+chmod 755 $F/bin/mv
+view_before=$(weekly_view)
+sleep 1
+INVOCATION_ID=inv-noview PATH=$F/bin:$PATH /usr/local/sbin/worker-backup weekly >/dev/null 2>&1
+ok [ $? -eq 1 ]
+rm $F/bin/mv
+noview=$(head -n 1 /var/lib/worker-backup/published/weekly | cut -d' ' -f2)
+ok [ -f "$R/weekly/$noview/id.new" ]
+ok [ ! -e "$R/weekly/$noview/id" ]
+ok [ "$(weekly_view)" = "$view_before" ]
+failure_unit inv-noview
+ok [ $? -eq 0 ]
+ok [ "$(awk '$2 == "weekly" {print $3, $4}' $S)" = "started, ${noview%%.*}" ]
+ok [ "$(subjects)" -eq 1 ]
+sleep 1
+run nightly
+ok [ $? -eq 0 ]
+ok lacks "nightly:previous +weekly ${noview%%.*}" $S
+ok [ "$(subjects)" -eq 1 ]
+touch -d "@$(($(date +%s) - 2 * 86400))" "$R/weekly/$noview"
+
+echo "== failure unit of an invocation without a record while the view cannot be regenerated: one mail, an explicit failure"
+: >$F/notify.log
+mkdir /var/lib/worker-backup/status.new
+failure_unit inv-viewless
+code=$?
+rmdir /var/lib/worker-backup/status.new
+ok [ "$code" -eq 1 ]
+ok [ "$(subjects)" -eq 1 ]
+ok closed weekly "$(record_of weekly inv-viewless)"
+
+echo "== run whose view fails only in its recovery: it stops with its previous lines in its record, then its failure unit mails once"
+: >$F/notify.log
+killed_weekly inv-before-viewfail
+mkdir -p $F/bin
+printf '#!/bin/sh\ncase "$1" in */status.new) n=$(($(cat %s/mv.count 2>/dev/null || echo 0) + 1)); echo $n >%s/mv.count; [ $n -lt 2 ] || exit 1 ;; esac\nexec /bin/mv "$@"\n' $F $F >$F/bin/mv
+chmod 755 $F/bin/mv
+sleep 1
+INVOCATION_ID=inv-viewfail PATH=$F/bin:$PATH /usr/local/sbin/worker-backup weekly >/dev/null 2>&1
+ok [ $? -eq 1 ]
+rm $F/bin/mv $F/mv.count
+viewfail=$(record_of weekly inv-viewfail)
+ok closed weekly "$dead"
+ok has "weekly:previous +weekly $dead_run never finished, reported by mail, its status superseded by a later run" "$R/weekly/$viewfail/lines"
+ok [ -z "$(grep -v ' weekly:previous ' "$R/weekly/$viewfail/lines" | grep -v ' weekly  *started, ')" ]
+failure_unit inv-viewfail
+ok [ $? -eq 0 ]
+ok closed weekly "$viewfail"
+ok has "weekly:previous +weekly $dead_run never finished" $S
+ok [ "$(mails_of weekly "$dead")" -eq 1 ]
+ok [ "$(mails_of weekly "$viewfail")" -eq 1 ]
+ok [ "$(subjects)" -eq 2 ]
+
+echo "== record retention: by age only, past the longest failure unit"
+eval "$(grep '^CLOSED_KEEP_SECONDS=' /usr/local/sbin/worker-backup)"
+old=$(($(date +%s) - CLOSED_KEEP_SECONDS - 60)) young=$(($(date +%s) - CLOSED_KEEP_SECONDS + 600))
+fake() { mkdir -p "$R/weekly/$1" && { [ -z "$2" ] || echo "$2 run-19700101T000000Z run 19700101T000000Z-00000000000${3:-0}" >"$R/weekly/$1/id"; } && { [ -z "$4" ] || : >"$R/weekly/$1/lines"; } && touch -d "@$5" "$R/weekly/$1"; }
+fake run-19700101T000001Z.00000001 inv-aged-closed 1 "" "$old"
+fake run-19700101T000002Z.00000002 inv-young-closed 2 "" "$young"
+fake run-19700101T000003Z.00000003 "" "" open "$old"
+fake run-19700101T000004Z.00000004 "" "" "" "$old"
+fake run-19700101T000005Z.00000005 inv-aged-open 5 open "$old"
+: >$F/notify.log
+sleep 1
+run nightly
+ok [ $? -eq 0 ]
+ok [ ! -e "$R/weekly/run-19700101T000001Z.00000001" ]
+ok [ -d "$R/weekly/run-19700101T000002Z.00000002" ]
+ok [ ! -e "$R/weekly/run-19700101T000003Z.00000003" ]
+ok [ ! -e "$R/weekly/run-19700101T000004Z.00000004" ]
+ok closed weekly run-19700101T000005Z.00000005
+ok [ "$(subjects)" -eq 1 ]
+failure_unit inv-young-closed
+ok [ $? -eq 0 ]
+ok [ "$(subjects)" -eq 1 ]
+failure_unit inv-aged-closed
+ok [ $? -eq 0 ]
+ok [ "$(subjects)" -eq 2 ]
+rm -r "$R/weekly/run-19700101T000002Z.00000002" "$R/weekly/run-19700101T000005Z.00000005"
+
+echo "== admin flooding the summary copy with output: at most 4096 bytes of it in the run log, copy failed"
+touch $F/admin-noise
+sleep 1
+run nightly
+ok [ $? -eq 3 ]
+rm $F/admin-noise
+ok has "nightly:summary +FAILED: summary of run-[0-9TZ]+ not built or not copied" $S
+noise=$(grep -oE 'Z{64,}' /var/lib/worker-backup/last-nightly.log | tr -d '\n' | wc -c)
+ok bash -c '[ "$1" -gt 0 ] && [ "$1" -le 4096 ]' _ "$noise"
+
+echo "== report lock of a mode still held after the wait: the run stops before its backup, reported by its failure unit"
+sed 's/^REPORT_WAIT=600$/REPORT_WAIT=1/' /usr/local/sbin/worker-backup >$F/worker-backup-short
+ok [ "$(diff /usr/local/sbin/worker-backup $F/worker-backup-short | grep -c '^>')" -eq 1 ]
+n=$(count nightly)
+: >$F/notify.log
+flock /run/lock/worker-backup-report-weekly.lock sleep 5 &
+holder=$!
+sleep 0.5
+INVOCATION_ID=inv-report-lock bash $F/worker-backup-short nightly >/dev/null 2>$F/err
+ok [ $? -eq 1 ]
+wait "$holder"
+ok grep -qx "report lock /run/lock/worker-backup-report-weekly.lock still held after 1 s" $F/err
+ok [ "$(count nightly)" -eq "$n" ]
+stopped=$(record_of nightly inv-report-lock)
+ok owner_is nightly "$stopped"
+ok [ "$(grep -c . "$R/nightly/$stopped/lines")" -eq 1 ]
+failure_unit inv-report-lock nightly
+ok [ $? -eq 0 ]
+ok closed nightly "$stopped"
+ok [ "$(subjects)" -eq 1 ]
+rm $F/worker-backup-short $F/err
+
+echo "== open record of another run whose id is unreadable: the run stops before its backup, the record left for the next report"
+bad=run-19700101T000009Z.00000009
+mkdir "$R/weekly/$bad"
+printf '%s %-28s %s\n' "$(date -Is)" weekly "started, run-19700101T000009Z" >"$R/weekly/$bad/lines"
+: >"$R/weekly/$bad/id"
+n=$(count nightly)
+: >$F/notify.log
+sleep 1
+INVOCATION_ID=inv-bad-id /usr/local/sbin/worker-backup nightly >/dev/null 2>$F/err
+ok [ $? -eq 1 ]
+ok grep -q "its failure mail could not be queued: stopped, $bad left for the next report$" $F/err
+ok [ "$(count nightly)" -eq "$n" ]
+ok [ -f "$R/weekly/$bad/lines" ]
+ok [ "$(subjects)" -eq 0 ]
+rm -r "$R/weekly/$bad" $F/err
+failure_unit inv-bad-id nightly
+ok [ $? -eq 0 ]
+ok closed nightly "$(record_of nightly inv-bad-id)"
 
 echo "== report-failure: status line and mail"
 : >$F/notify.log
 /usr/local/sbin/worker-backup report-failure nightly
 ok [ $? -eq 0 ]
-ok has "nightly +FAILED: worker-backup@nightly.service failed" $S
+ok has "nightly +FAILED: worker-backup@nightly.service failed" $F/notify.log
 ok has "^SUBJECT backup nightly FAILED$" $F/notify.log
 
 echo "== publish-summary: summary rebuilt from the state files and copied to admin"
@@ -465,5 +1111,5 @@ ok [ $(($(date +%s) - start)) -ge 2 ]
 wait "$holder"
 ok python3 -c 'import json, sys; s = json.load(open(sys.argv[1])); assert s["generated"] != sys.argv[2] and s["modes"]["weekly"]["latest"], s["generated"]' $F/admin/summary.json "$generated"
 
-echo "passed $passed, failed $failed"
-[ "$failed" -eq 0 ] || { cat $S; tail -n 20 /var/lib/worker-backup/last-*.log; exit 1; }
+[ "$fails" -eq 0 ] || { cat $S; tail -n 20 /var/lib/worker-backup/last-*.log; }
+finish_checks

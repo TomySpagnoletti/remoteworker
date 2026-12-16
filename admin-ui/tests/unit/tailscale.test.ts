@@ -1,7 +1,8 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http"
 import type { AddressInfo } from "node:net"
 import { afterEach, describe, expect, it } from "vitest"
-import { deleteWorkerDevice, tailnetHostnames, tailscaleChannel, type TailscaleApi } from "@/lib/tailscale"
+import { AUTH_KEY_REQUEST, AuthKeyNotDeleted, createWorkerAuthKey, deleteAuthKey, deleteWorkerDevice, tailnetHostnames, tailscaleChannel, type TailscaleApi } from "@/lib/tailscale"
+import { TAILSCALE_UP_TIMEOUT_SECONDS, WORKER_TAG } from "@/lib/worker/commands"
 import { parseTailscaleNode, tailscaleProfileSaved } from "@/lib/worker/parse"
 
 type Seen = { method: string | undefined; url: string | undefined; authorization: string | undefined; contentType: string | undefined; body: string }
@@ -110,6 +111,77 @@ describe("deleteWorkerDevice", () => {
     const { api, seen } = await answering(device("n/../x", "proj-alpha.example.ts.net"))
     await deleteWorkerDevice(api, "n/../x")
     expect(seen.slice(1).map(({ url }) => url)).toEqual(["/api/v2/device/n%2F..%2Fx", "/api/v2/device/n%2F..%2Fx"])
+  })
+})
+
+describe("auth keys of new project containers", () => {
+  const KEY = { id: "kNewKeyCNTRL", key: "tskey-auth-kNewKeyCNTRL-s3cretMaterial", keyType: "auth", ...AUTH_KEY_REQUEST }
+  const answering = (created: { status: number; body: object }, deleted = 200) =>
+    tailscale((request, response) => {
+      if (request.url === "/api/v2/oauth/token") return json(response, 200, { access_token: "tok-1" })
+      if (request.method === "POST") return json(response, created.status, created.body)
+      return deleted === 200 ? response.writeHead(200).end() : json(response, deleted, { message: "forbidden" })
+    })
+
+  it("is, in scripts/tailscale-auth-key.json, a single-use, pre-approved, non-ephemeral key of the worker tag that outlives tailscale up by one minute", () => {
+    expect(AUTH_KEY_REQUEST).toEqual({ capabilities: { devices: { create: { reusable: false, ephemeral: false, preauthorized: true, tags: [WORKER_TAG] } } }, expirySeconds: TAILSCALE_UP_TIMEOUT_SECONDS + 60 })
+  })
+
+  it("asks for the key of scripts/tailscale-auth-key.json, and gives its id and secret", async () => {
+    const { api, seen } = await answering({ status: 200, body: KEY })
+    expect(await createWorkerAuthKey(api)).toEqual({ id: "kNewKeyCNTRL", key: "tskey-auth-kNewKeyCNTRL-s3cretMaterial" })
+    expect(seen.map(({ method, url }) => `${method} ${url}`)).toEqual(["POST /api/v2/oauth/token", "POST /api/v2/tailnet/-/keys"])
+    expect(seen[1].authorization).toBe("Bearer tok-1")
+    expect(seen[1].contentType).toBe("application/json")
+    expect(JSON.parse(seen[1].body)).toEqual(AUTH_KEY_REQUEST)
+  })
+
+  it.each([
+    ["a refusal", { status: 403, body: { message: "calling actor does not have enough permissions to perform this function" } }, "Tailscale refused to create an auth key (403): "],
+    ["an answer without a key id", { status: 200, body: { ...KEY, id: undefined } }, "Tailscale answered the auth key creation without a valid key id"],
+  ])("reports %s, never quoting a key", async (_, created, message) => {
+    const { api, seen } = await answering(created)
+    const error = await createWorkerAuthKey(api).then(() => null, (reason: Error) => reason)
+    expect(error?.message).toContain(message)
+    expect(error?.message).not.toContain("s3cretMaterial")
+    expect(seen.some(({ method }) => method === "DELETE")).toBe(false)
+  })
+
+  it("reports a 200 answer that is not JSON with a fixed message, never quoting the body", async () => {
+    const { api } = await tailscale((request, response) => (request.url === "/api/v2/oauth/token" ? json(response, 200, { access_token: "tok-1" }) : response.writeHead(200).end('{"id": "kNewKeyCNTRL", "key": "tskey-auth-kNewKeyCNTRL-s3cretMaterial"')))
+    await expect(createWorkerAuthKey(api)).rejects.toThrow(/^Tailscale answered the auth key creation with a body that is not JSON$/)
+  })
+
+  it.each([
+    ["without the secret", { ...KEY, key: undefined }],
+    ["with another kind of key", { ...KEY, key: "tskey-client-kNewKeyCNTRL-s3cretMaterial" }],
+  ])("deletes a key whose creation answer comes %s, then fails, never quoting it", async (_, body) => {
+    const { api, seen } = await answering({ status: 200, body })
+    const error = await createWorkerAuthKey(api).then(() => null, (reason: Error) => reason)
+    expect(error?.message).toBe("Tailscale answered the creation of auth key kNewKeyCNTRL without a valid secret: key deleted")
+    expect(seen.filter(({ method }) => method === "DELETE").map(({ url }) => url)).toEqual(["/api/v2/tailnet/-/keys/kNewKeyCNTRL"])
+  })
+
+  it("names the key it could not delete after a creation answer without a valid secret", async () => {
+    const { api } = await answering({ status: 200, body: { ...KEY, key: undefined } }, 500)
+    const error = await createWorkerAuthKey(api).then(() => null, (reason: Error) => reason)
+    expect(error).toBeInstanceOf(AuthKeyNotDeleted)
+    expect(error).toMatchObject({ id: "kNewKeyCNTRL", message: 'Tailscale answered its creation without a valid secret, then its deletion failed: Tailscale refused to delete auth key kNewKeyCNTRL (500): {"message":"forbidden"}' })
+  })
+
+  it("deletes a key by its id, escaped into a single path segment", async () => {
+    const { api, seen } = await answering({ status: 200, body: KEY })
+    await deleteAuthKey(api, "kNewKeyCNTRL")
+    await deleteAuthKey(api, "k/../x")
+    expect(seen.filter(({ method }) => method === "DELETE").map(({ url, authorization, body }) => [url, authorization, body])).toEqual([
+      ["/api/v2/tailnet/-/keys/kNewKeyCNTRL", "Bearer tok-1", ""],
+      ["/api/v2/tailnet/-/keys/k%2F..%2Fx", "Bearer tok-1", ""],
+    ])
+  })
+
+  it("reports a refused deletion", async () => {
+    const { api } = await answering({ status: 200, body: KEY }, 403)
+    await expect(deleteAuthKey(api, "kNewKeyCNTRL")).rejects.toThrow("Tailscale refused to delete auth key kNewKeyCNTRL (403)")
   })
 })
 

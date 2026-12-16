@@ -18,9 +18,8 @@ export function LocaleSwitcher() {
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
-        <Button variant="ghost" size="sm" disabled={pending}>
+        <Button variant="ghost" size="sm" disabled={pending} aria-label={t("nav.languageCurrent", { name: t(`locales.${locale}`) })}>
           <LanguagesIcon aria-hidden data-icon="inline-start" />
-          <span className="sr-only">{t("nav.language")} :</span>
           {t(`locales.${locale}`)}
         </Button>
       </DropdownMenuTrigger>

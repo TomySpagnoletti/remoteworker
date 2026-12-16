@@ -72,7 +72,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.startswith("/v1/messages/count_tokens"):
             return self.json({"input_tokens": 1000})
         calls = re.findall(r"call-[0-9a-f]{8}", json.dumps(request))
-        if self.path.startswith("/v1/messages") and request.get("stream") and calls:
+        if self.path.startswith(("/v1/messages", "/v1/responses")) and request.get("stream") and calls:
             open(f"/tmp/mock-messages-{calls[-1]}.json", "w").write(json.dumps(request))
         if self.path.startswith("/v1/messages"):
             return self.anthropic(request)

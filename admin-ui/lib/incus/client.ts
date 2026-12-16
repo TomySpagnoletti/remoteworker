@@ -201,6 +201,7 @@ export class IncusClient {
     private readonly baseUrl: string,
     private readonly project: string,
     private readonly channel: HttpChannel,
+    private readonly streams: Dispatcher,
     private readonly requestDeadlineMs: number
   ) {}
 
@@ -555,7 +556,7 @@ export class IncusClient {
 
   private openStream(operation: string, secret: string, collector?: OutputCollector) {
     const url = `${this.baseUrl.replace(/^http/, "ws")}${scopedPath(`${operation}/websocket?secret=${encodeURIComponent(secret)}`, this.project)}`
-    const socket = new WebSocket(url, { dispatcher: this.channel.dispatcher })
+    const socket = new WebSocket(url, { dispatcher: this.streams })
     socket.binaryType = "arraybuffer"
     let opened = false
     const done = new Promise<void>((resolve) => {

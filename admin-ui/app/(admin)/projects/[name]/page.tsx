@@ -131,7 +131,7 @@ export default async function ProjectPage({ params, searchParams }: PageProps<"/
           <ChevronLeftIcon aria-hidden className="size-3.5" />
           {t("project.back")}
         </Link>
-        <div className="flex items-start gap-x-3 gap-y-2">
+        <div className="flex flex-wrap items-start gap-x-3 gap-y-2">
           <div className="flex min-w-0 flex-1 flex-col gap-1" data-testid="project-title">
             <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
               <h1 className="font-mono text-lg font-semibold tracking-tight wrap-anywhere">{name}</h1>
@@ -139,7 +139,7 @@ export default async function ProjectPage({ params, searchParams }: PageProps<"/
               {running && <ToolVersionsButton project={name} />}
             </div>
             {project ? (
-              <p className="flex flex-wrap items-center justify-between gap-x-6 gap-y-1 font-mono text-xs text-muted-foreground">
+              <p className="flex flex-wrap items-center gap-x-6 gap-y-1 font-mono text-xs text-muted-foreground">
                 <span className="inline-flex min-w-0 items-start gap-1.5 wrap-anywhere" data-testid="project-header-repo">
                   <GitHubIcon className="mt-px size-3.5 shrink-0" />
                   <span className="sr-only">{t("project.repo")} </span>

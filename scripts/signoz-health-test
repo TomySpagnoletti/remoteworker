@@ -3,22 +3,26 @@ import html, importlib.machinery, importlib.util, json, os, subprocess, sys, typ
 from unittest import mock
 
 sys.dont_write_bytecode = True
-sys.modules["signoz_api"] = types.SimpleNamespace(ApiError=Exception, Client=None)
-path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "signoz-health")
-spec = importlib.util.spec_from_loader("signoz_health", importlib.machinery.SourceFileLoader("signoz_health", path))
+here = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, here)
+import signoz_api
+
+spec = importlib.util.spec_from_loader("signoz_health", importlib.machinery.SourceFileLoader("signoz_health", os.path.join(here, "signoz-health")))
 health = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(health)
 
-RULE = {"alert": "R", "evalWindow": "5m0s", "condition": {"compositeQuery": {"queries": [{"type": "clickhouse_sql", "spec": {"name": "A", "query": "SELECT 1"}}]}, "target": 0}}
+RULE = {"alert": "R", "schemaVersion": "v2alpha1", "evaluation": {"kind": "rolling", "spec": {"evalWindow": "5m0s", "frequency": "1m0s"}}, "notificationSettings": {"usePolicy": True, "newGroupEvalDelay": "0s"}, "condition": {"compositeQuery": {"queries": [{"type": "clickhouse_sql", "spec": {"name": "A", "query": "SELECT 1"}}]}, "selectedQueryName": "A", "thresholds": {"kind": "basic", "spec": [{"name": "critical", "op": "above", "matchType": "last", "target": 0, "channels": []}]}}}
 
 
 class Client:
     def __init__(self, stored, state="inactive", disabled=False):
         self.stored, self.state, self.disabled = stored, state, disabled
 
+    def rules(self):
+        return [{"alert": self.stored["alert"], "id": "1", "state": self.state, "disabled": self.disabled}]
+
     def call(self, path, data=None, method=None):
-        if path == "/api/v1/rules":
-            return {"data": {"rules": [{"alert": self.stored["alert"], "id": "1", "state": self.state, "disabled": self.disabled}]}}
+        assert path == "/api/v2/rules/1", path
         return {"data": self.stored}
 
 
@@ -33,9 +37,9 @@ def run(stored, query_ok=True, **kwargs):
 
 def stored(**changes):
     rule = json.loads(json.dumps(RULE))
-    rule.update(id="1", createAt="t", state="inactive")
-    for key, value in changes.items():
-        rule["condition"][key] = value
+    rule.update(id="1", createdAt="t", state="inactive")
+    rule["notificationSettings"]["groupBy"] = None
+    rule["condition"]["thresholds"]["spec"][0].update(changes)
     return rule
 
 
@@ -52,12 +56,59 @@ class Rules(unittest.TestCase):
     def test_extra_setting_is_named(self):
         self.assertEqual(run(stored(recoveryTarget=3)), ["rule 'R' stored in SigNoz differs from alerts.sh on ['condition']"])
 
+    def test_changed_notification_settings_are_named(self):
+        rule = stored()
+        rule["notificationSettings"]["newGroupEvalDelay"] = "2m"
+        self.assertEqual(run(rule), ["rule 'R' stored in SigNoz differs from alerts.sh on ['notificationSettings']"])
+
     def test_stored_query_failure_is_named(self):
         self.assertEqual(run(stored(), query_ok=False), ["stored query of rule 'R' fails: boom"])
 
+    def test_evaluation_states_pass(self):
+        for state in ("pending", "recovering", "firing"):
+            self.assertEqual(run(stored(), state=state), [])
+
     def test_disabled_and_error_states_are_named(self):
-        self.assertEqual(run(stored(), disabled=True), ["rule 'R' disabled"])
+        self.assertEqual(run(stored(), disabled=True, state="disabled"), ["rule 'R' disabled"])
         self.assertEqual(run(stored(), state="nodata"), ["rule 'R' in state 'nodata'"])
+
+
+class RuleListing(unittest.TestCase):
+    def listing(self, total, pages):
+        client = object.__new__(signoz_api.Client)
+        calls = []
+
+        def call(path, data=None, method=None, timeout=60):
+            calls.append(path)
+            return {"data": {"rules": pages[len(calls) - 1], "total": total}}
+        client.call = call
+        return client, calls
+
+    def test_every_page_is_read(self):
+        size = signoz_api.RULES_PAGE
+        pages = [[{"alert": f"r{i}"} for i in range(start, min(start + size, size + 3))] for start in (0, size)]
+        client, calls = self.listing(size + 3, pages)
+        self.assertEqual([r["alert"] for r in client.rules()], [f"r{i}" for i in range(size + 3)])
+        self.assertEqual(calls, [f"/api/v3/rules?sort=name&order=asc&limit={size}&offset={offset}" for offset in (0, size)])
+
+    def test_empty_listing(self):
+        client, calls = self.listing(0, [[]])
+        self.assertEqual(client.rules(), [])
+        self.assertEqual(len(calls), 1)
+
+    def test_listing_short_of_its_total_fails(self):
+        client, _ = self.listing(3, [[{"alert": "a"}], []])
+        with self.assertRaisesRegex(signoz_api.ApiError, "1 rules listed, total 3"):
+            client.rules()
+
+
+class NonJsonAnswer(unittest.TestCase):
+    def test_html_answer_is_an_api_error(self):
+        response = mock.MagicMock()
+        response.__enter__.return_value.read.return_value = b"<!doctype html><html>"
+        with mock.patch.object(signoz_api.urllib.request, "urlopen", return_value=response):
+            with self.assertRaisesRegex(signoz_api.ApiError, "^GET /api/v3/rules: answer is not JSON: <!doctype html>"):
+                signoz_api.request("/api/v3/rules")
 
 
 EMAIL_CONFIGS = [{"send_resolved": True, "to": "admin@example.test"}]

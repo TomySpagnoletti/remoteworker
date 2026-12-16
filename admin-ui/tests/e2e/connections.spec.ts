@@ -54,7 +54,7 @@ test("connects Vercel, Supabase, Microsoft 365, Google Workspace and TWG from th
   const relay = await happierRelay()
   if ("error" in relay) throw new Error(relay.error)
   const registry = new JobRegistry()
-  const update = await settle(registry, registry.start("fullUpdate", NAME, fullUpdateSteps(incus, NAME, { releases: workerReleases(WORKER), githubToken: "", relay: relay.relay })))
+  const update = await settle(registry, registry.start("fullUpdate", NAME, fullUpdateSteps(incus, NAME, { releases: workerReleases(WORKER, ""), githubToken: "", relay: relay.relay })))
   expect(update.state, `${JSON.stringify(update.steps)}\n${update.output.slice(-3000)}`).toBe("done")
 
   await login(page)

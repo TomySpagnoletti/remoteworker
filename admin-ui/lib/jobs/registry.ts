@@ -7,9 +7,9 @@ export type StepId = "create" | "mark" | "stopJobs" | "start" | "waitTailscaled"
 
 export type StepState = "pending" | "running" | "done" | "failed" | "skipped"
 
-export type JobErrorCode = "notFresh" | "invalidHostKey" | "tailscaleNameMissing" | "updateLocked" | "pairingExpired" | "wrongRelay" | "happierNotReady" | "processesNotStopped" | "sliceNotStopped" | "eventFailed" | "purgeFailed" | "remoteControlNeedsClaudeAi" | "repositoryMissing" | "remoteControlFailing" | "remoteControlShimsMissing" | "repositoryNotTrusted" | "claudeRunning" | "claudeConfigInvalid" | "claudeConfigChanged" | "remoteControlNotRemoved" | "tailscaleNodeUnknown" | "tailscaleNodeChanged" | "tailscaleNameDrift" | "tailscaleDeviceNotDeleted" | "commandFailed" | "agentRunning" | "agentTrackingBroken" | "workerMissing" | "workerFailed" | "releasesUnresolved" | "probeFailed" | "instanceMissing" | "inputTimeout" | "notLoggedIn" | "cancelled" | "unexpected" | "redirectInvalid" | "redirectTimeout" | "cliStatusFailed"
+export type JobErrorCode = "notFresh" | "authKeyNotFresh" | "tailscaleKeyNotDeleted" | "invalidHostKey" | "tailscaleNameMissing" | "updateLocked" | "pairingExpired" | "wrongRelay" | "happierNotReady" | "processesNotStopped" | "sliceNotStopped" | "eventFailed" | "purgeFailed" | "remoteControlNeedsClaudeAi" | "repositoryMissing" | "remoteControlFailing" | "remoteControlShimsMissing" | "repositoryNotTrusted" | "claudeRunning" | "claudeConfigInvalid" | "claudeConfigChanged" | "remoteControlNotRemoved" | "tailscaleNodeUnknown" | "tailscaleNodeChanged" | "tailscaleNameDrift" | "tailscaleDeviceNotDeleted" | "commandFailed" | "agentRunning" | "agentTrackingBroken" | "workerMissing" | "workerFailed" | "releasesUnresolved" | "probeFailed" | "instanceMissing" | "inputTimeout" | "notLoggedIn" | "cancelled" | "unexpected" | "redirectInvalid" | "redirectTimeout" | "cliStatusFailed"
 
-export type JobError = { code: JobErrorCode; values?: Record<string, string | number> }
+export type JobError = { code: JobErrorCode; values?: Record<string, string | number>; cleanup?: JobError }
 
 export type JobInfoKey = "url" | "code" | "repo" | "knownHosts" | "tailscaleName" | "pairLink" | "deletedAt" | "notices"
 
@@ -40,11 +40,18 @@ export type JobSnapshot = {
 export class StepError extends Error {
   constructor(
     readonly code: JobErrorCode,
-    readonly values?: Record<string, string | number>
+    readonly values?: Record<string, string | number>,
+    readonly cleanup?: StepError
   ) {
     super(code)
     this.name = "StepError"
   }
+}
+
+function jobError(error: unknown, redact: (text: string) => string): JobError {
+  const failure: JobError = error instanceof StepError ? { code: error.code, values: error.values } : { code: "unexpected", values: { message: error instanceof Error ? error.message : String(error) } }
+  const values = failure.values && Object.fromEntries(Object.entries(failure.values).map(([key, value]) => [key, typeof value === "string" ? redact(value) : value]))
+  return { code: failure.code, ...(values ? { values } : {}), ...(error instanceof StepError && error.cleanup ? { cleanup: jobError(error.cleanup, redact) } : {}) }
 }
 
 export type StepContext = {
@@ -187,8 +194,7 @@ class Job {
         record.state = (await step.run(context)) === "skipped" ? "skipped" : "done"
       } catch (error) {
         record.state = "failed"
-        const failure: JobError = error instanceof StepError ? { code: error.code, values: error.values } : { code: "unexpected", values: { message: error instanceof Error ? error.message : String(error) } }
-        record.error = failure.values ? { ...failure, values: Object.fromEntries(Object.entries(failure.values).map(([key, value]) => [key, typeof value === "string" ? this.redact(value) : value])) } : failure
+        record.error = jobError(error, (text) => this.redact(text))
       }
     }
     const finished: JobSnapshot = { ...structuredClone(this.snapshot), state: this.cancellation.signal.aborted ? "cancelled" : this.snapshot.steps.some((step) => step.state === "failed") ? "failed" : "done", finishedAt: Date.now() }

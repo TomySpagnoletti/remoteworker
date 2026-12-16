@@ -1,8 +1,8 @@
-const GUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+import { SECRET_PATTERNS } from "@/lib/secret-patterns"
 
 export const CLI_SETTINGS = {
-  m365: { command: "microsoft-365-app", keys: { M365_CLIENT_ID: GUID, M365_TENANT_ID: GUID } },
-  gws: { command: "google-oauth", keys: { GOOGLE_OAUTH_CLIENT_ID: /^[0-9]+-[a-z0-9]+\.apps\.googleusercontent\.com$/, GOOGLE_OAUTH_PROJECT_ID: /^[a-z][a-z0-9-]{4,28}[a-z0-9]$/, GOOGLE_OAUTH_CLIENT_SECRET: /^GOCSPX-[A-Za-z0-9_-]{20,}$/ } },
+  m365: { command: "microsoft-365-app", keys: { M365_CLIENT_ID: SECRET_PATTERNS.M365_CLIENT_ID, M365_TENANT_ID: SECRET_PATTERNS.M365_TENANT_ID } },
+  gws: { command: "google-oauth", keys: { GOOGLE_OAUTH_CLIENT_ID: SECRET_PATTERNS.GOOGLE_OAUTH_CLIENT_ID, GOOGLE_OAUTH_PROJECT_ID: SECRET_PATTERNS.GOOGLE_OAUTH_PROJECT_ID, GOOGLE_OAUTH_CLIENT_SECRET: SECRET_PATTERNS.GOOGLE_OAUTH_CLIENT_SECRET } },
 } as const
 
 export type ConfiguredCli = keyof typeof CLI_SETTINGS

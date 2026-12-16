@@ -17,6 +17,352 @@ CLIENT_AUTHORIZATION="Basic $(printf 'pk-lf-client:sk-lf-client' | base64)"
 check "the ingress unit reads the Langfuse authorization from its root file" grep -qx "EnvironmentFile=/etc/otelcol-ingress/langfuse.env" "$dir/otelcol-ingress.service"
 check "the Langfuse exporter sets Authorization from LANGFUSE_AUTHORIZATION only" grep -qF 'headers: { Authorization: "${env:LANGFUSE_AUTHORIZATION}" }' "$dir/otelcol-ingress.yaml"
 check "no client Authorization is passed through" sh -c '! grep -qi "key: authorization" "$1"' _ "$dir/otelcol-ingress.yaml"
+cat >"$work/redaction.py" <<'PY'
+import json, os, re, sys
+
+SUFFIX = "a" * 40
+PEM = "PRIVATE " + "KEY-----"
+AGE_BODY = ("QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L" * 2)[:58]
+NESTED = '{"credentials":{"primary":{"value":"CANARY_NESTED_1"}}}'
+OPTION_JSON = (json.dumps({"cmd": 'psql --password "pa\\"CanaryOptJson71 x" -h db', "n": 1}), json.dumps({"cmd": 'psql --password "[REDACTED]" -h db', "n": 1}))
+ARRAYS = [
+    ("", lambda argv: json.dumps(argv, separators=(",", ":"))),
+    (" with spaces", json.dumps),
+    (" escaped once in JSON", lambda argv: json.dumps({"input": json.dumps(argv)})),
+    (" escaped twice in JSON", lambda argv: json.dumps({"input": json.dumps({"args": json.dumps(argv)})})),
+    (" pretty-printed", lambda argv: json.dumps(argv, indent=2)),
+    (" pretty-printed, escaped once in JSON", lambda argv: json.dumps({"input": json.dumps(argv, indent=2)})),
+    (" pretty-printed, escaped twice in JSON", lambda argv: json.dumps({"input": json.dumps({"args": json.dumps(argv, indent=2)})})),
+    (" as a Python list", str),
+]
+COOKIE_JSON = (json.dumps({"headers": 'Cookie: sid="CanaryCookieJson72"; theme=dark', "n": 1}), json.dumps({"headers": "Cookie: [REDACTED]", "n": 1}))
+JSON_TEXTS = [
+    ("--password option escaped once in JSON", *OPTION_JSON, "CanaryOptJson71"),
+    ("--password option escaped twice in JSON", json.dumps({"input": OPTION_JSON[0]}), json.dumps({"input": OPTION_JSON[1]}), "CanaryOptJson71"),
+    ("Cookie header with a quoted value escaped once in JSON", *COOKIE_JSON, "CanaryCookieJson72"),
+    ("Cookie header with a quoted value escaped twice in JSON", json.dumps({"input": COOKIE_JSON[0]}), json.dumps({"input": COOKIE_JSON[1]}), "CanaryCookieJson72"),
+    ("Authorization header in JSON", json.dumps({"h": "Authorization: Token CanaryAuthJson73", "n": 1}), json.dumps({"h": "Authorization: [REDACTED]", "n": 1}), "CanaryAuthJson73"),
+    ("Digest Authorization header escaped once in JSON", json.dumps({"h": 'Authorization: Digest username="u", response="CanaryDigestJson74"', "n": 1}), json.dumps({"h": "Authorization: [REDACTED]", "n": 1}), "CanaryDigestJson74"),
+    *[(f"--token option in an argv array{label}", wrap(["deploy", "--token", "CanaryArgv75 x", "now"]), wrap(["deploy", "--token", "[REDACTED]", "now"]), "CanaryArgv75 x") for label, wrap in ARRAYS],
+    *[(f"sensitive key after a string ending in --with-token{label}", wrap({"command": "gh auth login --with-token", "password": "CanaryWithToken76"}), wrap({"command": "gh auth login --with-token", "[REDACTED]": "[REDACTED]"}), "CanaryWithToken76") for label, wrap in [
+        ("", lambda o: json.dumps(o, separators=(",", ":"))),
+        (" escaped once in JSON", lambda o: json.dumps({"input": json.dumps(o, separators=(",", ":"))})),
+        (" escaped twice in JSON", lambda o: json.dumps({"a": json.dumps({"input": json.dumps(o, separators=(",", ":"))})})),
+    ]],
+    *[(f"complete private key block{label}", wrap({"pem": f"-----BEGIN RSA {PEM}\nMIIEcanaryPemJson89\n-----END RSA {PEM}", "n": 1}), wrap({"pem": "[REDACTED]", "n": 1}), "MIIEcanaryPemJson89") for label, wrap in [
+        (" in JSON", json.dumps),
+        (" escaped once in JSON", lambda o: json.dumps({"input": json.dumps(o)})),
+    ]],
+    ("JSON string ending in --token and a space before a sensitive key", '{"a":"run --token ","password":"CanaryTokenEnd81"}', '{"a":"run --token ","password":"[REDACTED]"}', "CanaryTokenEnd81"),
+]
+TEXTS = [
+    ("private key in joined JavaScript strings", f'const privateKey = "-----BEGIN RSA {PEM}\\n" + "MIIEcanaryPemJs83\\n" + "-----END RSA {PEM}";', "MIIEcanaryPemJs83"),
+    ("private key in adjacent C strings", f'static const char *private_key = "-----BEGIN RSA {PEM}\\n"\n  "MIIEcanaryPemC84\\n"\n  "-----END RSA {PEM}";', "MIIEcanaryPemC84"),
+    ("private key in adjacent Python strings", f'PRIVATE_KEY = "-----BEGIN RSA {PEM}\\n" \\\n    "MIIEcanaryPemPy85\\n" \\\n    "-----END RSA {PEM}"', "MIIEcanaryPemPy85"),
+    ("private key with its body outside the quotes of an assignment", f'PRIVATE_KEY="-----BEGIN RSA {PEM}"\nMIIEcanaryPemEnv86\n-----END RSA {PEM}', "MIIEcanaryPemEnv86"),
+    ("private key after --secret in an argv array", json.dumps(["deploy", "--secret", f"-----BEGIN RSA {PEM}", "MIIEcanaryPemArgv87", f"-----END RSA {PEM}"]), "MIIEcanaryPemArgv87"),
+    ("private key after a Cookie header name", f"cookie: -----BEGIN RSA {PEM}\nMIIEcanaryPemCookie88\n-----END RSA {PEM}", "MIIEcanaryPemCookie88"),
+    ("sensitive key after an Authorization key in an unquoted object", '{ Authorization: auth, password: "CanaryJsObj77" }', "CanaryJsObj77"),
+    ("sensitive key after a Python string ending in --with-token", "{'command': 'gh auth login --with-token', 'password': 'CanaryPyWithToken78'}", "CanaryPyWithToken78"),
+    ("escaped quote in a sensitive value on an Authorization line", 'Authorization: none password="a\\"CanaryAuthEsc79"', "CanaryAuthEsc79"),
+    ("sensitive key after a quoted string ending in --token and a space", 'run "deploy --token ", password="CanaryTokenSpace80"', "CanaryTokenSpace80"),
+    ("Cookie header after a quoted string ending in --token and a space", 'run "deploy --token " Cookie: sid="CanaryTokenCookie82"', "CanaryTokenCookie82"),
+    ("PEM private key block", f"key file:\n-----BEGIN RSA {PEM}\nMIIEcanaryPemBlock01\n-----END RSA {PEM}\nend", "MIIEcanaryPemBlock01"),
+    ("truncated PEM private key", f"-----BEGIN OPENSSH {PEM}\nb3BlbnNzaCanaryPemCut02", "b3BlbnNzaCanaryPemCut02"),
+    ("sk-ant-", "seen: sk-ant-api03-CanaryAnthropic03xyz then", "CanaryAnthropic03"),
+    ("OpenAI sk-proj-", "seen: sk-proj-CanaryOpenAiProject04abcd then", "CanaryOpenAiProject04"),
+    ("OpenAI sk-", "seen: sk-CanaryOpenAiPlain05abcdefgh then", "CanaryOpenAiPlain05"),
+    ("pk-lf-", "seen: pk-lf-CanaryLfPublic06 then", "CanaryLfPublic06"),
+    ("sk-lf-", "seen: sk-lf-" + "CanaryLfHidden07 then", "CanaryLfHidden07"),
+    ("Stripe sk_live_", "seen: sk_live_" + "CanaryStripeLive08ab then", "CanaryStripeLive08"),
+    ("Stripe rk_test_", "seen: rk_test_" + "CanaryStripeTest09ab then", "CanaryStripeTest09"),
+    ("GitHub gh?_", "seen: ghp_" + ("CanaryGitHubClassic10" + SUFFIX)[:36] + " then", "CanaryGitHubClassic10"),
+    ("github_pat_", "seen: github_pat_CanaryFineGrained11_abcdefghij then", "CanaryFineGrained11"),
+    ("Slack xox?-", "seen: xoxb-CanarySlack12-abcdef then", "CanarySlack12"),
+    ("AWS AKIA", "seen: AKIACANARYAWSKEY0013 then", "AKIACANARYAWSKEY0013"),
+    ("AWS ASIA", "seen: ASIACANARYSTSKEY0014 then", "ASIACANARYSTSKEY0014"),
+    ("Google AIza", "seen: AIza" + ("CanaryGoogleApKv15_" + SUFFIX)[:35] + " then", "CanaryGoogleApKv15"),
+    ("JWT", "seen: eyJhbGciOiJIUzI1NiJ9." + "eyJzdWIiOiJDYW5hcnkxNiJ9." + "CanaryJwtSignature16 then", "CanaryJwtSignature16"),
+    ("tskey-", "seen: tskey-auth-CanaryTailscale17 then", "CanaryTailscale17"),
+    ("Resend re_", "seen: re_" + "CanaryResend18abcdef then", "CanaryResend18"),
+    ("Supabase sbp_", "seen: sbp_CanarySupabase19abcdefgh then", "CanarySupabase19"),
+    ("npm_", "seen: npm_" + ("CanaryNpmTk20" + SUFFIX)[:36] + " then", "CanaryNpmTk20"),
+    ("Google GOCSPX-", "seen: GOCSPX-CanaryGoogleClient21_ab then", "CanaryGoogleClient21"),
+    ("Google ya29.", "seen: ya29.CanaryGoogleAcc22 then", "CanaryGoogleAcc22"),
+    ("Google 1//0", "seen: 1//0CanaryGoogleRefresh23abcdefghijklmn then", "CanaryGoogleRefresh23"),
+    ("Atlassian ATATT", "seen: ATATT3xFfGF0CanaryAtlassian24A1B2C3 then", "CanaryAtlassian24"),
+    ("age AGE-SECRET-KEY-1", "seen: AGE-SECRET-KEY-1" + AGE_BODY + " then", AGE_BODY),
+    ("GitLab glpat-", "seen: glpat-" + "CanaryGitLab26abcdefgh then", "CanaryGitLab26"),
+    ("Hugging Face hf_", "seen: hf_" + ("CanaryHuggingFaceValue" + "x" * 40)[:34] + " then", "CanaryHuggingFaceValue"),
+    ("Bearer", "sent with Bearer CanaryBearer28abc to the server", "CanaryBearer28"),
+    ("Basic", "sent with basic " + "Q2FuYXJ5QmFzaWMyOQ== to the server", "Q2FuYXJ5QmFzaWMyOQ"),
+    ("Digest", "sent with Digest " + "CanaryDigest30abc to the server", "CanaryDigest30"),
+    ("URL password", "connect postgres://app:CanaryUrlPass31@db:5432/app now", "CanaryUrlPass31"),
+    ("--password option", "psql --password CanaryOptPass32 -h db", "CanaryOptPass32"),
+    ("--token= option", "deploy --token=CanaryOptTk33 now", "CanaryOptTk33"),
+    ("--api-key option", "cli --api-key " + "CanaryOptKv34 now", "CanaryOptKv34"),
+    ("--password option with a double-quoted value", 'psql --password "CanaryOptQuoted60 x" -h db', "CanaryOptQuoted60 x"),
+    ("--token option with a single-quoted value", "deploy --token 'CanaryOptSingle61 x' now", "CanaryOptSingle61 x"),
+    ("--token option with escaped double quotes", 'run --token \\"CanaryOptEscaped62\\" now', "CanaryOptEscaped62"),
+    ("Authorization header with another scheme", "Authorization: ApiKey CanaryApiKeyScheme63", "CanaryApiKeyScheme63"),
+    ("Authorization header with the Token scheme", "proxy-authorization: Token CanaryTokenScheme64", "CanaryTokenScheme64"),
+    ("Cookie header, secret in a later pair", "Cookie: a=1; sessionid=CanaryCookie65", "CanaryCookie65"),
+    ("Vercel vcp_", "seen: vcp_" + "CanaryVercel66abcdefghij then", "CanaryVercel66"),
+    ("--password option, backslash in the double-quoted value", 'psql --password "pa\\ss CanaryOptTail67" -h db', "CanaryOptTail67"),
+    ("--password option, escaped quote in the double-quoted value", 'psql --password "pa\\"CanaryOptTail68" -h db', "CanaryOptTail68"),
+    ("Cookie header, double-quoted value", 'Cookie: sid="CanaryCookieQuoted69"; theme=dark', "CanaryCookieQuoted69"),
+    ("Cookie header, single-quoted value", "Cookie: sid='CanaryCookieSingle70'", "CanaryCookieSingle70"),
+    ("Cookie header, secret after a quoted pair", 'Cookie: a="b"; sid=CanaryCookieAfter76', "CanaryCookieAfter76"),
+    ("Digest Authorization header with quoted parameters", 'Authorization: Digest username="u", response="CanaryDigest77"', "CanaryDigest77"),
+    ("Digest Authorization header with spaces around =", 'Authorization: Digest username = "u", response = "CanaryDigest80"', "CanaryDigest80"),
+    ("--token option followed by two spaces", "deploy --token  CanaryOptSpaces78 now", "CanaryOptSpaces78"),
+    ("--token option followed by a tab", "deploy --token\tCanaryOptTab79 now", "CanaryOptTab79"),
+    *[(label, text, marker) for label, text, _, marker in JSON_TEXTS],
+    ("JSON string value", '{"db_password": "CanaryJsonString35"}', "CanaryJsonString35"),
+    ("JSON string value with escapes", '{"client_secret": "a\\"CanaryJsonEscaped36\\\\b"}', "CanaryJsonEscaped36"),
+    ("JSON number under a sensitive key", '{"pin_secret": 777000037777}', "777000037777"),
+    ("JSON flat object under a sensitive key", '{"api_key": {"v": "CanaryFlatObject38"}}', "CanaryFlatObject38"),
+    ("JSON flat array under a sensitive key", '{"credentials": ["CanaryFlatArray39"]}', "CanaryFlatArray39"),
+    ("JSON escaped once", json.dumps({"input": json.dumps({"password": "Canary" + "EscapedOnce40"})}), "CanaryEscapedOnce40"),
+    ("compact JSON string value", '{"secret":"' + 'CanaryCompact58"}', "CanaryCompact58"),
+    ("compact JSON escaped once", json.dumps({"input": json.dumps({"password": "Canary" + "CompactEscaped59"}, separators=(",", ":"))}, separators=(",", ":")), "CanaryCompactEscaped59"),
+    ("JSON escaped twice", json.dumps({"a": json.dumps({"b": json.dumps({"auth_token": "Canary" + "EscapedTwice41"})})}), "CanaryEscapedTwice41"),
+    ("single-quoted JSON", "{'secret': 'CanarySingleQuoted42'}", "CanarySingleQuoted42"),
+    ("key=value", "export DB_PASSWORD=" + "CanaryKvEquals43 next", "CanaryKvEquals43"),
+    ("key: value", "api_key: CanaryKvColon44", "CanaryKvColon44"),
+    ('key="value"', 'secret="CanaryDouble Quoted45" rest', "CanaryDouble Quoted45"),
+    ("key='value'", "passphrase='CanarySingle Quoted46' rest", "CanarySingle Quoted46"),
+    (".env line after a newline", "cat .env\nNPM_TOKEN=CanaryEnvLine47\nOTHER=1", "CanaryEnvLine47"),
+    (".env line after an escaped newline", "cat .env\\nGH_TOKEN=CanaryEnvEscaped48\\nOTHER=1", "CanaryEnvEscaped48"),
+    ("assignment after a quote", 'run "STRIPE_SECRET=' + 'CanaryAfterQuote49"', "CanaryAfterQuote49"),
+    ("camelCase token key", "npmToken: CanaryCamelTk50", "CanaryCamelTk50"),
+    ("pass key", "pass=CanaryPassKv51", "CanaryPassKv51"),
+    ("value on the next indented line", "password:\n  CanaryNextLine52", "CanaryNextLine52"),
+    ("nested object under a sensitive key", "tool output: " + NESTED, "CANARY_NESTED_1"),
+    ("nested object escaped once", json.dumps({"input": json.dumps({"password": {"v": "CANARY_ESCAPED_2"}})}), "CANARY_ESCAPED_2"),
+    ("nested array under a sensitive key", '{"api_key": [["CANARY_ARRAY_3"]]}', "CANARY_ARRAY_3"),
+    ("nested single-quoted object", "{'secret': {'a': 'CANARY_SINGLE_4'}}", "CANARY_SINGLE_4"),
+    ("nested pretty-printed object", '{\n  "private_key": {\n    "pem": "CANARY_PRETTY_5"\n  }\n}', "CANARY_PRETTY_5"),
+]
+NEAR = "hf_hub_download glpat-short ya29.x 1//0abc ATATT AGE-SECRET-KEY-1 GOCSPX-x task-management"
+NUMERIC = 'max_tokens=4096 input_tokens: 5 token: 12345 tokenizer=cl100k --max-tokens "5"'
+KEEP = '{"usage":{"input_tokens":5,"output":{"text":"KEEP_TEXT_1"}},"cost_per_token":{"input":0.000002}}'
+KEPT = {"t.argv": {"stringValue": '["run","--max-tokens","5","--token-file","t.txt"]'}, "gen_ai.usage.input_tokens": {"intValue": "5"}, "llm.cost_per_token": {"doubleValue": 0.000002}, "t.near": {"stringValue": NEAR}, "t.numeric": {"stringValue": NUMERIC}}
+MARKED = {"db.password": {"stringValue": "CanaryKvAttr53"}, "api.secret": {"intValue": "424242053"}, "langfuse.observation.input": {"stringValue": NESTED}}
+MAP = {"kvlistValue": {"values": [{"key": "auth", "value": {"kvlistValue": {"values": [{"key": "secret", "value": {"kvlistValue": {"values": [{"key": "x", "value": {"stringValue": "CANARY_MAP_7"}}]}}}]}}}]}}
+BODY_MAP = {"kvlistValue": {"values": [{"key": "credentials", "value": {"kvlistValue": {"values": [{"key": "primary", "value": {"kvlistValue": {"values": [{"key": "value", "value": {"stringValue": "CANARY_BODYMAP_8"}}]}}}]}}}]}}
+HEADERS = [
+    ("Authorization: Basic Q2FuYXJ5SGVhZGVyMQ=", "Q2FuYXJ5SGVhZGVyMQ"),
+    ("Authorization: Basic Q2FuYXJ5SGVhZGVyMg==", "Q2FuYXJ5SGVhZGVyMg"),
+    ("Authorization: Bearer CanaryHeaderBearer3==", "CanaryHeaderBearer3"),
+    ("Cookie: sid=", None),
+    ("Cookie: sid=CanaryHeaderCookie4=", "CanaryHeaderCookie4"),
+    ('Authorization: Digest response="CanaryHeaderQuote5"', "CanaryHeaderQuote5"),
+    ("Authorization: Token CanaryHeaderWord6", "CanaryHeaderWord6"),
+]
+CONTAINERS = [
+    ("JSON", True, lambda h, k, s: json.dumps({"h": h, k: s}, separators=(",", ":")), json.loads),
+    ("spaced JSON", True, lambda h, k, s: json.dumps({"h": h, k: s}), json.loads),
+    ("JSON escaped once", True, lambda h, k, s: json.dumps({"input": json.dumps({"h": h, k: s})}), lambda o: json.loads(json.loads(o)["input"])),
+    ("JSON escaped twice", False, lambda h, k, s: json.dumps({"a": json.dumps({"input": json.dumps({"h": h, k: s}, separators=(",", ":"))})}), lambda o: json.loads(json.loads(json.loads(o)["a"])["input"])),
+    ("JSON array", True, lambda h, k, s: json.dumps([{"h": h}, {k: s}]), json.loads),
+    ("Python dict", True, lambda h, k, s: str({"h": h, k: s}), None),
+    ("curl command line", True, lambda h, k, s: 'curl -H "' + h.replace('"', '\\"') + "\" -d '" + json.dumps({k: s}, separators=(",", ":")) + "' https://example.test", None),
+]
+MATRIX = [(name, header, key, [f"CanaryMatrix{i:03d}"] + ([header_secret] if header_secret and (quoted or '"' not in header) else []), make(header, key, f"CanaryMatrix{i:03d}"), parse)
+          for i, ((name, quoted, make, parse), (header, header_secret), key) in enumerate((c, h, k) for c in CONTAINERS for h in HEADERS for k in ("password", "client_secret", "access_token"))]
+MARKERS = [marker for _, _, marker in TEXTS] + [f"CanaryMatrix{i:03d}" for i in range(len(MATRIX))] + ["CanaryKvAttr53", "424242053", "CANARY_MAP_7", "CANARY_BODYMAP_8"]
+
+
+def attributes():
+    found = [{"key": f"t.c{i}", "value": {"stringValue": text}} for i, (_, text, _) in enumerate(TEXTS)]
+    found += [{"key": key, "value": value} for key, value in {**KEPT, **MARKED}.items()]
+    found += [{"key": f"t.m{i}", "value": {"stringValue": row[4]}} for i, row in enumerate(MATRIX)]
+    return found + [{"key": "t.keep", "value": {"stringValue": KEEP}}, {"key": "t.map", "value": MAP}]
+
+
+def build(work, now):
+    attrs, scope = attributes(), {"name": "redaction-test", "attributes": attributes()}
+    spans = [{"traceId": "5" * 32, "spanId": f"{i + 1:016x}", "name": text, "kind": 1, "startTimeUnixNano": now, "endTimeUnixNano": now, "status": {"code": 2, "message": text}, "attributes": attrs if i == 0 else [], "events": [{"timeUnixNano": now, "name": text, "attributes": attrs if i == 0 else []}]} for i, (_, text, _) in enumerate(TEXTS)]
+    records = [{"timeUnixNano": now, "spanId": f"{i + 1:016x}", "body": {"stringValue": text}, "attributes": attrs if i == 0 else []} for i, (_, text, _) in enumerate(TEXTS)] + [{"timeUnixNano": now, "body": BODY_MAP}]
+    points = [{"timeUnixNano": now, "asDouble": 1, "attributes": attrs}]
+    payloads = {
+        "traces": {"resourceSpans": [{"resource": {"attributes": attributes()}, "scopeSpans": [{"scope": scope, "spans": spans}]}]},
+        "logs": {"resourceLogs": [{"resource": {"attributes": attributes()}, "scopeLogs": [{"scope": scope, "logRecords": records}]}]},
+        "metrics": {"resourceMetrics": [{"resource": {"attributes": attributes()}, "scopeMetrics": [{"scope": scope, "metrics": [{"name": "redaction.test", "gauge": {"dataPoints": points}}]}]}]},
+    }
+    for name, payload in payloads.items():
+        with open(os.path.join(work, f"{name}.json"), "w") as f:
+            json.dump(payload, f)
+
+
+def exported(path):
+    contexts, texts = {}, {}
+    def add(table, name, value):
+        table.setdefault(name, []).append(value)
+    def text(name, span_id, value):
+        texts.setdefault(name, {}).setdefault(int(span_id, 16) - 1, []).append(value)
+    with open(path) as f:
+        for line in f:
+            data = json.loads(line)
+            for rs in data.get("resourceSpans", []):
+                add(contexts, "trace resource", rs["resource"].get("attributes", []))
+                for ss in rs["scopeSpans"]:
+                    add(contexts, "trace scope", ss.get("scope", {}).get("attributes", []))
+                    for span in ss["spans"]:
+                        text("span name", span["spanId"], span["name"])
+                        text("span status.message", span["spanId"], span.get("status", {}).get("message", ""))
+                        if span.get("attributes"):
+                            add(contexts, "span", span["attributes"])
+                        for event in span.get("events", []):
+                            text("span event name", span["spanId"], event["name"])
+                            if event.get("attributes"):
+                                add(contexts, "span event", event["attributes"])
+            for rl in data.get("resourceLogs", []):
+                add(contexts, "log resource", rl["resource"].get("attributes", []))
+                for sl in rl["scopeLogs"]:
+                    add(contexts, "log scope", sl.get("scope", {}).get("attributes", []))
+                    for record in sl["logRecords"]:
+                        if record.get("spanId"):
+                            text("log body", record["spanId"], record["body"].get("stringValue", ""))
+                        if record.get("attributes"):
+                            add(contexts, "log record", record["attributes"])
+            for rm in data.get("resourceMetrics", []):
+                add(contexts, "metric resource", rm["resource"].get("attributes", []))
+                for sm in rm["scopeMetrics"]:
+                    add(contexts, "metric scope", sm.get("scope", {}).get("attributes", []))
+                    for metric in sm["metrics"]:
+                        for point in metric.get("gauge", {}).get("dataPoints", []):
+                            add(contexts, "metric data point", point.get("attributes", []))
+    return contexts, texts
+
+
+ATTRIBUTE_CONTEXTS = ["trace resource", "trace scope", "span", "span event", "log resource", "log scope", "log record", "metric resource", "metric scope", "metric data point"]
+TEXT_CONTEXTS = ["span name", "span status.message", "span event name", "log body"]
+
+
+def complete(path):
+    try:
+        contexts, texts = exported(path)
+    except (OSError, ValueError, KeyError):
+        return False
+    return all(len(contexts.get(c, [])) >= 2 for c in ATTRIBUTE_CONTEXTS) and all(len(texts.get(c, {}).get(i, [])) >= 2 for c in TEXT_CONTEXTS for i in range(len(TEXTS)))
+
+
+def check(path):
+    results = []
+    def report(ok, label, detail=""):
+        results.append(("ok  " if ok else "FAIL") + " " + label + ("" if ok or not detail else f": {detail}"))
+    raw = open(path).read()
+    contexts, texts = exported(path)
+    for c in ATTRIBUTE_CONTEXTS:
+        report(len(contexts.get(c, [])) == 2, f"{c} attributes exported by both pipelines", f"{len(contexts.get(c, []))} exports")
+    for c in TEXT_CONTEXTS:
+        missing = [i for i in range(len(TEXTS)) if len(texts.get(c, {}).get(i, [])) != 2]
+        report(not missing, f"every {c} exported by both pipelines", f"indexes {missing}")
+    leaked = [m for m in MARKERS if m in raw]
+    report(not leaked, "no canary comes out anywhere", ", ".join(leaked))
+    by_context = [(c, {a["key"]: a["value"] for a in attrs}) for c in ATTRIBUTE_CONTEXTS for attrs in contexts.get(c, [])]
+    for i, (label, _, marker) in enumerate(TEXTS):
+        bad = [c for c, attrs in by_context if not (isinstance(attrs.get(f"t.c{i}", {}).get("stringValue"), str) and "[REDACTED]" in attrs[f"t.c{i}"]["stringValue"] and marker not in attrs[f"t.c{i}"]["stringValue"])]
+        bad += [c for c in TEXT_CONTEXTS for value in texts.get(c, {}).get(i, []) if "[REDACTED]" not in value or marker in value]
+        report(not bad, f"{label} redacted in every attribute context, span name, status.message, event name and log body", ", ".join(sorted(set(bad))))
+    for label, _, expected, _ in JSON_TEXTS:
+        i = next(i for i, row in enumerate(TEXTS) if row[0] == label)
+        bad = [c for c, attrs in by_context if attrs.get(f"t.c{i}") != {"stringValue": expected}]
+        bad += [c for c in TEXT_CONTEXTS for value in texts.get(c, {}).get(i, []) if value != expected]
+        report(not bad, f"{label}: exactly the expected valid JSON in every context", ", ".join(sorted(set(bad))))
+    for name, _, _, _ in CONTAINERS:
+        bad = []
+        for i, (container, header, key, secrets, _, parse) in enumerate(MATRIX):
+            if container != name:
+                continue
+            for c, attrs in by_context:
+                value = attrs.get(f"t.m{i}", {}).get("stringValue")
+                ok = isinstance(value, str) and not any(s in value for s in secrets)
+                try:
+                    ok = ok and (parse is None or parse(value) is not None)
+                except (ValueError, KeyError, TypeError):
+                    ok = False
+                if not ok:
+                    bad.append(f"{c}: {header!r} then {key}")
+        report(not bad, f"header matrix in {name}: no secret left, JSON valid at every level, in every attribute context", "; ".join(sorted(set(bad))[:5]))
+    for key, value in KEPT.items():
+        bad = [c for c, attrs in by_context if attrs.get(key) != value]
+        report(not bad, f"{key} kept unchanged in every attribute context", ", ".join(bad))
+    bad = [c for c, attrs in by_context if json.loads(attrs.get("t.keep", {}).get("stringValue", "null")) != json.loads(KEEP)]
+    report(not bad, "JSON without a sensitive key kept intact and valid in every attribute context", ", ".join(bad))
+    for key in MARKED:
+        bad = [c for c, attrs in by_context if attrs.get(key) != {"stringValue": "[REDACTED]"}]
+        report(not bad, f"{key} replaced by the [REDACTED] marker in every attribute context", ", ".join(bad))
+    return results
+
+
+def literals(statement):
+    found, i = [], 0
+    while (i := statement.find('"', i)) >= 0:
+        j = i + 1
+        while statement[j] != '"':
+            j += 2 if statement[j] == "\\" else 1
+        found.append(statement[i + 1:j])
+        i = j + 1
+    return found
+
+
+def copies(path):
+    contexts, anchors, section, signal, context = {}, {}, None, None, None
+    for line in open(path):
+        if m := re.match(r"^  (\S+):$", line):
+            section = m.group(1)
+        elif m := re.match(r"^    (\w+)_statements:$", line):
+            signal = m.group(1)
+        elif m := re.match(r"^      - context: (\w+)$", line):
+            context = (section, signal, m.group(1))
+            contexts[context] = []
+        elif m := re.match(r"^          - (?:&(\w+) )?'(.*)'$", line):
+            statement = m.group(2).replace("''", "'")
+            if m.group(1):
+                anchors[m.group(1)] = statement
+            contexts[context].append((m.group(1), statement))
+        elif m := re.match(r"^          - \*(\w+)$", line):
+            contexts[context].append((m.group(1), anchors[m.group(1)]))
+    redact = {c: statements for c, statements in contexts.items() if c[0] == "transform/redact"}
+    anchored = [name for name, _ in next(iter(redact.values())) if name]
+    results = []
+    for c, statements in redact.items():
+        ok = [name for name, _ in statements if name] == anchored
+        results.append(("ok  " if ok else "FAIL") + f" {c[1]} {c[2]} context: every anchored statement of transform/redact, in order")
+    groups = {}
+    for c, statements in redact.items():
+        for name, statement in statements:
+            if m := re.match(r"^(replace_pattern|replace_all_patterns)\(([^,]+), ", statement):
+                args = literals(statement[m.end():])
+                key = ("anchors", m.group(2)) if name else (f"{c[1]} {c[2]}", m.group(2))
+                if not name or c == next(iter(redact)):
+                    groups.setdefault((key, m.group(1)), []).append(tuple(args[1:3] if m.group(1) == "replace_all_patterns" else args[:2]))
+    reference = groups.pop((("anchors", "attributes"), "replace_all_patterns"))
+    for ((where, target), function), patterns in groups.items():
+        results.append(("ok  " if patterns == reference else "FAIL") + f" {function} on {target} ({where}): same patterns and replacements as the attribute anchors, in order")
+    blocked = re.search(r"\n    blocked_values:\n      - '(.*)'\n", open(path).read()).group(1).replace("''", "'")
+    token = literals(anchors["attr0"])[1].replace('\\"', '"').replace("\\\\", "\\")
+    results.append(("ok  " if blocked == token else "FAIL") + " redaction/keys blocked_values equals the token pattern of transform/redact without its OTTL escaping")
+    return results
+
+
+if __name__ == "__main__":
+    mode = sys.argv[1]
+    if mode == "build":
+        build(sys.argv[2], sys.argv[3])
+    elif mode == "complete":
+        sys.exit(0 if complete(sys.argv[2]) else 1)
+    elif mode == "check":
+        print("\n".join(check(sys.argv[2])))
+    elif mode == "copies":
+        print("\n".join(copies(sys.argv[2])))
+PY
+copies=$(python3 -I "$work/redaction.py" copies "$dir/otel-redaction.yaml" 2>&1) || copies="FAIL pattern copies of otel-redaction.yaml unreadable: $copies"
+echo "$copies"
+fails=$((fails + $(grep -c '^FAIL' <<<"$copies")))
 python3 - "$langfuse_web" "$work/langfuse.jsonl" >"$work/langfuse.log" 2>&1 <<'PY' &
 import http.server, json, sys
 class Langfuse(http.server.BaseHTTPRequestHandler):
@@ -57,61 +403,24 @@ LANGFUSE_AUTHORIZATION=$ADMIN_AUTHORIZATION otelcol-contrib --feature-gates=ottl
 collector=$!
 timeout 30 sh -c "until curl -fs -o /dev/null http://127.0.0.1:$health/; do sleep 1; done" || { cat "$work/collector.log"; exit 1; }
 
-now=$(date +%s%N)
-str() { python3 -c 'import json, sys; print(json.dumps({"key": sys.argv[1], "value": {"stringValue": sys.argv[2]}}))' "$1" "$2"; }
-nested='{"credentials":{"primary":{"value":"CANARY_NESTED_1"}}}'
-escaped=$(python3 -c 'import json; print(json.dumps({"input": json.dumps({"password": {"v": "CANARY_ESCAPED_2"}})}))')
-array='{"api_key": [["CANARY_ARRAY_3"]]}'
-single="{'secret': {'a': 'CANARY_SINGLE_4'}}"
-pretty=$'{\n  "private_key": {\n    "pem": "CANARY_PRETTY_5"\n  }\n}'
-flat='{"password":"CANARY_FLAT_6"}'
-keep='{"usage":{"input_tokens":5,"output":{"text":"KEEP_TEXT_1"}},"cost_per_token":{"input":0.000002}}'
-prefixes=(GOCSPX- ya29. 1//0 ATATT AGE-SECRET-KEY-1 glpat- hf_)
-suffixes=(CanaryGoogleClientValue0001 CanaryGoogleAccessValue_0002 CanaryGoogleRefreshValue0003abcdefghij 3xFfGF0CanaryAtlassian0004A1B2C3D4 QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7LQPZRY9X8GF2TVDW0S3JN54KHCE CanaryGitLab0006abcdefgh CanaryHuggingFaceValueabcdefghijkl)
-tokens=()
-for i in "${!prefixes[@]}"; do tokens+=("${prefixes[$i]}${suffixes[$i]}"); done
-near='hf_hub_download glpat-short ya29.x 1//0abc ATATT AGE-SECRET-KEY-1 GOCSPX-x'
-token_attrs=$(for i in "${!tokens[@]}"; do printf '%s,' "$(str "t.token$i" "seen in the output: ${tokens[$i]} then more text")"; done)
-attrs=$token_attrs$(printf '%s,' "$(str t.near "$near")" "$(str langfuse.observation.input "$nested")" "$(str t.escaped "$escaped")" "$(str t.array "$array")" "$(str t.single "$single")" "$(str t.pretty "$pretty")" "$(str t.flat "$flat")" "$(str t.keep "$keep")")
-map='{"key":"t.map","value":{"kvlistValue":{"values":[{"key":"auth","value":{"kvlistValue":{"values":[{"key":"secret","value":{"kvlistValue":{"values":[{"key":"x","value":{"stringValue":"CANARY_MAP_7"}}]}}}]}}}]}}}'
-span="{\"resourceSpans\":[{\"resource\":{\"attributes\":[]},\"scopeSpans\":[{\"spans\":[{\"traceId\":\"55555555555555555555555555555555\",\"spanId\":\"5555555555555555\",\"name\":\"canary\",\"kind\":1,\"startTimeUnixNano\":\"$now\",\"endTimeUnixNano\":\"$now\",\"attributes\":[${attrs}$map]}]}]}]}"
-body=$(python3 -c 'import json, sys; print(json.dumps(sys.argv[1]))' "tool output: $nested")
-bodymap='{"kvlistValue":{"values":[{"key":"credentials","value":{"kvlistValue":{"values":[{"key":"primary","value":{"kvlistValue":{"values":[{"key":"value","value":{"stringValue":"CANARY_BODYMAP_8"}}]}}}]}}}]}}'
-tokenbody=$(python3 -c 'import json, sys; print(json.dumps(sys.argv[1]))' "agent read: ${tokens[*]}")
-logs="{\"resourceLogs\":[{\"resource\":{\"attributes\":[]},\"scopeLogs\":[{\"logRecords\":[{\"timeUnixNano\":\"$now\",\"body\":{\"stringValue\":$body}},{\"timeUnixNano\":\"$now\",\"body\":$bodymap},{\"timeUnixNano\":\"$now\",\"body\":{\"stringValue\":$tokenbody}}]}]}]}"
-check "langfuse trace with a client Authorization accepted" curl -fsS -o /dev/null -H "Content-Type: application/json" -H "Authorization: $CLIENT_AUTHORIZATION" -H "x-langfuse-ingestion-version: 4" -d "$span" "http://127.0.0.1:$langfuse/api/public/otel/v1/traces"
-check "signoz trace accepted" curl -fsS -o /dev/null -H "Content-Type: application/json" -d "$span" "http://127.0.0.1:$signoz_http/v1/traces"
-check "signoz logs accepted" curl -fsS -o /dev/null -H "Content-Type: application/json" -d "$logs" "http://127.0.0.1:$signoz_http/v1/logs"
-timeout 30 sh -c "until [ \$(cat '$work/out.jsonl' 2>/dev/null | grep -c .) -ge 3 ]; do sleep 1; done"
+python3 -I "$work/redaction.py" build "$work" "$(date +%s%N)" || exit 1
+post() { curl -fsS -o /dev/null -H "Content-Type: application/json" "$@"; }
+check "langfuse trace with a client Authorization accepted" post -H "Authorization: $CLIENT_AUTHORIZATION" -H "x-langfuse-ingestion-version: 4" --data-binary "@$work/traces.json" "http://127.0.0.1:$langfuse/api/public/otel/v1/traces"
+for signal in traces logs metrics; do
+  check "signoz $signal accepted" post --data-binary "@$work/$signal.json" "http://127.0.0.1:$signoz_http/v1/$signal"
+done
+for signal in logs metrics; do
+  check "host $signal accepted" post --data-binary "@$work/$signal.json" "http://127.0.0.1:$host/v1/$signal"
+done
+timeout 30 sh -c 'until python3 -I "$1" complete "$2"; do sleep 1; done' _ "$work/redaction.py" "$work/out.jsonl"
 
-out=$(cat "$work/out.jsonl" 2>/dev/null)
 check "Langfuse receives the trace with the admin Authorization alone, the client's ignored, ingestion version kept" python3 -c '
 import json, sys
 calls = [json.loads(line) for line in open(sys.argv[1])]
 assert [(c["path"], c["authorization"], c["version"]) for c in calls] == [("/api/public/otel/v1/traces", [sys.argv[2]], "4")], calls' "$work/langfuse.jsonl" "$ADMIN_AUTHORIZATION"
-check "three exports written" test "$(grep -c . <<<"$out")" -ge 3
-for token in "${tokens[@]}"; do
-  check "token ${token:0:12}... masked in attributes and log bodies" sh -c '! grep -qF "$1" "$2"' _ "$token" "$work/out.jsonl"
-done
-check "near-miss token prefixes kept intact" python3 -c '
-import json, sys
-found = [a["value"]["stringValue"] for line in sys.stdin for rs in json.loads(line).get("resourceSpans", []) for ss in rs["scopeSpans"] for span in ss["spans"] for a in span["attributes"] if a["key"] == "t.near"]
-assert found and all(v == sys.argv[1] for v in found), found' "$near" <<<"$out"
-for canary in CANARY_NESTED_1 CANARY_ESCAPED_2 CANARY_ARRAY_3 CANARY_SINGLE_4 CANARY_PRETTY_5 CANARY_FLAT_6 CANARY_MAP_7 CANARY_BODYMAP_8; do
-  check "$canary masked" sh -c '! grep -q "$1" "$2"' _ "$canary" "$work/out.jsonl"
-done
-check "non-sensitive JSON intact and valid" python3 -c '
-import json, sys
-for line in sys.stdin:
-    for rs in json.loads(line).get("resourceSpans", []):
-        for ss in rs["scopeSpans"]:
-            for span in ss["spans"]:
-                for a in span["attributes"]:
-                    if a["key"] == "t.keep":
-                        assert json.loads(a["value"]["stringValue"]) == json.loads(sys.argv[1]), a
-                        sys.exit(0)
-sys.exit(1)' "$keep" <<<"$out"
-check "nested JSON attribute replaced by marker" grep -q '"key":"langfuse.observation.input","value":{"stringValue":"\[REDACTED\]"}' <<<"$out"
+results=$(python3 -I "$work/redaction.py" check "$work/out.jsonl" 2>&1) || results="FAIL exports of the collector unreadable: $results"
+echo "$results"
+fails=$((fails + $(grep -c '^FAIL' <<<"$results")))
 
 if [ "$fails" -gt 0 ]; then
   tail -n 20 "$work/collector.log"

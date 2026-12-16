@@ -27,4 +27,6 @@ export class FailureLimiter {
 
 const store = globalThis as typeof globalThis & { loginLimiter?: FailureLimiter }
 
-export const loginLimiter = (store.loginLimiter ??= new FailureLimiter(5, 15 * 60 * 1000))
+export const LOGIN_BLOCK_MINUTES = 15
+
+export const loginLimiter = (store.loginLimiter ??= new FailureLimiter(5, LOGIN_BLOCK_MINUTES * 60 * 1000))

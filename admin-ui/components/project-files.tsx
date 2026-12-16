@@ -14,6 +14,7 @@ import { useStale } from "@/components/retained"
 import { breadcrumbs, downloadUrl, FILES_ERROR_HEADER, parentPath, UPLOAD_LIMIT_BYTES, UPLOAD_LIMIT_GIB, UPLOAD_TIME_LIMIT_MS, uploadUrl } from "@/lib/container-paths"
 import type { DirectoryListing, FileEntry } from "@/lib/container-files"
 import { formatBytes } from "@/lib/format"
+import { errorMessage } from "@/lib/settled"
 
 type Upload = { name: string; loaded: number; total: number }
 
@@ -71,7 +72,13 @@ export function ProjectFiles({ project, start }: { project: string; start: strin
   const download = async (entry: FileEntry, target: string) => {
     setTransferFailure(null)
     const url = downloadUrl(project, target)
-    const check = await fetch(url, { method: "HEAD", cache: "no-store" })
+    let check: Response
+    try {
+      check = await fetch(url, { method: "HEAD", cache: "no-store" })
+    } catch (error) {
+      setTransferFailure({ name: entry.name, result: { ok: false, error: "requestFailed", detail: errorMessage(error) } })
+      return
+    }
     if (!check.ok) {
       const code = check.headers.get(FILES_ERROR_HEADER)
       setTransferFailure(code ? { name: entry.name, result: { ok: false, error: code as ActionFailure["error"], detail: entry.path } } : { name: entry.name, status: check.status })
@@ -121,7 +128,7 @@ export function ProjectFiles({ project, start }: { project: string; start: strin
             {breadcrumbs(path).map((crumb, index) => (
               <li key={crumb.path} className="flex min-w-0 items-center">
                 {index > 0 && <ChevronRightIcon aria-hidden className="size-3 shrink-0 text-muted-foreground/50" />}
-                <Button type="button" variant="ghost" size="xs" disabled={busy} onClick={() => browse(crumb.path)} aria-current={crumb.path === path ? "location" : undefined} className="max-w-full min-w-0 px-1 font-normal text-muted-foreground hover:text-foreground aria-[current=location]:text-foreground">
+                <Button type="button" variant="ghost" size="xs" disabled={busy} onClick={() => browse(crumb.path)} aria-current={crumb.path === path ? "location" : undefined} className="max-w-full min-w-0 shrink px-1 font-normal text-muted-foreground hover:text-foreground aria-[current=location]:text-foreground">
                   <span className="truncate">{crumb.name}</span>
                 </Button>
               </li>

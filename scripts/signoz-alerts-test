@@ -16,23 +16,20 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, "/opt/worker/signoz")
 import signoz_api
 client = signoz_api.Client()
-def call(path, data=None, token=None, method=None):
-    return client.call(path, data, method)
-token = None
+call = client.call
 action, name = sys.argv[1], sys.argv[2]
-rules = {r["alert"]: r["id"] for r in call("/api/v1/rules", token=token)["data"]["rules"]}
-channels = {c["name"]: c["id"] for c in call("/api/v1/channels", token=token)["data"]}
+rules = {r["alert"]: r["id"] for r in client.rules()}
+channels = {c["name"]: c["id"] for c in call("/api/v1/channels")["data"]}
 if action == "create":
-    call("/api/v1/channels", {"name": name, "webhook_configs": [{"send_resolved": True, "url": sys.argv[3]}]}, token)
-    query = sys.stdin.read()
-    call("/api/v1/rules", json.loads(sys.argv[4]), token)
-    call("/api/v1/rules", {"alert": f"{name} silent", "alertType": "METRIC_BASED_ALERT", "ruleType": "threshold_rule", "version": "v5", "evalWindow": "5m0s", "frequency": "1m0s", "condition": {"compositeQuery": {"queryType": "clickhouse_sql", "panelType": "graph", "queries": [{"type": "clickhouse_sql", "spec": {"name": "A", "query": query, "legend": "{{project}}/{{instance}}", "disabled": False}}]}, "op": "1", "target": 0, "matchType": "1", "selectedQueryName": "A"}, "labels": {"severity": "critical"}, "annotations": {"summary": name, "description": name}, "preferredChannels": [name], "disabled": False}, token)
+    call("/api/v1/channels", {"name": name, "webhook_configs": [{"send_resolved": True, "url": sys.argv[3]}]})
+    for body in json.loads(sys.argv[4]):
+        call("/api/v2/rules", body)
 elif action == "delete":
     for rule in (f"{name} silent", f"{name} failed"):
         if rule in rules:
-            call(f"/api/v1/rules/{rules[rule]}", token=token, method="DELETE")
+            call(f"/api/v2/rules/{rules[rule]}", method="DELETE")
     if name in channels:
-        call(f"/api/v1/channels/{channels[name]}", token=token, method="DELETE")
+        call(f"/api/v1/channels/{channels[name]}", method="DELETE")
 elif action == "list":
     print(json.dumps({"rule": f"{name} silent" in rules, "ui_rule": f"{name} failed" in rules, "channel": name in channels, "channels": {n: c for n, c in channels.items()}}))
 '
@@ -40,17 +37,22 @@ signoz() { incus --project default exec admin -- python3 -c "$PY_SIGNOZ" "$@"; }
 
 [ "$(id -u)" = 0 ] || { echo "signoz-alerts-test: run as root on the host" >&2; exit 2; }
 sql=$(incus --project default exec admin -- /opt/worker/signoz/alerts.sh sql </dev/null)
-ui_copy_rule=$(incus --project default exec admin -- /opt/worker/signoz/alerts.sh rules </dev/null | python3 -c '
-import json, sys
-rule = json.load(sys.stdin)[sys.argv[1]]
-spec = rule["condition"]["compositeQuery"]["queries"][0]["spec"]
-q = chr(39)
-assert spec["query"].count(q + "worker-metrics" + q) == 1
-spec["query"] = spec["query"].replace(q + "worker-metrics" + q, q + sys.argv[3] + q)
-rule["alert"] = sys.argv[2]
-print(json.dumps(rule))' "$UI_RULE" "$UI_COPY" "$NAME")
 rule_sql() { python3 -c 'import json, sys; print(json.loads(sys.argv[1])[sys.argv[2]])' "$sql" "$1"; }
 copy_sql=$(rule_sql "$RULE" | sed "s/resource_attrs\['service.name'\] = 'worker-metrics'/resource_attrs['service.name'] = '$NAME'/g")
+copy_rules=$(incus --project default exec admin -- /opt/worker/signoz/alerts.sh rules </dev/null | python3 -c '
+import json, sys
+rules = json.load(sys.stdin)
+rule, copy, ui_rule, ui_copy, name, copy_sql = sys.argv[1:]
+q = chr(39)
+silent, failed = rules[rule], rules[ui_rule]
+silent["alert"] = copy
+silent["condition"]["compositeQuery"]["queries"][0]["spec"]["query"] = copy_sql
+silent["condition"]["thresholds"]["spec"][0]["channels"] = [name]
+spec = failed["condition"]["compositeQuery"]["queries"][0]["spec"]
+assert spec["query"].count(q + "worker-metrics" + q) == 1
+spec["query"] = spec["query"].replace(q + "worker-metrics" + q, q + name + q)
+failed["alert"] = ui_copy
+print(json.dumps([silent, failed]))' "$RULE" "$COPY" "$UI_RULE" "$UI_COPY" "$NAME" "$copy_sql")
 silent() { rule_sql "$RULE" | ch --format TSV | cut -f1,2; }
 copy() { printf '%s' "$copy_sql" | ch --format TSV | cut -f1,2; }
 states() { ch --format TSV -q "SELECT state FROM signoz_analytics.distributed_rule_state_history_v0 WHERE rule_name = '${1:-$COPY}' ORDER BY unix_milli" </dev/null | paste -sd' '; }
@@ -135,7 +137,7 @@ gateway=$(incus --project default exec admin -- docker inspect -f '{{(index .Net
 port=$((20000 + RANDOM % 10000))
 sink_start "$gateway" "$port"
 send 1
-printf '%s' "$copy_sql" | signoz create "$NAME" "http://$gateway:$port/" "$ui_copy_rule"
+signoz create "$NAME" "http://$gateway:$port/" "$copy_rules" </dev/null
 check=$(signoz list "$NAME" </dev/null)
 [[ $check == *'"rule": true, "ui_rule": true, "channel": true'* ]] && pass "copies of '$RULE' and '$UI_RULE' on service $NAME and a webhook-only channel created" || miss "copy rules or channel missing: $check"
 if wait_for 300 '[[ "$(states "$UI_COPY")" == *firing* ]]'; then pass "SigNoz fires the copy of '$UI_RULE' while $NAME reports a failed mail"; else miss "copy of '$UI_RULE' did not fire: $(states "$UI_COPY")"; fi

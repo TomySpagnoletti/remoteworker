@@ -2,13 +2,14 @@
 set -euo pipefail
 cd /opt/worker/signoz
 set -a
-. ./.env
 . ./alerting/signoz.env
 set +a
-exec python3 - "$@" <<'PY'
-import json, os, sys, urllib.error, urllib.parse, urllib.request
+exec python3 -B - "$@" <<'PY'
+import json, os, sys
 
-API = "http://127.0.0.1:8080"
+sys.path.insert(0, "/opt/worker/signoz")
+import signoz_api
+
 CHANNEL = "email"
 SAMPLES = "signoz_metrics.distributed_samples_v4"
 SERIES = "signoz_metrics.distributed_time_series_v4"
@@ -90,53 +91,37 @@ REFRESH_STATUS = "SELECT target, ts, toFloat64(value = 0) AS value FROM (" + per
 MAIL = "SELECT target, ts, value FROM (" + per_minute("worker.notify.failed", "worker-metrics", "1", "'alert mails failed'", 300, "max(s.value)") + ") ORDER BY target, ts"
 
 RULES = [
-    ("Disk space below 15 % free", DISK, 0.85, "5m0s", "5", "Utilization of {{$labels.target}} is {{$value}} (alert above 0.85, i.e. under 15 % free): pool /mnt/incus, root /, volume admin-docker.", True),
-    ("Host memory above 90 % for 10 min", MEMORY, 0.9, "10m0s", "1", "Host memory utilization above 0.9 on each of the last 10 minutes (lowest {{$value}}).", True),
-    ("Container collector silent for 10 min", SILENT, 0, "5m0s", "1", "{{$labels.project}}/{{$labels.instance}}: otelcol-contrib not active (seen by the host with incus exec) on each of the last 10 minutes of a running instance, or worker-metrics or the host collector silent for 5 min.", True),
-    ("Alert mail failed", MAIL, 0, "5m0s", "5", "{{$value}} alert mail(s) in /var/lib/worker-notify/failed on the host: Resend did not accept them within their attempts. See worker-notify failed, then worker-notify retry <id> or drop <id>.", False),
-    ("Backup older than its schedule", BACKUP, 1, "5m0s", "5", "Last committed {{$labels.target}} backup is {{$value}} times its age limit (nightly 2 days, weekly 8 days); 1000 = no commit recorded in /var/lib/worker-backup/last-success-{{$labels.target}}. See /var/lib/worker-backup/status on the host.", True),
-    ("Host CPU above 90 % for 15 min", CPU, 0.9, "15m0s", "1", "Host CPU utilization above 0.9 on each of the last 15 minutes (lowest {{$value}}).", True),
-    ("Disk health problem", DISK_HEALTH, 0, "5m0s", "5", "{{$labels.target}}: NVMe critical warning or media errors, NVMe wear above 80 %, btrfs device errors of the pool, or errors in the last btrfs scrub, no scrub for 40 days, or disk data not collected by worker-metrics. See worker-metrics and /var/lib/worker-scrub/last.json on the host (docs/host.md section 15).", True),
-    ("Refresh status unreadable", REFRESH_STATUS, 0, "5m0s", "5", "worker-metrics cannot read /var/lib/worker-refresh/status, integrity-status or retry-status on the host (missing, malformed or without a run line): the refresh state shown in SigNoz is stale. See journalctl -u worker-metrics.", True),
-    ("Refresh older than 18 days", REFRESH, 1, "5m0s", "5", "Last complete worker-refresh is {{$value}} times 18 days old (it runs on the 1st and the 15th, up to 17 days apart); 1000 = no age reported from /var/lib/worker-refresh/last-success-refresh. See /var/lib/worker-refresh/status on the host.", True),
+    ("Disk space below 15 % free", DISK, 0.85, "5m0s", "last", "Utilization of {{$labels.target}} is {{$value}} (alert above 0.85, i.e. under 15 % free): pool /mnt/incus, root /, volume admin-docker.", True),
+    ("Host memory above 90 % for 10 min", MEMORY, 0.9, "10m0s", "at_least_once", "Host memory utilization above 0.9 on each of the last 10 minutes (lowest {{$value}}).", True),
+    ("Container collector silent for 10 min", SILENT, 0, "5m0s", "at_least_once", "{{$labels.project}}/{{$labels.instance}}: otelcol-contrib not active (seen by the host with incus exec) on each of the last 10 minutes of a running instance, or worker-metrics or the host collector silent for 5 min.", True),
+    ("Alert mail failed", MAIL, 0, "5m0s", "last", "{{$value}} alert mail(s) in /var/lib/worker-notify/failed on the host: Resend did not accept them within their attempts. See worker-notify failed, then worker-notify retry <id> or drop <id>.", False),
+    ("Backup older than its schedule", BACKUP, 1, "5m0s", "last", "Last committed {{$labels.target}} backup is {{$value}} times its age limit (nightly 2 days, weekly 8 days); 1000 = no commit recorded in /var/lib/worker-backup/last-success-{{$labels.target}}. See /var/lib/worker-backup/status on the host.", True),
+    ("Host CPU above 90 % for 15 min", CPU, 0.9, "15m0s", "at_least_once", "Host CPU utilization above 0.9 on each of the last 15 minutes (lowest {{$value}}).", True),
+    ("Disk health problem", DISK_HEALTH, 0, "5m0s", "last", "{{$labels.target}}: NVMe critical warning or media errors, NVMe wear above 80 %, btrfs device errors of the pool, or errors in the last btrfs scrub, no scrub for 40 days, or disk data not collected by worker-metrics. See worker-metrics and /var/lib/worker-scrub/last.json on the host (docs/host.md section 15).", True),
+    ("Refresh status unreadable", REFRESH_STATUS, 0, "5m0s", "last", "worker-metrics cannot read /var/lib/worker-refresh/status, integrity-status or retry-status on the host (missing, malformed or without a run line): the refresh state shown in SigNoz is stale. See journalctl -u worker-metrics.", True),
+    ("Refresh older than 18 days", REFRESH, 1, "5m0s", "last", "Last complete worker-refresh is {{$value}} times 18 days old (it runs on the 1st and the 15th, up to 17 days apart); 1000 = no age reported from /var/lib/worker-refresh/last-success-refresh. See /var/lib/worker-refresh/status on the host.", True),
 ]
 
 
-def call(path, data=None, token=None, method=None):
-    headers = {"Content-Type": "application/json"} if data is not None else {}
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-    request = urllib.request.Request(API + path, data=None if data is None else json.dumps(data).encode(), headers=headers, method=method or ("POST" if data is not None else "GET"))
-    try:
-        with urllib.request.urlopen(request, timeout=60) as response:
-            body = response.read()
-            return json.loads(body) if body else {}
-    except urllib.error.HTTPError as error:
-        sys.exit(f"{request.get_method()} {path}: HTTP {error.code} {error.read()[:500].decode(errors='replace')}")
+MAILED = {"renotify": {"enabled": True, "interval": "4h", "alertStates": ["firing"]}, "usePolicy": False, "newGroupEvalDelay": "0s"}
+UI_ONLY = {"usePolicy": True, "newGroupEvalDelay": "0s"}
 
 
 def rule(name, query, target, window, match, description, mail):
     legend = "{{project}}/{{instance}}" if "AS instance" in query else "{{target}}"
-    body = {
+    composite = {"queryType": "clickhouse_sql", "panelType": "graph", "queries": [{"type": "clickhouse_sql", "spec": {"name": "A", "query": query, "legend": legend, "disabled": False}}]}
+    threshold = {"name": "critical", "op": "above", "matchType": match, "target": target, "channels": [CHANNEL] if mail else []}
+    return {
         "alert": name,
         "alertType": "METRIC_BASED_ALERT",
         "ruleType": "threshold_rule",
-        "version": "v5",
-        "labels": {"severity": "critical"},
+        "schemaVersion": "v2alpha1",
         "annotations": {"summary": name, "description": description},
         "disabled": False,
+        "evaluation": {"kind": "rolling", "spec": {"evalWindow": window, "frequency": "1m0s"}},
+        "notificationSettings": MAILED if mail else UI_ONLY,
+        "condition": {"compositeQuery": composite, "selectedQueryName": "A", "thresholds": {"kind": "basic", "spec": [threshold]}},
     }
-    composite = {"queryType": "clickhouse_sql", "panelType": "graph", "queries": [{"type": "clickhouse_sql", "spec": {"name": "A", "query": query, "legend": legend, "disabled": False}}]}
-    if mail:
-        body.update(evalWindow=window, frequency="1m0s", preferredChannels=[CHANNEL], condition={"compositeQuery": composite, "op": "1", "target": target, "matchType": match, "selectedQueryName": "A"})
-    else:
-        body.update(
-            schemaVersion="v2alpha1",
-            evaluation={"kind": "rolling", "spec": {"evalWindow": window, "frequency": "1m0s"}},
-            notificationSettings={"usePolicy": True},
-            condition={"compositeQuery": composite, "selectedQueryName": "A", "thresholds": {"kind": "basic", "spec": [{"name": "critical", "op": "1", "matchType": match, "target": target, "channels": []}]}},
-        )
-    return body
 
 
 if sys.argv[1:] == ["sql"]:
@@ -148,32 +133,36 @@ if sys.argv[1:] == ["rules"]:
 if sys.argv[1:]:
     sys.exit("usage: alerts.sh [sql|rules]")
 
-email, password = os.environ["SIGNOZ_ADMIN_EMAIL"], os.environ["SIGNOZ_ADMIN_PASSWORD"]
-org = call(f"/api/v2/sessions/context?email={urllib.parse.quote(email)}")["data"]["orgs"][0]["id"]
-token = call("/api/v2/sessions/email_password", {"email": email, "password": password, "orgId": org})["data"]["accessToken"]
 
-receiver = {"name": CHANNEL, "email_configs": [{"send_resolved": True, "to": os.environ["ALERT_TO"]}]}
-channels = {c["name"]: c["id"] for c in call("/api/v1/channels", token=token)["data"]}
-if CHANNEL in channels:
-    call(f"/api/v1/channels/{channels[CHANNEL]}", receiver, token, method="PUT")
-    print(f"channel updated: {CHANNEL} -> {os.environ['ALERT_TO']}")
-else:
-    call("/api/v1/channels", receiver, token)
-    print(f"channel created: {CHANNEL} -> {os.environ['ALERT_TO']}")
-
-stored = [c for c in call("/api/v1/channels", token=token)["data"] if c["name"] == CHANNEL]
-recipients = [c.get("to") for s in stored for c in json.loads(s["data"]).get("email_configs", [])]
-if recipients != [os.environ["ALERT_TO"]]:
-    sys.exit(f"channel {CHANNEL} stored with recipients {recipients}, expected [{os.environ['ALERT_TO']}]")
-print(f"channel verified: {CHANNEL} -> {recipients[0]}")
-
-existing = {r["alert"]: r["id"] for r in call("/api/v1/rules", token=token)["data"]["rules"]}
-for spec in RULES:
-    body = rule(*spec)
-    if spec[0] in existing:
-        call(f"/api/v1/rules/{existing[spec[0]]}", body, token, method="PUT")
-        print(f"rule updated: {spec[0]}")
+def reconcile(client):
+    receiver = {"name": CHANNEL, "email_configs": [{"send_resolved": True, "to": os.environ["ALERT_TO"]}]}
+    channels = {c["name"]: c["id"] for c in client.call("/api/v1/channels")["data"]}
+    if CHANNEL in channels:
+        client.call(f"/api/v1/channels/{channels[CHANNEL]}", receiver, method="PUT")
+        print(f"channel updated: {CHANNEL} -> {os.environ['ALERT_TO']}")
     else:
-        call("/api/v1/rules", body, token)
-        print(f"rule created: {spec[0]}")
+        client.call("/api/v1/channels", receiver)
+        print(f"channel created: {CHANNEL} -> {os.environ['ALERT_TO']}")
+
+    stored = [c for c in client.call("/api/v1/channels")["data"] if c["name"] == CHANNEL]
+    recipients = [c.get("to") for s in stored for c in json.loads(s["data"]).get("email_configs", [])]
+    if recipients != [os.environ["ALERT_TO"]]:
+        sys.exit(f"channel {CHANNEL} stored with recipients {recipients}, expected [{os.environ['ALERT_TO']}]")
+    print(f"channel verified: {CHANNEL} -> {recipients[0]}")
+
+    existing = {r["alert"]: r["id"] for r in client.rules()}
+    for spec in RULES:
+        body = rule(*spec)
+        if spec[0] in existing:
+            client.call(f"/api/v2/rules/{existing[spec[0]]}", body, method="PUT")
+            print(f"rule updated: {spec[0]}")
+        else:
+            client.call("/api/v2/rules", body)
+            print(f"rule created: {spec[0]}")
+
+
+try:
+    reconcile(signoz_api.Client())
+except signoz_api.ApiError as error:
+    sys.exit(str(error))
 PY

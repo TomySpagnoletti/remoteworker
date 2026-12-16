@@ -7,11 +7,11 @@ Host tests: `<prefix>-<8 hex>` containers (prefix starting with `t-`) of the Inc
 ```bash
 worker-throwaway sweep </dev/null
 ```
-UI tests: `uitest-<hex>` containers marked `user.admin-ui-test-run`, deleted by the tests themselves ([admin.md](admin.md) section 11). A leftover is deleted by hand, only if it carries this marker, then its SigNoz data: `incus --project projects delete -f <name> </dev/null && incus --project default exec admin -- signoz-purge project <name> </dev/null`.
+UI tests: `uitest-<hex>` containers marked `user.admin-ui-test-run`, deleted by the tests themselves ([admin.md](admin.md) section 11); the end-to-end test also has the creation form make `uitest-<hex>` and `uitest-<hex>-deux`, which carry no marker, and deletes each by its exact name only when its `user.repo` is the one the run gave it (`octocat/UITEST_<HEX>`, the name in capitals with `_` for its hyphen, and `octocat/uitest-<hex>`). A leftover is deleted by hand only if it carries this marker, or is one of these two names with that `user.repo` (`incus --project projects list -c n,config:user.repo -f csv </dev/null`), then its SigNoz data: `incus --project projects delete -f <name> </dev/null && incus --project default exec admin -- signoz-purge project <name> </dev/null`.
 
-Check: no line with a test mark, no state left once the retry has passed (more than an hour after the deletion), no retry timer pending.
+Check, empty output expected from each command: no instance with a test mark nor a `uitest-…` instance whose `user.repo` is under `octocat/` (a line ending in `unreadable: stop` means the read itself failed), no state left once the retry has passed (more than an hour after the deletion), no retry timer pending.
 ```bash
-incus --project projects list -f csv -c 'n,config:user.worker-throwaway,config:user.admin-ui-test-run' </dev/null | grep -v ',,$'
+if l=$(incus --project projects list -f csv -c 'n,config:user.worker-throwaway,config:user.admin-ui-test-run,config:user.repo' </dev/null); then printf '%s\n' "$l" | awk -F, '$2 != "" || $3 != "" || ($1 ~ /^uitest-/ && $4 ~ /^octocat\//)'; else echo 'instance list unreadable: stop'; fi
 ls -A /var/lib/worker-throwaway
 systemctl list-units --plain --no-legend 'worker-throwaway-recheck-*'
 ```
@@ -19,16 +19,16 @@ systemctl list-units --plain --no-legend 'worker-throwaway-recheck-*'
 ## 2. SigNoz
 Data of vanished hosts (containers deleted outside the UI, test leftovers): `signoz-purge stale`, list first, keeping the host and all existing instances, test containers included ([admin.md](admin.md) section 11):
 ```bash
-kept="$(hostname) $(incus list --all-projects -c n -f csv </dev/null | tr '\n' ' ')"
-incus --project default exec admin -- signoz-purge stale --list $kept </dev/null
+kept=; l=$(incus list --all-projects -c n -f csv </dev/null) && kept="$(hostname) $(printf '%s\n' "$l" | tr '\n' ' ')"
+incus --project default exec admin -- signoz-purge stale --list ${kept:?instance list unreadable: stop} </dev/null
 ```
 Read the list: it gives the host and service pairs to be purged, then, table by table, the exact number of rows each deletion would remove. Run the purge only if the pairs name only vanished hosts and services and the numbers match their leftovers; a new instance that appeared between the list and the purge would be erased too.
 ```bash
-incus --project default exec admin -- signoz-purge stale --purge $kept </dev/null
+incus --project default exec admin -- signoz-purge stale --purge ${kept:?instance list unreadable: stop} </dev/null
 ```
 Test rules and channels: `signoz-alerts-test` creates the rules `<throwaway> silent` and `<throwaway> failed` and the channel `<throwaway>`, and removes them. Check: only the production rules of [scripts/signoz-alerts.sh](../scripts/signoz-alerts.sh) and the `email` channel remain; any rule or channel named `t-…` is deleted in the SigNoz UI (Alerts, Channels).
 ```bash
-incus --project default exec admin --cwd /opt/worker/signoz -- python3 -c 'import signoz_api; c = signoz_api.Client(); print([r["alert"] for r in c.call("/api/v1/rules")["data"]["rules"]]); print([x["name"] for x in c.call("/api/v1/channels")["data"]])' </dev/null
+incus --project default exec admin --cwd /opt/worker/signoz -- python3 -c 'import signoz_api; c = signoz_api.Client(); print([r["alert"] for r in c.rules()]); print([x["name"] for x in c.call("/api/v1/channels")["data"]])' </dev/null
 ```
 Dashboards: only those of [scripts/signoz-import-dashboards.sh](../scripts/signoz-import-dashboards.sh) (`DASHBOARDS`); a dashboard created for a trial is deleted in the SigNoz UI (Dashboards).
 
@@ -66,15 +66,18 @@ incus image list --all-projects -f csv -c lfsu </dev/null
 ```
 
 ## 6. Docker in `admin`
-Untagged images left by the updates of the SigNoz, Langfuse and Happier stacks: `incus --project default exec admin -- docker image prune -f </dev/null`. Volumes: never `prune`; list the orphan volumes, remove by its name only a volume created by a trial.
+Untagged images left by the updates of the SigNoz, Langfuse and Happier stacks: `incus --project default exec admin -- docker image prune -f </dev/null`. Volumes: never `prune`; list the orphan volumes, remove by its name only a volume created by a trial (a line ending in `unreadable: stop` means the read itself failed).
 ```bash
-incus --project default exec admin -- docker volume ls -qf dangling=true </dev/null
+if l=$(incus --project default exec admin -- docker volume ls -qf dangling=true </dev/null); then [ -z "$l" ] || printf '%s\n' "$l"; else echo 'volume list unreadable: stop'; fi
 incus --project default exec admin -- docker volume rm <volume> </dev/null
 ```
-Check: `docker image ls -f dangling=true -q` empty.
+Check, empty output expected:
+```bash
+if l=$(incus --project default exec admin -- docker image ls -f dangling=true -q </dev/null); then [ -z "$l" ] || printf '%s\n' "$l"; else echo 'image list unreadable: stop'; fi
+```
 
 ## 7. Files of the host and of `admin`
-Deployment copies in `/root` (each deployment command removes its own), test directories (`mktemp` in `/tmp`, `/root/defer-test.*`, `/root/defer-test-status-*` in `admin`), local mailbox. Check: `/root` contains only its startup files (`.bashrc`, `.profile`, `.bash_history`, `.cache`, `.config`, `.ssh`, `.sigstore`, `.cloud-locale-test.skip` on the host, `.npm` in `admin`), `/tmp` only the system directories (`.X11-unix`, `systemd-private-*`…), `/var/mail` empty.
+Deployment copies in `/root` (each deployment command removes its own), test directories (`mktemp` in `/tmp`, `/root/defer-test.*` on the host, `/root/defer-test-status-*` in `admin`), local mailbox. Check: `/root` contains only its startup files (`.bashrc`, `.profile`, `.bash_history`, `.cache`, `.config`, `.ssh`, `.sigstore`, `.cloud-locale-test.skip` on the host, `.npm` in `admin`), `/tmp` only the system directories (`.X11-unix`, `systemd-private-*`…), `/var/mail` empty.
 ```bash
 ls -A /root /tmp /var/mail
 incus --project default exec admin -- ls -A /root /tmp /var/mail </dev/null
@@ -82,6 +85,7 @@ incus --project default exec admin -- ls -A /root /tmp /var/mail </dev/null
 Runs of `worker-refresh` (`/var/lib/worker-refresh/runs`): pruned by the script (last 30).
 
 ## 8. Tailscale nodes
+Auth keys: nothing to remove. The UI, the tests and [project.md](project.md) “Create” delete each single-use key they create as soon as `tailscale up` returns, or at once when Tailscale's answer carries a key id without a valid secret, and a key left by an interrupted run expires after the `expirySeconds` of [scripts/tailscale-auth-key.json](../scripts/tailscale-auth-key.json) ([tailnet.md](tailnet.md) “Setup”).
 A project deleted through the UI removes its node. Check, Tailscale console (Machines, filter `tag:worker`): each node with the tag `tag:worker` that is not a test node is, by its identifier (machine ID in the console), the recorded node of an instance of `projects` (`incus --project projects list -c n,config:user.tailscale-node-id -f csv`, never matched by its name: a node renamed by Tailscale keeps its identifier); a node that no instance records is deleted in the console, after recording the node of the projects that do not have one yet ([project.md](project.md) “Create”). The throwaways of a test that join the tailnet are named `t-<12 hex digits>`, a form that no project can have (no prefix starts with `t`): a node named `t-` followed by 12 hexadecimal digits, with the tag `tag:worker` (interrupted test, or deletion failure named by the test), is deleted without any other check.
 
 ## 9. Client machine

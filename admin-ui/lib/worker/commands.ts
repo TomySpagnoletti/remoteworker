@@ -18,7 +18,8 @@ export function asDev(argv: string[]): ExecCommand {
 export const workerExitCodes: ExecCommand = { argv: ["worker", "exit-codes"] }
 export const agentActivity: ExecCommand = { argv: ["worker", "agent-status"] }
 export const updateAgents: ExecCommand = { argv: ["timeout", "-k", "60", "1800", "worker", "update", "agents"] }
-export const fullUpdate: ExecCommand = { argv: ["timeout", "-k", "60", "2400", "worker", "update", "project"] }
+export const FULL_UPDATE_TIMEOUT_SECONDS = 2400
+export const fullUpdate: ExecCommand = { argv: ["timeout", "-k", "60", String(FULL_UPDATE_TIMEOUT_SECONDS), "worker", "update", "project"] }
 
 export type BrowserAction = "on" | "off" | "reset"
 
@@ -68,9 +69,11 @@ export function tailscaleHostnameOf(instance: IncusInstance): string {
   return hostname
 }
 
+export const TAILSCALE_UP_TIMEOUT_SECONDS = 120
+
 export function tailscaleUp(hostname: string): ExecCommand {
   // `cat |`: tailscale reopens /dev/stdin, and the pipe incus exec hands over belongs to an uid unmapped in the container (Permission denied)
-  return { argv: ["timeout", "120", "sh", "-c", `cat | tailscale up --hostname "$1" --advertise-tags=${WORKER_TAG} --operator=dev --auth-key=file:/dev/stdin`, "sh", hostname] }
+  return { argv: ["timeout", String(TAILSCALE_UP_TIMEOUT_SECONDS), "sh", "-c", `cat | tailscale up --hostname "$1" --advertise-tags=${WORKER_TAG} --operator=dev --auth-key=file:/dev/stdin`, "sh", hostname] }
 }
 
 
@@ -288,9 +291,9 @@ export const VNC_SERVE_PORT = Number(built(process.env.WORKER_VNC_SERVE_PORT, "W
 export const vncSocketUrl = (host: string) => `wss://${host}:${VNC_SERVE_PORT}${VNC_WS_PATH}`
 export const vncSocketSource = (tailnetDomain: string) => `wss://*.${tailnetDomain}:${VNC_SERVE_PORT}`
 export const VNC_PASSWORD = /^[A-Za-z0-9]{8}$/
+export const WORKER_LOCK_WAIT_SECONDS = Number(built(process.env.WORKER_LOCK_WAIT_SECONDS, "WORKER_LOCK_WAIT_SECONDS", "worker"))
 export const BROWSER_UNITS = built(process.env.WORKER_BROWSER_UNITS, "WORKER_BROWSER_UNITS", "worker").split(" ")
 
-export const AGENT_PROFILE = built(process.env.WORKER_AGENT_PROFILE, "WORKER_AGENT_PROFILE", "worker")
 export const browserState = asDevManager(`$user show -p UnitFileState -p ActiveState ${BROWSER_UNITS.join(" ")}`)
 
 export const remoteControlState = asDevManager(

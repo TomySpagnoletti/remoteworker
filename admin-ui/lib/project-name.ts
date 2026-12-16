@@ -1,3 +1,5 @@
+import { built } from "@/lib/built"
+
 export const TAILSCALE_LABEL_MAX = 63
 
 export function projectNameMax(prefix: string): number {
@@ -28,7 +30,7 @@ export function projectNameFromRepo(repo: string): string {
     .replace(/^-|-$/g, "")
 }
 
-const LANGFUSE_ENVIRONMENT_MAX = 40
+export const LANGFUSE_ENVIRONMENT_MAX = Number(built(process.env.WORKER_LANGFUSE_ENVIRONMENT_MAX, "WORKER_LANGFUSE_ENVIRONMENT_MAX", "worker-throwaway"))
 
 export type NameProblem = "nameInvalid" | "nameReserved" | "nameLangfuse"
 

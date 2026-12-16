@@ -24,7 +24,7 @@ keywords = ["gocspx-"]
 [[rules]]
 id = "langfuse-api-key"
 description = "Langfuse public or secret API key"
-regex = '''\b[ps]k-lf-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b'''
+regex = '''\b[ps]k-lf-(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{32})\b'''
 keywords = ["pk-lf-", "sk-lf-"]
 
 [[rules]]

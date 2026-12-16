@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
-import datetime, json, re, sys, urllib.error, urllib.parse, urllib.request
+import json, re, sys, urllib.error, urllib.parse, urllib.request
 
 API = "https://api.tailscale.com/api/v2"
 ENV = "/home/adminui/admin-ui/.env.local"
-NEEDED = {"auth_keys:read", "policy_file:read"}
-MIN_KEY_DAYS = 30
+NEEDED = {"devices:core", "auth_keys", "policy_file:read", "devices:posture_attributes:read"}
+CLIENT_TAGS = {"tag:worker"}
 ACCESS_BLOCKS = ("acls", "grants", "groups", "tagOwners", "autoApprovers", "nodeAttrs", "ssh")
 PLACEHOLDER = re.compile(r"<[a-z-]+>")
+ENV_KEY = re.compile(r"[A-Z][A-Z0-9_]*")
+ENV_VALUE = re.compile(r"[^\s\"']*")
+RENDER_KEYS = ("ADMIN_TAILSCALE_LOGIN",)
+CHECK_KEYS = RENDER_KEYS + ("TS_OAUTH_CLIENT_ID", "TS_OAUTH_CLIENT_SECRET")
 
 
 def call(url, data=None, headers=None):
@@ -24,14 +28,42 @@ def canonical(block):
     return json.dumps(block, sort_keys=True)
 
 
-def env_lines(text, path):
-    values = {}
-    for line in text.splitlines():
+def read(path):
+    try:
+        with open(path) as file:
+            return file.read()
+    except OSError as error:
+        sys.exit(f"{path}: {error.strerror}")
+
+
+# errors name the line number and key only: the lines of .env.local hold secrets
+def env_lines(text, path, blank_lines=False):
+    lines = text.split("\n")
+    if lines[-1] == "":
+        lines.pop()
+    values, problems = {}, []
+    for number, line in enumerate(lines, 1):
+        if blank_lines and not line:
+            continue
         key, sep, value = line.partition("=")
-        if not sep or key in values:
-            sys.exit(f"{path}: line {line!r} is not KEY=value or repeats its key")
-        values[key] = value
+        named = f"line {number} ({key})" if ENV_KEY.fullmatch(key) else f"line {number}"
+        if not sep or not ENV_KEY.fullmatch(key) or not ENV_VALUE.fullmatch(value):
+            problems.append(f"{named} is not KEY=value without quotes, export or spaces")
+        elif key in values:
+            problems.append(f"{named} repeats its key")
+        else:
+            values[key] = value
+    if problems:
+        sys.exit(f"{path}: " + "; ".join(problems))
     return values
+
+
+def admin_env(text, path, keys):
+    env = env_lines(text, path, blank_lines=True)
+    missing = [key for key in keys if not env.get(key)]
+    if missing:
+        sys.exit(f"{path}: {', '.join(missing)} missing or empty")
+    return env
 
 
 # services.env is written and validated by worker-secret sync-site alone: SERVICE_FOO_BAR=<name> fills <service-foo-bar>
@@ -60,6 +92,20 @@ def resolve(want, values):
     return walk(want)
 
 
+def client_problems(token):
+    missing = [field for field in ("scope", "tags") if not isinstance(token.get(field), str)]
+    if missing:
+        return [f"Tailscale OAuth token of admin has no {' or '.join(missing)} field"]
+    granted, tags = set(token["scope"].split()), set(token["tags"].split())
+    allowed = NEEDED | {f"{scope}:read" for scope in NEEDED if not scope.endswith(":read")}
+    problems = []
+    if not NEEDED <= granted <= allowed:
+        problems.append(f"Tailscale OAuth client of admin has the scopes {sorted(granted)}: missing {sorted(NEEDED - granted)}, extra {sorted(granted - allowed)}, expected exactly {sorted(NEEDED)}")
+    if tags != CLIENT_TAGS:
+        problems.append(f"Tailscale OAuth client of admin has the tags {sorted(tags)}, expected exactly {sorted(CLIENT_TAGS)}")
+    return problems
+
+
 def policy_problems(policy, want):
     problems = []
     for block in ACCESS_BLOCKS:
@@ -69,26 +115,24 @@ def policy_problems(policy, want):
     return problems
 
 
-if __name__ == "__main__":
-    if len(sys.argv) not in (2, 3) or sys.argv[2:] not in ([], ["render"]):
+def main(args, policy, env_path=ENV, api=call):
+    if len(args) not in (1, 2) or args[1:] not in ([], ["render"]):
         sys.exit("usage: tailscale-health <services.env> [render] <tailnet-policy.json")
-    env = dict(line.rstrip("\n").split("=", 1) for line in open(ENV) if "=" in line)
-    with open(sys.argv[1]) as services:
-        want = resolve(json.load(sys.stdin), placeholders(env["ADMIN_TAILSCALE_LOGIN"], services.read(), sys.argv[1]))
-    if sys.argv[2:] == ["render"]:
+    render = args[1:] == ["render"]
+    env = admin_env(read(env_path), env_path, RENDER_KEYS if render else CHECK_KEYS)
+    want = resolve(json.load(policy), placeholders(env["ADMIN_TAILSCALE_LOGIN"], read(args[0]), args[0]))
+    if render:
         print(json.dumps(want, indent=2))
-        sys.exit(0)
-    token = call(f"{API}/oauth/token", urllib.parse.urlencode({"client_id": env["TS_OAUTH_CLIENT_ID"], "client_secret": env["TS_OAUTH_CLIENT_SECRET"]}).encode())
-    granted = set(token.get("scope", "").split())
-    if not NEEDED <= granted:
-        sys.exit(f"Tailscale OAuth client of admin lacks the scopes {sorted(NEEDED - granted)} (granted: {sorted(granted)}); recreate it with them, then worker-secret set tailscale-oauth")
+        return 0
+    token = api(f"{API}/oauth/token", urllib.parse.urlencode({"client_id": env["TS_OAUTH_CLIENT_ID"], "client_secret": env["TS_OAUTH_CLIENT_SECRET"]}).encode())
+    client = client_problems(token)
+    if client:
+        sys.exit("; ".join(client) + "; recreate it as in docs/tailnet.md Setup, then worker-secret set tailscale-oauth")
     auth = {"Authorization": f"Bearer {token['access_token']}", "Accept": "application/json"}
-    problems = []
-    key_id = env["TS_AUTHKEY"].split("-")[2]
-    key = call(f"{API}/tailnet/-/keys/{key_id}", headers=auth)
-    left = datetime.datetime.fromisoformat(key["expires"]) - datetime.datetime.now(datetime.timezone.utc)
-    if left < datetime.timedelta(days=MIN_KEY_DAYS):
-        problems.append(f"TS_AUTHKEY {key_id} expires in {left.days} days ({key['expires']}), replace it: worker-secret set tailscale-authkey")
-    problems += policy_problems(call(f"{API}/tailnet/-/acl", headers=auth), want)
+    problems = policy_problems(api(f"{API}/tailnet/-/acl", headers=auth), want)
     print("\n".join(problems))
-    sys.exit(1 if problems else 0)
+    return 1 if problems else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:], sys.stdin))

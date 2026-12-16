@@ -1,6 +1,3 @@
-# Single ignore file of the repository; paths without a leading directory apply everywhere.
-
-# Secrets and local environments: the only committed environment file is admin-ui/.env.example.
 .env
 .env.*
 !admin-ui/.env.example
@@ -15,9 +12,7 @@ id_ed25519*
 *_ed25519.pub
 *.age
 *.tar.zst
-*.tar.zst.age
 
-# Operating systems and editors.
 .DS_Store
 ._*
 Thumbs.db
@@ -26,15 +21,12 @@ Thumbs.db
 .idea/
 .vscode/
 
-# Logs.
 *.log
 npm-debug.log*
 
-# Python.
 __pycache__/
 *.pyc
 
-# Admin UI (Next.js): dependencies, builds, generated types, test and screenshot outputs.
 admin-ui/node_modules/
 admin-ui/.next/
 admin-ui/out/
@@ -47,7 +39,6 @@ admin-ui/playwright/.cache/
 admin-ui/next-env.d.ts
 *.tsbuildinfo
 
-# Claude Code: per-machine settings.
 .claude/settings.local.json
 
 /TODO.md

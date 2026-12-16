@@ -3,9 +3,12 @@ import { hostname } from "node:os"
 import { expect, test, type Page } from "@playwright/test"
 import en from "../../messages/en.json" with { type: "json" }
 import fr from "../../messages/fr.json" with { type: "json" }
-import { readFile } from "node:fs/promises"
+import { readdir, readFile } from "node:fs/promises"
 import { join } from "node:path"
-import { E2E_HISTORY_DIR, E2E_OTLP_FILE, E2E_PASSWORD, E2E_PORT, E2E_TS_AUTHKEY } from "../support/e2e"
+import { E2E_HISTORY_DIR, E2E_OTLP_FILE, E2E_PASSWORD, E2E_PORT, E2E_SERVER_LOG, E2E_TAILSCALE_FILE } from "../support/e2e"
+import { readKeyRequests } from "../support/fake-tailscale"
+import { TAILSCALE_AUTH_ERROR } from "../support/tailscale-auth-error"
+import { AUTH_KEY_REQUEST } from "@/lib/tailscale"
 import { installHappierStub } from "../support/happier-stub"
 import { sessionCookie } from "../support/http"
 import { expectHeaderChipsApart } from "../support/project-header"
@@ -22,14 +25,17 @@ import { adminServices, adminServiceUrl, AUTOMATION_FILE, happierRelay, BACKUP_S
 import { startRemoteControl, VNC_WS_PATH, writeRemoteControlUnit } from "@/lib/worker/commands"
 import { isProject, projectLimit } from "@/lib/worker/projects"
 import { testIncus } from "../support/incus"
-import { removeThrowaways, THROWAWAY_CONFIG, throwawayName } from "../support/throwaway"
+import { removeCreatedProjects, removeThrowaways, THROWAWAY_CONFIG, throwawayName } from "../support/throwaway"
 
 const NAME = throwawayName()
+const REPO = `octocat/${NAME.toUpperCase().replace("-", "_")}`
+const SECOND = `${NAME}-deux`
 const incus = testIncus()
 
 test.describe.configure({ mode: "serial" })
 
 test.afterAll(async () => {
+  await removeCreatedProjects(incus, { [NAME]: REPO, [SECOND]: `octocat/${NAME}` })
   await removeThrowaways(incus)
 })
 
@@ -41,6 +47,26 @@ async function login(page: Page) {
 }
 
 const step = (job: ReturnType<Page["getByTestId"]>, id: string) => job.locator(`[data-step="${id}"]`)
+
+function createdAndDeletedKeys(): string[] {
+  const requests = readKeyRequests(E2E_TAILSCALE_FILE)
+  expect(requests.map(({ method }) => method)).toEqual(requests.flatMap((_, index) => (index % 2 === 0 ? ["POST", "DELETE"] : [])))
+  return requests.flatMap((request, index) => {
+    if (index % 2 === 1) return []
+    expect(request).toMatchObject({ path: "/api/v2/tailnet/-/keys" })
+    expect(request.body).toEqual(AUTH_KEY_REQUEST)
+    expect(requests[index + 1].path).toBe(`/api/v2/tailnet/-/keys/${request.issued!.id}`)
+    return [request.issued!.key]
+  })
+}
+
+async function expectNoKeyOutsideStdin(keys: string[], container: string) {
+  const patterns = keys.flatMap((key) => ["-e", key]).join(" ")
+  expect((await incus.run(container, { argv: ["sh", "-c", `grep -rsl ${patterns} /home/dev /root /etc /var/lib/tailscale /var/log; journalctl -q --no-pager -o cat | grep -cF ${patterns}; true`] })).stdout).toBe("0\n")
+  expect(JSON.stringify(await incus.getInstance(container))).not.toMatch(new RegExp(keys.join("|")))
+  const history = await Promise.all((await readdir(E2E_HISTORY_DIR, { recursive: true, withFileTypes: true })).filter((entry) => entry.isFile()).map((entry) => readFile(join(entry.parentPath, entry.name), "utf8")))
+  for (const text of [...history, await readFile(E2E_SERVER_LOG, "utf8")]) for (const key of keys) expect(text.includes(key), "a single-use auth key in the history or the server log").toBe(false)
+}
 
 const displayZone = async () => {
   const zone = parseInstallationZone(await readFile(AUTOMATION_FILE, "utf8"))
@@ -129,7 +155,7 @@ test("shows the backups of the system and of every container, read-only, from th
   const t = createTranslator({ locale: "fr", messages: fr, namespace: "backups" })
   const format = createFormatter({ locale: "fr" })
   await login(page)
-  await page.getByRole("link", { name: fr.backups.nav, exact: true }).click()
+  await page.getByRole("link", { name: fr.nav.backups, exact: true }).click()
   await expect(page).toHaveURL(/\/backups$/)
   await expect(page.getByRole("heading", { level: 1, name: fr.backups.title })).toBeVisible()
   for (const mode of ["weekly", "nightly"] as const) {
@@ -182,8 +208,7 @@ test("creates a project, handles logins and CLAUDE.md, deletes it while an updat
   await repo.fill("octocat/langfuse-tools")
   await expect(computed).toHaveText(fr.errors.nameLangfuse.replace("{name}", "langfuse-tools"))
 
-  const repoName = `octocat/${NAME.toUpperCase().replace("-", "_")}`
-  await repo.fill(repoName)
+  await repo.fill(REPO)
   await expect(computed).toHaveText(fr.create.computedName.replace("<code>{name}</code>", NAME))
   await page.getByLabel(fr.token.label).fill("")
   await page.getByRole("button", { name: fr.create.submit }).click()
@@ -198,7 +223,7 @@ test("creates a project, handles logins and CLAUDE.md, deletes it while an updat
   await page.getByLabel(fr.token.label).fill(token)
   const fineGrained = new URL((await page.getByTestId("token-fine-grained-link").getAttribute("href"))!)
   expect(`${fineGrained.origin}${fineGrained.pathname}`).toBe("https://github.com/settings/personal-access-tokens/new")
-  expect(Object.fromEntries(fineGrained.searchParams)).toEqual({ name: `worker-${NAME}`, description: `Worker project ${NAME} (${repoName})`, target_name: "octocat", expires_in: "90", contents: "write", pull_requests: "write", workflows: "write" })
+  expect(Object.fromEntries(fineGrained.searchParams)).toEqual({ name: `worker-${NAME}`, description: `Worker project ${NAME} (${REPO})`, target_name: "octocat", expires_in: "90", contents: "write", pull_requests: "write", workflows: "write" })
   const classic = new URL((await page.getByTestId("token-classic-link").getAttribute("href"))!)
   expect(Object.fromEntries(classic.searchParams)).toEqual({ scopes: "repo,read:org,workflow", description: `worker-${NAME}` })
   await page.getByRole("button", { name: fr.token.test }).click()
@@ -224,13 +249,17 @@ test("creates a project, handles logins and CLAUDE.md, deletes it while an updat
     await expect(step(setup, id)).toHaveAttribute("data-state", state)
   }
   await expect(step(setup, "github")).toContainText(fr.jobs.error.commandFailed.replace("{code}", ""))
+  await expect(step(setup, "tailscale")).toContainText(fr.jobs.error.commandFailed.replace("{code}", ""))
+  const firstKeys = createdAndDeletedKeys()
+  expect(firstKeys).toHaveLength(1)
   await expect(page.getByTestId("job-known-hosts")).toHaveCount(0)
   await incus.writeFile(NAME, "/usr/local/sbin/worker", await readFile(join(import.meta.dirname, "../../worker-scripts/worker"), "utf8"), { uid: 0, gid: 0, mode: "0755" })
   await expect(setup).not.toContainText("Failed to connect to bus")
   await setup.getByText(fr.jobs.output, { exact: true }).click()
   expect(await page.content()).not.toContain(token)
-  expect(await page.content()).not.toContain(E2E_TS_AUTHKEY)
-  expect((await incus.run(NAME, { argv: ["sh", "-c", `grep -rsl ${E2E_TS_AUTHKEY} /home/dev /root /etc /var/lib/tailscale; true`] })).stdout).toBe("")
+  await expect(setup.locator("pre")).toContainText(TAILSCALE_AUTH_ERROR)
+  expect(await page.content()).not.toContain(firstKeys[0])
+  await expectNoKeyOutsideStdin(firstKeys, NAME)
   const projectPage = await page.request.get(`/projects/${NAME}`, { headers: await sessionCookie(page.context()), maxRedirects: 0 })
   expect(projectPage.status()).toBe(200)
   expect(JSON.stringify(await projectPage.text())).not.toContain(token)
@@ -238,7 +267,6 @@ test("creates a project, handles logins and CLAUDE.md, deletes it while an updat
   expect((await incus.run(NAME, { argv: ["sh", "-c", `grep -rsl ${token} /home/dev /root /etc; true`] })).stdout).toBe("")
   expect((await incus.getInstance(NAME))?.config["user.worker-refresh"]).toBe("skip")
 
-  const SECOND = `${NAME}-deux`
   const staleSuffix = stale.getByTestId("suffix-field")
   await expect(staleSuffix).toHaveCount(0)
   await stale.getByLabel(fr.token.label).fill(token)
@@ -294,8 +322,12 @@ test("creates a project, handles logins and CLAUDE.md, deletes it while an updat
   await expect(page.getByTestId("job-provision")).toHaveCount(2)
   const rerun = page.getByTestId("job-provision").first()
   await expect(rerun).toHaveAttribute("data-state", "failed", { timeout: 120000 })
-  await expect(step(rerun, "tailscale")).toContainText(fr.jobs.error.notFresh.replace("{name}", "TS_AUTHKEY"))
+  await expect(step(rerun, "tailscale")).toContainText(fr.jobs.error.authKeyNotFresh)
   await expect(step(rerun, "github")).toContainText(fr.jobs.error.notFresh.replace("{name}", "GITHUB_TOKEN"))
+  const keys = createdAndDeletedKeys()
+  expect(keys).toHaveLength(2)
+  expect(await page.content()).not.toMatch(new RegExp(keys.join("|")))
+  await expectNoKeyOutsideStdin(keys, SECOND)
   await expect(page.getByTestId("job-provision").last().locator('[data-step="create"]')).toHaveCount(0)
 
   await page.getByTestId("tab-connections").click()
@@ -513,7 +545,7 @@ test("creates a project, handles logins and CLAUDE.md, deletes it while an updat
   const [logs] = events[0].body.resourceLogs
   expect(logs.resource.attributes).toEqual([{ key: "service.name", value: { stringValue: "admin-ui" } }, { key: "host.name", value: { stringValue: hostname() } }])
   const attributes = Object.fromEntries(logs.scopeLogs[0].logRecords[0].attributes.map((attribute) => [attribute.key, attribute.value.stringValue]))
-  expect(attributes).toMatchObject({ "event.name": "project.deleted", "project.name": NAME, "project.repo": repoName })
+  expect(attributes).toMatchObject({ "event.name": "project.deleted", "project.name": NAME, "project.repo": REPO })
   expect(Date.now() - Date.parse(attributes["project.deleted_at"])).toBeLessThan(600000)
   expect(await incus.getInstance(NAME)).toBeNull()
 
@@ -531,7 +563,7 @@ test("creates a project, handles logins and CLAUDE.md, deletes it while an updat
   await page.getByRole("link", { name: fr.projects.showDeleted }).click()
   await expect(page.getByRole("heading", { level: 1, name: fr.projects.deletedTitle })).toBeVisible()
   const deletedRow = page.getByTestId(`deleted-${NAME}`)
-  await expect(deletedRow).toContainText(repoName)
+  await expect(deletedRow).toContainText(REPO)
   await deletedRow.getByRole("link", { name: NAME }).click()
   await expect(page).toHaveURL(new RegExp(`/projects/${NAME}$`))
   await expect(page.getByTestId("job-list").locator(":scope > li").first()).toHaveAttribute("data-testid", "job-delete")

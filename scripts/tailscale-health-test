@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-import importlib.machinery, importlib.util, json, os, re, sys, unittest
+import contextlib, importlib.machinery, importlib.util, io, json, os, re, sys, tempfile, unittest, urllib.error
+from unittest import mock
 
 sys.dont_write_bytecode = True
 here = os.path.dirname(os.path.abspath(__file__))
@@ -19,6 +20,38 @@ def live(**changes):
     return policy
 
 
+class Client(unittest.TestCase):
+    SCOPES = "devices:core devices:core:read auth_keys auth_keys:read policy_file:read devices:posture_attributes:read"
+
+    def test_client_of_the_setup_passes_with_or_without_the_implied_read_scopes(self):
+        self.assertEqual(health.client_problems({"scope": self.SCOPES, "tags": "tag:worker"}), [])
+        self.assertEqual(health.client_problems({"scope": "devices:core auth_keys policy_file:read devices:posture_attributes:read", "tags": "tag:worker"}), [])
+
+    def test_missing_write_scopes_are_named(self):
+        problems = health.client_problems({"scope": "devices:core:read auth_keys:read policy_file:read devices:posture_attributes:read", "tags": "tag:worker"})
+        self.assertEqual(len(problems), 1)
+        self.assertIn("missing ['auth_keys', 'devices:core'], extra []", problems[0])
+
+    def test_extra_scopes_are_named(self):
+        for extra in ("all", "dns:read", "policy_file", "oauth_keys"):
+            problems = health.client_problems({"scope": f"{self.SCOPES} {extra}", "tags": "tag:worker"})
+            self.assertEqual(len(problems), 1, extra)
+            self.assertIn(f"missing [], extra ['{extra}']", problems[0])
+
+    def test_tags_other_than_worker_are_named(self):
+        for tags in ("", "tag:worker tag:host", "tag:host"):
+            problems = health.client_problems({"scope": self.SCOPES, "tags": tags})
+            self.assertEqual(len(problems), 1, tags)
+            self.assertIn("expected exactly ['tag:worker']", problems[0])
+
+    def test_token_without_scope_or_tags_is_an_error(self):
+        self.assertEqual(health.client_problems({"scope": self.SCOPES}), ["Tailscale OAuth token of admin has no tags field"])
+        self.assertEqual(health.client_problems({}), ["Tailscale OAuth token of admin has no scope or tags field"])
+
+    def test_client_tag_is_owned_in_the_documented_policy(self):
+        self.assertTrue(health.CLIENT_TAGS <= set(RAW["tagOwners"]))
+
+
 class Policy(unittest.TestCase):
     def test_documented_policy_passes_in_any_grant_order(self):
         self.assertEqual(health.policy_problems(live(grants=list(reversed(WANT["grants"])), hosts={"p": "100.64.0.1"}), WANT), [])
@@ -34,8 +67,9 @@ class Policy(unittest.TestCase):
         self.assertEqual(WANT["groups"], {"group:admins": [LOGIN]})
 
     def test_documented_policy_grants_people_only_through_the_admin_group(self):
-        sources = {source for grant in WANT["grants"] for source in grant["src"]}
-        self.assertEqual(sources, {"group:admins", "tag:host", "tag:worker", "autogroup:member"})
+        machines = {"group:admins", "tag:host", "tag:worker"}
+        others = [grant for grant in WANT["grants"] if not set(grant["src"]) <= machines]
+        self.assertEqual(others, [{"src": ["autogroup:member"], "dst": ["autogroup:self"], "ip": ["tcp:22"]}])
 
     def test_admin_services_are_reached_only_through_their_service_names(self):
         self.assertFalse([grant for grant in WANT["grants"] if "tag:admin" in grant["dst"]])
@@ -77,6 +111,129 @@ class Policy(unittest.TestCase):
 
     def test_changed_tag_owner_is_named(self):
         self.assertEqual([p.split(" ")[0] for p in health.policy_problems(live(tagOwners={"tag:host": ["*"]}), WANT)], ["tagOwners"])
+
+
+SECRET = "tskey-client-kXXXX-secretvalue"
+FILLED = {"ADMIN_TAILSCALE_LOGIN": LOGIN, "TS_OAUTH_CLIENT_ID": "kXXXX", "TS_OAUTH_CLIENT_SECRET": SECRET}
+
+
+def template_env(**values):
+    with open(os.path.join(here, "..", "admin-ui", ".env.example")) as template:
+        lines = [line for line in template.read().splitlines() if not line.startswith("#")]
+    return "\n".join(f"{line.split('=', 1)[0]}={values[line.split('=', 1)[0]]}" if line.split("=", 1)[0] in values else line for line in lines) + "\n"
+
+
+class AdminEnv(unittest.TestCase):
+    def refused(self, text, keys=health.CHECK_KEYS):
+        with self.assertRaises(SystemExit) as raised:
+            health.admin_env(text, ".env.local", keys)
+        self.assertNotIn("secretvalue", str(raised.exception.code))
+        return str(raised.exception.code)
+
+    def test_file_made_from_the_template_as_documented_is_read(self):
+        env = health.admin_env(template_env(**FILLED, ADMIN_PASSWORD_HASH="\\$argon2id\\$v=19\\$m=65536,t=3,p=4\\$c2FsdA\\$aGFzaA"), ".env.local", health.CHECK_KEYS)
+        self.assertEqual({key: env[key] for key in FILLED}, FILLED)
+
+    def test_template_keys_cover_what_the_reader_needs(self):
+        self.assertTrue(set(health.CHECK_KEYS) <= set(health.env_lines(template_env(), ".env.example", blank_lines=True)))
+
+    def test_each_deviation_is_named_by_line_and_key_without_its_value(self):
+        text = template_env(**FILLED) + f'TS_OAUTH_CLIENT_SECRET={SECRET}\nADMIN_TAILSCALE_LOGIN="{LOGIN}"\nexport M365_CLIENT_ID=x\nGITHUB_TOKEN = x\n{SECRET}\nSESSION_SECRET=a b\nINCUS_CA=x\r\n'
+        message = self.refused(text)
+        base = len(template_env(**FILLED).splitlines())
+        for number, named in enumerate(("(TS_OAUTH_CLIENT_SECRET) repeats its key", "(ADMIN_TAILSCALE_LOGIN) is not KEY=value", "is not KEY=value", "is not KEY=value", "is not KEY=value", "(SESSION_SECRET) is not KEY=value", "(INCUS_CA) is not KEY=value"), base + 1):
+            self.assertIn(f"line {number} {named}", message)
+
+    def test_missing_or_empty_keys_are_named(self):
+        self.assertIn("TS_OAUTH_CLIENT_ID, TS_OAUTH_CLIENT_SECRET missing or empty", self.refused(template_env(ADMIN_TAILSCALE_LOGIN=LOGIN)))
+        self.assertIn("ADMIN_TAILSCALE_LOGIN missing or empty", self.refused("TS_OAUTH_CLIENT_ID=k\n", health.RENDER_KEYS))
+
+    def test_blank_lines_are_refused_in_services_env(self):
+        with self.assertRaises(SystemExit):
+            health.placeholders(LOGIN, SERVICES + "\n", "services.env")
+
+
+class Main(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.env = os.path.join(self.dir.name, ".env.local")
+        self.services = os.path.join(self.dir.name, "services.env")
+        self.write(self.env, template_env(**FILLED))
+        self.write(self.services, SERVICES)
+        self.calls = []
+        self.token = {"access_token": "at", "scope": Client.SCOPES, "tags": "tag:worker"}
+        self.policy = live()
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def write(self, path, text):
+        with open(path, "w") as file:
+            file.write(text)
+
+    def api(self, url, data=None, headers=None):
+        self.calls.append(url)
+        if url.endswith("/oauth/token"):
+            self.assertIn(b"client_secret=" + SECRET.encode(), data)
+            return self.token
+        self.assertEqual(headers["Authorization"], "Bearer at")
+        return self.policy
+
+    def run_main(self, *args):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = health.main(list(args), io.StringIO(json.dumps(RAW)), self.env, self.api)
+        return code, out.getvalue()
+
+    def exits(self, *args):
+        with self.assertRaises(SystemExit) as raised:
+            self.run_main(*args)
+        return str(raised.exception.code)
+
+    def test_render_prints_the_resolved_policy_without_any_api_call_or_oauth_client(self):
+        self.write(self.env, template_env(ADMIN_TAILSCALE_LOGIN=LOGIN))
+        code, out = self.run_main(self.services, "render")
+        self.assertEqual((code, json.loads(out), self.calls), (0, WANT, []))
+
+    def test_conforming_tailnet_prints_an_empty_line_and_exits_0(self):
+        self.assertEqual(self.run_main(self.services), (0, "\n"))
+        self.assertEqual([url.rsplit("/", 2)[-2:] for url in self.calls], [["oauth", "token"], ["-", "acl"]])
+
+    def test_policy_difference_is_printed_and_exits_1(self):
+        self.policy = live(nodeAttrs=[{"target": ["*"], "attr": ["funnel"]}])
+        code, out = self.run_main(self.services)
+        self.assertEqual((code, [line.split(" ")[0] for line in out.splitlines()]), (1, ["nodeAttrs"]))
+
+    def test_client_problem_stops_before_the_policy_read(self):
+        self.token["tags"] = "tag:host"
+        self.assertIn("recreate it as in docs/tailnet.md Setup", self.exits(self.services))
+        self.assertEqual(len(self.calls), 1)
+
+    def test_check_without_the_oauth_client_is_an_explicit_error(self):
+        self.write(self.env, template_env(ADMIN_TAILSCALE_LOGIN=LOGIN))
+        self.assertIn("TS_OAUTH_CLIENT_ID, TS_OAUTH_CLIENT_SECRET missing or empty", self.exits(self.services))
+        self.assertEqual(self.calls, [])
+
+    def test_strict_reader_applies_to_the_entry_point(self):
+        self.write(self.env, template_env(**FILLED) + f"ADMIN_TAILSCALE_LOGIN=other@example.test\n")
+        self.assertIn("(ADMIN_TAILSCALE_LOGIN) repeats its key", self.exits(self.services, "render"))
+
+    def test_missing_files_are_named(self):
+        os.remove(self.env)
+        self.assertEqual(self.exits(self.services, "render"), f"{self.env}: No such file or directory")
+        self.write(self.env, template_env(**FILLED))
+        self.assertEqual(self.exits(self.services + ".absent", "render"), f"{self.services}.absent: No such file or directory")
+
+    def test_wrong_arguments_print_the_usage(self):
+        for args in ((), (self.services, "check"), (self.services, "render", "x")):
+            self.assertTrue(self.exits(*args).startswith("usage: tailscale-health"), args)
+
+    def test_http_error_of_the_api_is_an_exit_that_names_the_url_and_code(self):
+        error = urllib.error.HTTPError(f"{health.API}/tailnet/-/acl", 403, "Forbidden", {}, io.BytesIO(b'{"message":"denied"}'))
+        with mock.patch.object(health.urllib.request, "urlopen", side_effect=error):
+            with self.assertRaises(SystemExit) as raised:
+                health.call(f"{health.API}/tailnet/-/acl")
+        self.assertEqual(raised.exception.code, f'Tailscale API {health.API}/tailnet/-/acl: HTTP 403 {{"message":"denied"}}')
 
 
 unittest.main()

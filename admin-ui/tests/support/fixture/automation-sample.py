@@ -38,6 +38,7 @@ HOST_CALENDARS = {
     "apt-daily-upgrade.timer": ("*-*-* 06:00:00", 3600),
     "fstrim.timer": ("Mon *-*-* 00:00:00", 6000),
 }
+DISTRIBUTION_TIMERS = {"apt-daily.timer", "apt-daily-upgrade.timer", "fstrim.timer"}
 HOST_INTERVALS = {"worker-metrics.timer": 60, "worker-notify-flush.timer": 120, "net-watchdog.timer": 60}
 ADMIN_CALENDARS = {"apt-daily.timer": ("*-*-* 06,18:00:00", 43200), "apt-daily-upgrade.timer": ("*-*-* 06:00:00", 3600), "signoz-purge-late.timer": ("*-*-* *:00/5:00", 0)}
 CONTAINER_CALENDARS = {"apt-daily.timer": ("*-*-* 06,18:00:00", 43200), "apt-daily-upgrade.timer": ("*-*-* 06:00:00", 3600)}
@@ -52,11 +53,14 @@ UNITS = {"1min": 60, "2min": 120}
 
 def check_shipped_timers():
     for unit, (expression, _) in list(HOST_CALENDARS.items()) + list(ADMIN_CALENDARS.items()):
+        if unit in DISTRIBUTION_TIMERS:
+            continue
         path = os.path.join(SCRIPTS, unit)
-        if os.path.exists(path):
-            shipped = re.search(r"^OnCalendar=(.+)$", open(path).read(), re.M).group(1)
-            if NORMALIZED.get(shipped, shipped) != expression:
-                sys.exit("%s ships OnCalendar=%s, the fixture copies %s: update the fixture" % (unit, shipped, expression))
+        if not os.path.exists(path):
+            sys.exit("%s is not shipped in scripts/ and is not a distribution timer: update the fixture" % unit)
+        shipped = re.search(r"^OnCalendar=(.+)$", open(path).read(), re.M).group(1)
+        if NORMALIZED.get(shipped, shipped) != expression:
+            sys.exit("%s ships OnCalendar=%s, the fixture copies %s: update the fixture" % (unit, shipped, expression))
     for unit, every in HOST_INTERVALS.items():
         shipped = re.search(r"^OnUnitActiveSec=(.+)$", open(os.path.join(SCRIPTS, unit)).read(), re.M).group(1)
         if UNITS[shipped] != every:
@@ -124,7 +128,7 @@ class Scenario:
 
     def build(self, refresh_dir, backup_dir, scrub_path):
         refresh = self.history("worker-refresh.service", "worker-refresh.timer", result="exit-code", duration=4800)[-1]
-        write_status(os.path.join(refresh_dir, "status"), [(refresh["start"], "run", "started"), (refresh["start"] + 40, "integrity", "ok"), (refresh["start"] + 1500, "template", "ok, image template 55368a49f0a2"), (refresh["start"] + 2900, "admin", "ok"), (refresh["start"] + 2905, "host", "ok: kernel 6.12.111+deb13-amd64, otelcol-contrib 0.162.0"), (refresh["start"] + 4790, "checks", "FAILED: Tailscale: grants of the tailnet policy differ from tailnet-policy.json"), (refresh["end"], "run", "FAILED, see /var/lib/worker-refresh/last.log")])
+        write_status(os.path.join(refresh_dir, "status"), [(refresh["start"], "run", "started"), (refresh["start"] + 40, "integrity", "ok"), (refresh["start"] + 1500, "template", "ok, image template 55368a49f0a2"), (refresh["start"] + 2900, "admin", "ok"), (refresh["start"] + 2905, "host", "ok: kernel 6.12.111+deb13-amd64, otelcol-contrib 0.162.0")] + [(refresh["start"] + 3000 + 300 * index, name, "ok (guest-reported)" if status == "Running" else "skipped: %s" % status.upper()) for index, (name, status) in enumerate(self.projects)] + [(refresh["start"] + 4790, "checks", "FAILED: Tailscale: grants of the tailnet policy differ from tailnet-policy.json"), (refresh["end"], "run", "FAILED, see /var/lib/worker-refresh/last.log")])
         retry = self.history("worker-refresh-retry.service", "worker-refresh-retry.timer", offset=20, duration=30)[-1]
         write_status(os.path.join(refresh_dir, "retry-status"), [(retry["start"], "run", "started"), (retry["end"], "run", "COMPLETE: no deferred project")])
         integrity_due = self.last("worker-refresh-integrity.timer", before=self.now - 3600)[-1]
@@ -228,8 +232,10 @@ class Scenario:
 
     def output(self, cmd, timeout=30):
         if "admin" in cmd and "python3" in cmd:
-            names = re.findall(r'^    \("([^"]+)", [A-Z_]+, [^\n]*"(\d+m\d+s)"', open(os.path.join(SCRIPTS, "signoz-alerts.sh")).read(), re.M)
-            return json.dumps({"expected": sorted(name for name, _ in names), "rules": [{"alert": name, "state": "firing" if index == 0 else "inactive", "disabled": False, "frequency": frequency} for index, (name, frequency) in enumerate(names)]})
+            source = open(os.path.join(SCRIPTS, "signoz-alerts.sh")).read()
+            names = re.findall(r'^    \("([^"]+)", [A-Z_]+, ', source, re.M)
+            frequency, = re.findall(r'"frequency": "(\d+m\d+s)"', source)
+            return json.dumps({"expected": {name: frequency for name in names}, "rules": [{"alert": name, "state": "firing" if index == 0 else "inactive", "disabled": False} for index, name in enumerate(names)]})
         raise RuntimeError("fixture: %s is not emulated" % " ".join(cmd))
 
 
@@ -302,4 +308,5 @@ def main():
         write_json(os.path.join(backup_dir, "summary.json"), backup.report(state))
 
 
-main()
+if __name__ == "__main__":
+    main()

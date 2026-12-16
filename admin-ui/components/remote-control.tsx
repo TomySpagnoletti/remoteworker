@@ -38,7 +38,7 @@ export function RemoteControlSection({ project, status, directory, busy }: { pro
         {directory !== null && <p className="text-xs text-muted-foreground">{t("detail", { path: directory })}</p>}
         {!("error" in status) && status.state === "failing" && (
           <p className="text-xs text-amber-700 dark:text-amber-400" data-testid="remote-control-reason">
-            {status.authMethod !== undefined && status.authMethod !== "claude.ai" ? t("failingNeedsClaudeAi", { method: status.authMethod }) : t("failingHint", { burst: REMOTE_CONTROL_START_LIMIT.burst })}
+            {status.authMethod !== undefined && status.authMethod !== "claude.ai" ? t("failingNeedsClaudeAi", { method: status.authMethod }) : t("failingHint", { burst: REMOTE_CONTROL_START_LIMIT.burst, minutes: REMOTE_CONTROL_START_LIMIT.intervalSec / 60 })}
           </p>
         )}
         {!("error" in status) && status.state === "failing" && status.log !== "" && (

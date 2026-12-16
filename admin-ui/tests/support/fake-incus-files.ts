@@ -101,7 +101,7 @@ export async function fakeIncusFiles(initial: Record<string, FakeNode>, connecti
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve))
   const dispatcher = new Agent({ connections, headersTimeout: 5000, bodyTimeout: 5000 })
   const admission = new Admission(connections)
-  const client = new IncusClient(`http://127.0.0.1:${(server.address() as AddressInfo).port}`, "projects", { dispatcher, admission }, 5000)
+  const client = new IncusClient(`http://127.0.0.1:${(server.address() as AddressInfo).port}`, "projects", { dispatcher, admission }, dispatcher, 5000)
   client.run = async (_name, command) => {
     if (command.argv[2] === resolveLinks([]).argv[2]) {
       const paths = command.argv.slice(4)

@@ -7,7 +7,7 @@ REPO = "https://raw.githubusercontent.com/SigNoz/dashboards/main/"
 PROJECT_VARIABLE = {
     "kind": "ListVariable",
     "spec": {
-        "display": {"name": "project", "description": "Projet : host.name de son conteneur"},
+        "display": {"name": "project", "description": "Project: host.name of its container"},
         "allowAllValue": True,
         "allowMultiple": True,
         "customAllValue": "",
@@ -18,6 +18,17 @@ PROJECT_VARIABLE = {
     },
 }
 UPSTREAM_SCOPE = re.compile(r"^\s*service\.name IN \$service_name\s*(?:and\s+)?", re.I)
+# an unqualified log key unknown to SigNoz's metadata also searches the body as JSON, which the Foundry ClickHouse profile (allow_simdjson: 0) cannot evaluate
+LOG_BODY_CONDITION = re.compile(r"^body = '[^']*'$")
+LOG_EXISTS_CONDITION = re.compile(r"^([A-Za-z_][A-Za-z0-9_.]*)\s+EXISTS$", re.I)
+LOG_AGGREGATION = re.compile(r"^(\w+)\(\s*([A-Za-z_][A-Za-z0-9_.]*)?(\s*,?\s*)\)$")
+QUALIFIED_KEY = re.compile(r"^(?:attribute|resource|body|log)\.", re.I)
+
+
+def attribute_key(key, source):
+    if QUALIFIED_KEY.match(key):
+        sys.exit(f"upstream log key {key!r} already carries a context, not bound again: {source!r}")
+    return "attribute." + key
 
 
 def fetch(url):
@@ -48,6 +59,22 @@ def clickhouse(node):
     return node.get("kind") == "signoz/ClickHouseSQL"
 
 
+def log_condition(condition):
+    if not condition or LOG_BODY_CONDITION.match(condition):
+        return condition
+    if match := LOG_EXISTS_CONDITION.match(condition):
+        return f"{attribute_key(match.group(1), condition)} EXISTS"
+    sys.exit(f"upstream log filter not understood, its keys cannot be bound to the attribute context: {condition!r}")
+
+
+def log_aggregation(expression):
+    match = LOG_AGGREGATION.match(expression)
+    if not match:
+        sys.exit(f"upstream log aggregation not understood, its key cannot be bound to the attribute context: {expression!r}")
+    function, key, rest = match.groups()
+    return f"{function}({attribute_key(key, expression) if key else ''}{rest})"
+
+
 def scope_agent(agent, metrics):
     service = f"project:%:{agent}"
 
@@ -55,7 +82,18 @@ def scope_agent(agent, metrics):
         dashboard["spec"]["variables"] = [copy.deepcopy(PROJECT_VARIABLE)]
         for spec in queries(dashboard, builder):
             existing = UPSTREAM_SCOPE.sub("", (spec.get("filter") or {}).get("expression", "")).strip()
-            spec["filter"] = {"expression": f"host.name IN $project AND service.name LIKE '{service}'" + (f" AND ({existing})" if existing else "")}
+            if spec.get("signal") == "logs":
+                existing = log_condition(existing)
+                for field in (spec.get("groupBy") or []) + (spec.get("selectFields") or []):
+                    if field.get("fieldContext") not in ("", "attribute"):
+                        sys.exit(f"upstream log field {field.get('name')!r} in context {field.get('fieldContext')!r}, not an attribute")
+                    field["fieldContext"] = "attribute"
+                for aggregation in spec.get("aggregations") or []:
+                    aggregation["expression"] = log_aggregation(aggregation["expression"])
+                scope = f"resource.host.name IN $project AND resource.service.name LIKE '{service}'"
+            else:
+                scope = f"host.name IN $project AND service.name LIKE '{service}'"
+            spec["filter"] = {"expression": scope + (f" AND ({existing})" if existing else "")}
         for spec in queries(dashboard, clickhouse):
             head, where, tail = spec["query"].partition(" WHERE ")
             if not where:

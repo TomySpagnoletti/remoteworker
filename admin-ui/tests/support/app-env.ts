@@ -9,8 +9,7 @@ export const APP_ENV = {
   INCUS_KEY: "/nonexistent/key",
   HISTORY_DIR: "/nonexistent/history",
   OTLP_LOGS_URL: "http://otlp.example.test:4318/v1/logs",
-  TS_AUTHKEY: "tskey-auth-kUnit-unit",
-  GITHUB_TOKEN: "ghp_unitUpdates",
+  GITHUB_TOKEN: "github_pat_UnitUpdatesOnly0123456789abcdefghijklmnopq",
   TS_OAUTH_CLIENT_ID: "kUnitCNTRL",
   TS_OAUTH_CLIENT_SECRET: "tskey-client-kUnitCNTRL-unit",
 }

@@ -4,14 +4,14 @@ import { cookies } from "next/headers"
 import { redirect, unstable_rethrow } from "next/navigation"
 import { verifyPassword } from "@/lib/auth/password"
 import { hasTailscaleIdentity, requireAdmin } from "@/lib/auth/guard"
-import { loginLimiter } from "@/lib/auth/rate-limit"
+import { LOGIN_BLOCK_MINUTES, loginLimiter } from "@/lib/auth/rate-limit"
 import { createSessionToken, endedSessionCookieOptions, SESSION_COOKIE, sessionCookieOptions } from "@/lib/auth/session"
 import { env, sessionKey } from "@/lib/env"
 import { isLocale, LOCALE_COOKIE } from "@/i18n/locales"
 import { PREEMPTED_BY_DELETE, type JobKind, type JobSnapshot, type StepDefinition } from "@/lib/jobs/registry"
 import { jobPage, type JobCursor } from "@/lib/jobs/paging"
 import { jobs, nameContext, projectJobs } from "@/lib/jobs/server"
-import { checkToken, deleteTailscaleNode, incus, recordDeletion, reservedProjects, takenHostnames } from "@/lib/server"
+import { checkToken, deleteTailscaleNode, incus, recordDeletion, reservedProjects, takenHostnames, workerAuthKeys } from "@/lib/server"
 import type { TokenReport } from "@/lib/github"
 import { happierRelay, projectPrefix, tailnetDomain, TEMPLATE_IMAGE } from "@/lib/site"
 import { ADMIN_WORKER, workerReleases } from "@/lib/worker/releases"
@@ -29,7 +29,7 @@ import { cliStatuses, contentBase, isProject, happierState, readToolVersions, re
 import type { Cli } from "@/lib/worker/commands"
 import type { CliState } from "@/lib/worker/parse"
 
-export type ActionError = "forbidden" | "invalidPassword" | "rateLimited" | "invalidInput" | "nameInvalid" | "nameReserved" | "nameLangfuse" | "nameLangfuseCollision" | "nameTaken" | "suffixRequired" | "suffixInvalid" | "suffixUnexpected" | "repoInvalid" | "notFound" | "projectBusy" | "confirmationMismatch" | "inputRejected" | "incusFailed" | "notRunning" | "tokenInvalid" | "githubUnreachable" | "connectionConfigMissing" | "servicesUnreadable" | "relayUnreadable" | "prefixUnreadable" | "tailnetUnreadable" | "tailnetDomainUnreadable" | "instructionsChanged" | "instructionsNotRegular" | "instructionsLockNotRegular" | "instructionsIncomplete" | "tailscaleNameTaken" | FilesError
+export type ActionError = "forbidden" | "invalidPassword" | "rateLimited" | "invalidInput" | "nameInvalid" | "nameReserved" | "nameLangfuse" | "nameLangfuseCollision" | "nameTaken" | "suffixRequired" | "suffixInvalid" | "suffixUnexpected" | "repoInvalid" | "notFound" | "projectBusy" | "confirmationMismatch" | "inputRejected" | "incusFailed" | "requestFailed" | "notRunning" | "tokenInvalid" | "githubUnreachable" | "connectionConfigMissing" | "servicesUnreadable" | "relayUnreadable" | "prefixUnreadable" | "tailnetUnreadable" | "tailnetDomainUnreadable" | "instructionsChanged" | "instructionsNotRegular" | "instructionsLockNotRegular" | "instructionsIncomplete" | "tailscaleNameTaken" | FilesError
 
 export type ActionFailure = { ok: false; error: ActionError; detail?: string; values?: Record<string, string> }
 
@@ -54,7 +54,7 @@ async function asAdmin<T extends { ok: true }>(action: () => Promise<T | ActionF
 export async function login(_previous: ActionResult | null, form: FormData): Promise<ActionResult> {
   if (!(await hasTailscaleIdentity())) return { ok: false, error: "forbidden" }
   const now = Date.now()
-  if (loginLimiter.isBlocked(now)) return { ok: false, error: "rateLimited" }
+  if (loginLimiter.isBlocked(now)) return { ok: false, error: "rateLimited", values: { minutes: String(LOGIN_BLOCK_MINUTES) } }
   loginLimiter.recordFailure(now)
   const parsed = password.safeParse(form.get("password"))
   if (!parsed.success || !(await verifyPassword(env().ADMIN_PASSWORD_HASH, parsed.data))) return { ok: false, error: "invalidPassword" }
@@ -112,7 +112,7 @@ export async function createProject(_previous: ActionResult | null, form: FormDa
     if (check.problem) return nameFailure(check.problem, check.name, max, check.other)
     const { name } = check
     const hostname = projectHostname(prefix.prefix, name)
-    const result = startJob("provision", name, provisionSteps(incus(), name, repo, { image: TEMPLATE_IMAGE, tailnetDomain: tailnet.domain, hostname, secrets: { tsAuthKey: env().TS_AUTHKEY, githubToken } }))
+    const result = startJob("provision", name, provisionSteps(incus(), name, repo, { image: TEMPLATE_IMAGE, tailnetDomain: tailnet.domain, hostname, secrets: { githubToken, authKeys: workerAuthKeys } }))
     if (result.ok) redirect(`/projects/${name}?tab=operations`)
     return result
   })
@@ -259,7 +259,8 @@ export async function startUpdate(name: string, scope: "agents" | "full"): Promi
     if (scope !== "agents" && scope !== "full") return { ok: false, error: "invalidInput" }
     const relay = await happierRelay()
     if ("error" in relay) return { ok: false, error: "relayUnreadable", detail: relay.error }
-    const inputs = { releases: workerReleases(ADMIN_WORKER), githubToken: env().GITHUB_TOKEN, relay: relay.relay }
+    const githubToken = env().GITHUB_TOKEN
+    const inputs = { releases: workerReleases(ADMIN_WORKER, githubToken), githubToken, relay: relay.relay }
     return scope === "agents" ? startJob("updateAgents", project, updateAgentsSteps(incus(), project, inputs)) : startJob("fullUpdate", project, fullUpdateSteps(incus(), project, inputs))
   })
 }

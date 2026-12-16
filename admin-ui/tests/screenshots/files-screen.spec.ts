@@ -22,6 +22,8 @@ test("captures the files and screen tabs at desktop and mobile width, each width
   await shoot(context, "project-files", async (shot) => {
     await shot.goto(`/projects/${LONG_NAME}?tab=files`)
     await expect(shot.getByTestId("file-README.md")).toBeVisible()
+    await expect(shot.getByTestId("files-path")).toContainText(LONG_NAME.slice(0, 20))
+    expect(await shot.getByTestId("files-path").evaluate((nav) => [...nav.querySelectorAll("button")].filter((crumb) => crumb.getBoundingClientRect().right > nav.getBoundingClientRect().right + 0.5).length)).toBe(0)
   })
   await shoot(context, "project-files-error", async (shot) => {
     await shot.goto(`/projects/${LONG_NAME}?tab=files`)

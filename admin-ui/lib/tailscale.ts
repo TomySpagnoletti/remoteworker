@@ -1,7 +1,9 @@
 import { Agent } from "undici"
 import { z } from "zod"
 import { Admission, boundedRequest, type HttpChannel } from "@/lib/bounded-request"
+import { built } from "@/lib/built"
 import { WORKER_TAG } from "@/lib/worker/commands"
+import { AUTH_KEY_REQUEST_FILE, parseAuthKeyRequest, type AuthKeyRequest } from "@/lib/worker/script-constants"
 
 export const TAILSCALE_API = "https://api.tailscale.com"
 
@@ -28,7 +30,7 @@ function request<T>(api: TailscaleApi, path: string, options: { method: "GET" | 
   })
 }
 
-async function accessToken(api: TailscaleApi): Promise<string> {
+export async function accessToken(api: TailscaleApi): Promise<string> {
   const body = new URLSearchParams({ client_id: api.clientId, client_secret: api.clientSecret, grant_type: "client_credentials" }).toString()
   return request(api, "/api/v2/oauth/token", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body }, (status, text) => {
     if (status !== 200) throw new Error(`Tailscale OAuth token refused (${status}): ${text.trim()}`)
@@ -62,5 +64,52 @@ export async function deleteWorkerDevice(api: TailscaleApi, nodeId: string): Pro
   await request(api, path, { method: "DELETE", headers }, (status, text) => {
     if (status === 404) throw new Error(`Tailscale has no device ${nodeId} visible to the OAuth client (already removed, or not tagged for it)`)
     if (status !== 200) throw new Error(`Tailscale refused to delete device ${nodeId} (${status}): ${text.trim()}`)
+  })
+}
+
+export const AUTH_KEY_REQUEST: AuthKeyRequest = parseAuthKeyRequest(built(process.env.WORKER_AUTH_KEY_REQUEST, "WORKER_AUTH_KEY_REQUEST", AUTH_KEY_REQUEST_FILE))
+
+export type AuthKey = { id: string; key: string }
+
+export class AuthKeyNotDeleted extends Error {
+  constructor(
+    readonly id: string,
+    message: string
+  ) {
+    super(message)
+    this.name = "AuthKeyNotDeleted"
+  }
+}
+
+const authKeyIdSchema = z.object({ id: z.string().regex(/^[A-Za-z0-9]+$/) })
+const authKeySecretSchema = z.object({ key: z.string().regex(/^tskey-auth-[A-Za-z0-9]+-[A-Za-z0-9]+$/) })
+
+export async function createWorkerAuthKey(api: TailscaleApi): Promise<AuthKey> {
+  const token = await accessToken(api)
+  const body = JSON.stringify(AUTH_KEY_REQUEST)
+  const answer = await request(api, "/api/v2/tailnet/-/keys", { method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, body }, (status, text) => {
+    if (status !== 200) throw new Error(`Tailscale refused to create an auth key (${status}): ${text.trim()}`)
+    try {
+      return JSON.parse(text) as unknown
+    } catch {
+      throw new Error("Tailscale answered the auth key creation with a body that is not JSON")
+    }
+  })
+  const id = authKeyIdSchema.safeParse(answer)
+  if (!id.success) throw new Error("Tailscale answered the auth key creation without a valid key id")
+  const secret = authKeySecretSchema.safeParse(answer)
+  if (secret.success) return { id: id.data.id, key: secret.data.key }
+  try {
+    await deleteAuthKey(api, id.data.id)
+  } catch (error) {
+    throw new AuthKeyNotDeleted(id.data.id, `Tailscale answered its creation without a valid secret, then its deletion failed: ${error instanceof Error ? error.message : String(error)}`)
+  }
+  throw new Error(`Tailscale answered the creation of auth key ${id.data.id} without a valid secret: key deleted`)
+}
+
+export async function deleteAuthKey(api: TailscaleApi, id: string): Promise<void> {
+  const token = await accessToken(api)
+  await request(api, `/api/v2/tailnet/-/keys/${encodeURIComponent(id)}`, { method: "DELETE", headers: { authorization: `Bearer ${token}` } }, (status, text) => {
+    if (status !== 200) throw new Error(`Tailscale refused to delete auth key ${id} (${status}): ${text.trim()}`)
   })
 }

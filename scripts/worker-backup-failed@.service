@@ -4,3 +4,4 @@ Description=Report a failed worker-backup run (%i): status line and mail
 [Service]
 Type=oneshot
 ExecStart=/usr/local/sbin/worker-backup report-failure %i
+TimeoutStartSec=25min

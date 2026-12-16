@@ -6,7 +6,6 @@ import json
 import os
 import re
 import secrets
-import subprocess
 import socket
 import sys
 import syslog
@@ -21,14 +20,17 @@ API = "https://api.resend.com/emails"
 SPOOL = "/var/lib/worker-notify"
 LOCKS = "/run/worker-notify"
 RETRY_DELAYS = (600, 3600)
+SEND_TIMEOUT = 30
+SENT_KEEP_SECONDS = 90 * 86400
 ATTEMPTS = len(RETRY_DELAYS) + 1
 SENT, PENDING, FAILED = 0, 3, 4
 MAIL_ID = re.compile(r"[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}")
 USAGE = """usage: worker-notify <subject> < body    queue a mail and make its first attempt; exit 0 sent, 3 pending, 4 failed, 1 not queued
+       worker-notify --id <id> <subject> < body    the same under a caller's id, once: an id already pending, failed or sent is not queued again and gives its state
        worker-notify flush                 make the due attempts of pending mails
        worker-notify pending               pending mails: id, age in seconds, attempts made, subject
        worker-notify failed                failed mails: id, age in seconds, attempts made, last result, subject
-       worker-notify state <id>            sent <resend-id> (exit 0, from the journal), pending (exit 3) or failed (exit 4)
+       worker-notify state <id>            sent <resend-id> (exit 0), pending (exit 3) or failed (exit 4)
        worker-notify retry <id>            put a failed mail back with fresh attempts and make the first one now
        worker-notify drop <id>             delete a failed mail"""
 
@@ -119,7 +121,7 @@ def send(mail_id, mail):
     body = json.dumps({"from": sender, "to": [recipient], "subject": f"[{socket.gethostname()}] {mail['subject']}", "text": mail["text"]}).encode()
     request = urllib.request.Request(API, data=body, method="POST", headers={"Authorization": f"Bearer {key}", "Idempotency-Key": f"{mail_id}.{mail['generation']}", "Content-Type": "application/json", "User-Agent": "worker-notify"})
     try:
-        with urllib.request.urlopen(request, timeout=30) as response:
+        with urllib.request.urlopen(request, timeout=SEND_TIMEOUT) as response:
             code, text = response.status, response.read().decode(errors="replace")
     except urllib.error.HTTPError as error:
         code, text = error.code, error.read().decode(errors="replace")
@@ -143,10 +145,12 @@ def deliver(mail_id, only_due):
     with locked(mail_id) as mine:
         if not mine:
             return PENDING
-        if os.path.exists(path("failed", mail_id)):
-            if os.path.exists(path("outbox", mail_id)):
-                os.unlink(path("outbox", mail_id))
-            return FAILED
+        for done, code in (("sent", SENT), ("failed", FAILED)):
+            if os.path.exists(path(done, mail_id)):
+                if os.path.exists(path("outbox", mail_id)):
+                    os.unlink(path("outbox", mail_id))
+                    sync_dir(folder("outbox"))
+                return code
         mail = load("outbox", mail_id)
         now = int(time.time())
         if only_due and not due(mail, now):
@@ -162,6 +166,7 @@ def deliver(mail_id, only_due):
         mail["attempts"][-1]["result"] = result
         made = len(mail["attempts"])
         if resend_id:
+            write("sent", mail_id, {"resend_id": resend_id, "at": now})
             log(f"mail {mail_id} accepted by Resend, id {resend_id} (attempt {made} of {ATTEMPTS})")
             os.unlink(path("outbox", mail_id))
             sync_dir(folder("outbox"))
@@ -184,9 +189,24 @@ def report(mail_id, code):
     return code
 
 
-def queue(subject):
+def known(mail_id):
+    for name, code in (("sent", SENT), ("failed", FAILED), ("outbox", PENDING)):
+        if os.path.exists(path(name, mail_id)):
+            return code
+    return None
+
+
+def queue(subject, mail_id=None):
     text = sys.stdin.buffer.read().decode("utf-8", "replace")
-    mail_id = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-" + secrets.token_hex(6)
+    if mail_id:
+        code = known(mail_id)
+        if code is not None:
+            state = {SENT: "sent", PENDING: "pending", FAILED: "failed"}[code]
+            log(f"mail {mail_id} '{subject}' already {state}, not queued again")
+            print(mail_id, state)
+            return code
+    else:
+        mail_id = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-" + secrets.token_hex(6)
     write("outbox", mail_id, {"subject": subject, "text": text, "created": int(time.time()), "generation": 0, "attempts": []})
     log(f"mail {mail_id} '{subject}' queued")
     return report(mail_id, attempt(mail_id, False))
@@ -207,6 +227,10 @@ def attempt(mail_id, only_due):
 def flush():
     for mail_id in ids("outbox"):
         attempt(mail_id, True)
+    now = int(time.time())
+    for mail_id in ids("sent"):
+        if now - load("sent", mail_id)["at"] > SENT_KEEP_SECONDS:
+            os.unlink(path("sent", mail_id))
     return 0
 
 
@@ -221,23 +245,13 @@ def listing(state):
     return 0
 
 
-def accepted(mail_id):
-    out = subprocess.run(["journalctl", "-t", "worker-notify", "-o", "cat", "--no-pager", "--grep", f"^mail {mail_id} accepted by Resend, id "], capture_output=True, text=True).stdout
-    found = re.findall(rf"^mail {mail_id} accepted by Resend, id (\S+) ", out, re.M)
-    return found[-1] if found else None
-
-
 def state(mail_id):
-    for name, code in (("outbox", PENDING), ("failed", FAILED)):
-        if os.path.exists(path(name, mail_id)):
-            print("pending" if code == PENDING else "failed")
-            return code
-    resend_id = accepted(mail_id)
-    if resend_id:
-        print("sent", resend_id)
-        return SENT
-    print(f"worker-notify: mail {mail_id} neither pending, failed nor accepted in the journal", file=sys.stderr)
-    return 1
+    code = known(mail_id)
+    if code is None:
+        print(f"worker-notify: mail {mail_id} neither pending, failed nor sent within the last {SENT_KEEP_SECONDS // 86400} days", file=sys.stderr)
+        return 1
+    print(f"sent {load('sent', mail_id)['resend_id']}" if code == SENT else "pending" if code == PENDING else "failed")
+    return code
 
 
 def retry(mail_id):
@@ -273,19 +287,25 @@ def main(args):
         command = lambda: by_id[args[0]](args[1])
     elif len(args) == 1 and args[0] and not args[0].startswith("-") and args[0] not in by_id:
         command = lambda: queue(args[0])
+    elif len(args) == 3 and args[0] == "--id" and MAIL_ID.fullmatch(args[1]) and args[2] and not args[2].startswith("-"):
+        command = lambda: queue(args[2], args[1])
     else:
         print(USAGE, file=sys.stderr)
         return 2
     os.umask(0o077)
     syslog.openlog("worker-notify")
-    for directory in (SPOOL, folder("outbox"), folder("failed"), LOCKS):
+    for directory in (SPOOL, folder("outbox"), folder("failed"), folder("sent"), LOCKS):
         os.makedirs(directory, mode=0o700, exist_ok=True)
     return command()
 
 
-if __name__ == "__main__":
+def run(args):
     try:
-        sys.exit(main(sys.argv[1:]))
+        return main(args)
     except (OSError, ValueError, KeyError) as error:
         print(f"worker-notify: {error}", file=sys.stderr)
-        sys.exit(1)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(run(sys.argv[1:]))

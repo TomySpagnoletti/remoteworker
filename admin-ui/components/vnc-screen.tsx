@@ -1,12 +1,14 @@
 "use client"
 
 import type RFB from "@novnc/novnc"
-import { RefreshCwIcon } from "lucide-react"
+import { CircleAlertIcon, RefreshCwIcon } from "lucide-react"
 import { useTranslations } from "next-intl"
 import { useEffect, useRef, useState } from "react"
 import { revealVncPassword, type ActionFailure } from "@/app/actions"
 import { ActionErrorAlert } from "@/components/action-error"
+import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Button } from "@/components/ui/button"
+import { errorMessage } from "@/lib/settled"
 import { vncSocketUrl } from "@/lib/worker/commands"
 
 type Phase = "connecting" | "connected" | "closed" | "failed" | "denied" | "blocked"
@@ -22,6 +24,22 @@ function spaceBelow(element: HTMLElement): number {
     total += parseFloat(style.paddingBottom) + parseFloat(style.borderBottomWidth)
   }
   return total
+}
+
+export function ScreenBlocked() {
+  const t = useTranslations("screen")
+  return (
+    <Alert variant="destructive" data-testid="screen-state" data-state="blocked">
+      <CircleAlertIcon />
+      <AlertDescription className="flex flex-col items-start gap-2">
+        {t("blocked")}
+        <Button type="button" variant="outline" size="sm" onClick={() => window.location.reload()}>
+          <RefreshCwIcon data-icon="inline-start" />
+          {t("reload")}
+        </Button>
+      </AlertDescription>
+    </Alert>
+  )
 }
 
 export function VncScreen({ project, host }: { project: string; host: string }) {
@@ -103,7 +121,7 @@ export function VncScreen({ project, host }: { project: string; host: string }) 
           setPhase((current) => (current === "denied" || current === "blocked" ? current : (event as CustomEvent<{ clean: boolean }>).detail.clean ? "closed" : "failed"))
         })
       },
-      (error: unknown) => fail({ ok: false, error: "incusFailed", detail: error instanceof Error ? error.message : String(error) })
+      (error: unknown) => fail({ ok: false, error: "requestFailed", detail: errorMessage(error) })
     )
     return () => {
       stopped = true
@@ -122,19 +140,23 @@ export function VncScreen({ project, host }: { project: string; host: string }) 
 
   return (
     <div className="flex flex-col gap-2">
-      <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5" data-testid="screen-state" data-state={phase}>
-        <span className="text-xs text-muted-foreground">{t(phase)}</span>
-        {reason && <span className="font-mono text-xs wrap-anywhere text-muted-foreground">{reason}</span>}
-        {(phase === "closed" || phase === "failed" || phase === "denied") && (
-          <Button type="button" variant="outline" size="sm" className="ml-auto" onClick={reconnect}>
-            <RefreshCwIcon data-icon="inline-start" />
-            {t("reconnect")}
-          </Button>
-        )}
-      </div>
+      {phase === "blocked" ? (
+        <ScreenBlocked />
+      ) : (
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5" data-testid="screen-state" data-state={phase}>
+          <span className="text-xs text-muted-foreground">{t(phase)}</span>
+          {reason && <span className="font-mono text-xs wrap-anywhere text-muted-foreground">{reason}</span>}
+          {(phase === "closed" || phase === "failed" || phase === "denied") && (
+            <Button type="button" variant="outline" size="sm" className="ml-auto" onClick={reconnect}>
+              <RefreshCwIcon data-icon="inline-start" />
+              {t("reconnect")}
+            </Button>
+          )}
+        </div>
+      )}
       <p className="text-xs text-muted-foreground">{t("client")}</p>
       <ActionErrorAlert result={failure} />
-      <div ref={frame} className="bg-[rgb(40,40,40)]" data-testid="vnc-frame" style={area ? { width: area.width, marginLeft: -area.left, height: Math.min(area.width / ratio, Math.max(area.height, MIN_HEIGHT_PX)) } : { height: 0 }}>
+      <div ref={frame} hidden={phase === "blocked"} className="bg-[rgb(40,40,40)]" data-testid="vnc-frame" style={area ? { width: area.width, marginLeft: -area.left, height: Math.min(area.width / ratio, Math.max(area.height, MIN_HEIGHT_PX)) } : { height: 0 }}>
         <div ref={screen} role="application" aria-label={t("label")} data-testid="vnc-screen" className="size-full" />
       </div>
     </div>

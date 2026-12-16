@@ -9,10 +9,10 @@ const TONE_DOT: Record<VerdictTone, string> = { ok: "bg-emerald-500", neutral: "
 const TONE_TEXT: Record<VerdictTone, string> = { ok: "text-emerald-700 dark:text-emerald-400", neutral: "text-muted-foreground", attention: "text-amber-700 dark:text-amber-400", danger: "text-destructive" }
 
 export function StatusLines({ text }: { text: string }) {
-  return <pre className="max-h-[40vh] overflow-y-auto rounded-lg bg-muted p-3 font-mono text-xs leading-relaxed wrap-anywhere whitespace-pre-wrap">{text}</pre>
+  return <pre className="rounded-lg bg-muted p-3 font-mono text-xs leading-relaxed wrap-anywhere whitespace-pre-wrap">{text}</pre>
 }
 
-export function VerdictTag({ mechanism }: { mechanism: Pick<Mechanism, "verdict" | "reason"> }) {
+function VerdictTag({ mechanism }: { mechanism: Pick<Mechanism, "verdict" | "reason"> }) {
   const t = useTranslations("automation")
   const tone = verdictTone(mechanism)
   return (

@@ -20,3 +20,10 @@ export async function expectHeaderChipsApart(page: Page) {
   expect(tailscale.x >= repo.x + repo.width || tailscale.y >= repo.y + repo.height, "the Tailscale name follows the repository on its line or wraps below it, never over it").toBe(true)
   expect(Math.max(repo.x + repo.width, tailscale.x + tailscale.width), "the repository and the Tailscale name stay inside the title block").toBeLessThanOrEqual(title.x + title.width)
 }
+
+export async function expectReasonUnderActions(page: Page) {
+  const actions = await box(page.getByTestId("project-actions"))
+  const reason = await box(page.getByTestId("disabled-reason"))
+  expect(reason.y, "the reason starts below the action buttons").toBeGreaterThanOrEqual(actions.y + actions.height)
+  expect(Math.abs(reason.x + reason.width - (actions.x + actions.width)), "the reason shares the right edge of the action buttons").toBeLessThan(1)
+}

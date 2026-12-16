@@ -22,7 +22,10 @@ describe("run details", () => {
     expect(text({ code: "systemd_result", args: { result: "success" } })).toBe("Résultat systemd : réussi")
     expect(text({ code: "systemd_result", args: { result: "success" } }, "en")).toBe("systemd result: succeeded")
     expect(text({ code: "backup_run", args: { run: "run-20261006T003006Z", outcome: "complete" } })).toBe("Passage run-20261006T003006Z : complet")
-    expect(text({ code: "scrub", args: { exit: 0, errors: 0, uncorrectable: 0, corrected: 0 } })).toBe("Scrub terminé (code 0) : 0 erreurs détectées, 0 irrécupérables, 0 corrigées")
+    expect(text({ code: "scrub", args: { exit: 0, errors: 0, uncorrectable: 0, corrected: 0 } })).toBe("Scrub terminé (code 0) : 0 erreur détectée, 0 irrécupérable, 0 corrigée")
+    expect(text({ code: "scrub", args: { exit: 0, errors: 1, uncorrectable: 1, corrected: 0 } }, "en")).toBe("Scrub finished (code 0): 1 error detected, 1 uncorrectable, 0 corrected")
+    expect(text({ code: "scrub", args: { exit: 0, errors: 3, uncorrectable: 2, corrected: 1 } }, "en")).toBe("Scrub finished (code 0): 3 errors detected, 2 uncorrectable, 1 corrected")
+    expect(text({ code: "scrub", args: { exit: 0, errors: 3, uncorrectable: 2, corrected: 1 } })).toBe("Scrub terminé (code 0) : 3 erreurs détectées, 2 irrécupérables, 1 corrigée")
     expect(text({ code: "metrics_delivered", args: {} }, "en")).toBe("Metrics collected, delivered and stored in SigNoz")
   })
 

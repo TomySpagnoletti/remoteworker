@@ -3,14 +3,22 @@ set -uo pipefail
 umask 077
 
 STATE=/var/lib/worker-backup
-RUN_DIR=/run/worker-backup
-DUMPS=$RUN_DIR/incus
+RECORDS=$STATE/runs
+PUBLISHED=$STATE/published
+RUN_ROOT=/run/worker-backup
+DUMPS=$RUN_ROOT/incus
 HELPER=/usr/local/lib/worker/worker-backup-helper
 STATUS_LOCK=/run/lock/worker-backup-status.lock
-MAIL_LOCK=/run/lock/worker-backup-mail.lock
 SUMMARY_LOCK=/run/lock/worker-backup-summary.lock
 SUMMARY_WAIT=300
-MAIL_DIR=/var/lib/worker-backup/mail
+REPORT_LOCK=/run/lock/worker-backup-report
+REPORT_WAIT=600
+NOT_QUEUED=2
+SUPERSEDED=5
+ADMIN_COPY_TIMEOUT=60
+ADMIN_OUTPUT_MAX=4096
+CLOSED_KEEP_SECONDS=86400
+NOTIFY=/usr/local/sbin/worker-notify
 LOCK_BUSY=75
 REPORTED=3
 NO=3
@@ -40,122 +48,225 @@ else
   exit 2
 fi
 LOG=$STATE/last-$MODE.log
-RUN_STATUS=$STATE/$MODE.tmp
 helper() { python3 "$HELPER" "$@"; }
 line() { printf '%s %-28s %s\n' "$(date -Is)" "$1" "$2"; }
-mode_lines() { [ ! -f "$STATE/status" ] || awk -v m="$1" '$2 == m || index($2, m ":") == 1' "$STATE/status"; }
+# published/<mode> is the only source of a mode's published status: "owner <record key>" then that record's lines; a run takes it over when it starts, a reporter publishes only the record that owns it, and status is derived from both files
+owner_of() {
+  local first
+  [ -e "$PUBLISHED/$1" ] || return 0
+  IFS= read -r first <"$PUBLISHED/$1" && [[ $first =~ ^owner\ ((run|unit)-[0-9]{8}T[0-9]{6}Z\.[0-9a-f]{8})$ ]] || { echo "worker-backup: $PUBLISHED/$1 holds no valid owner line" >&2; return 1; }
+  printf '%s' "${BASH_REMATCH[1]}"
+}
+write_view() {
+  local m
+  for m in "${MODES[@]}"; do
+    [ ! -e "$PUBLISHED/$m" ] || { owner_of "$m" >/dev/null && tail -n +2 "$PUBLISHED/$m"; } || return 1
+  done >"$STATE/status.new" && mv "$STATE/status.new" "$STATE/status"
+}
+write_owned() { { printf 'owner %s\n' "$2" && cat; } >"$PUBLISHED/$1.new" && sync "$PUBLISHED/$1.new" && mv "$PUBLISHED/$1.new" "$PUBLISHED/$1" && sync "$PUBLISHED" && write_view; }
 publish_status() {
-  local mode=$1 lines=$2 m
+  local mode=$1 key=$2 lines=$3 take=${4-} owner
   (
     flock 8 || exit 1
-    for m in "${MODES[@]}"; do
-      if [ "$m" = "$mode" ]; then
-        cat "$lines"
-      else
-        mode_lines "$m"
-      fi
-    done >"$STATE/status.new" && mv "$STATE/status.new" "$STATE/status" && rm -f "$lines"
+    owner=$(owner_of "$mode") || exit 1
+    [ "$take" = take ] || [ "$owner" = "$key" ] || exit "$SUPERSEDED"
+    mkdir -p "$PUBLISHED" && write_owned "$mode" "$key" <"$lines"
   ) 8>"$STATUS_LOCK"
 }
-failed_steps() { awk -v m="$1" '$3 ~ /^FAILED/ && $2 != m && $2 != m ":mail" { sub("^" m ":", "", $2); if (!seen[$2]++) printf "%s%s", (n++ ? ", " : ""), $2 }'; }
-mail_line() { (flock 8 && line "$1:mail" "$2" >>"$STATE/status") 8>"$STATUS_LOCK"; }
-mails_due() { compgen -G "$MAIL_DIR/$1.*" >/dev/null; }
-mail_due() {
-  local mode=$1 lines=$2 steps tmp
-  steps=$(failed_steps "$mode" <"$lines")
-  mkdir -p "$MAIL_DIR" && tmp=$(mktemp "$MAIL_DIR/.new.XXXXXX") &&
-    { printf 'backup %s FAILED%s\n' "$mode" "${steps:+: $steps}" | cut -c1-200 && cat "$lines"; } >"$tmp" && sync "$tmp" &&
-    mv "$tmp" "$MAIL_DIR/$mode.$(date +%s%N)" && sync "$MAIL_DIR"
-}
-send_report() {
+mail_line() {
+  local mode=$1 key=$2 text=$3 owner
   (
-    local mode=$1 mail code
-    flock 7 || exit 1
-    for mail in "$MAIL_DIR/$mode".*; do
-      [ -e "$mail" ] || continue
-      code=0
-      tail -n +2 "$mail" | /usr/local/sbin/worker-notify "$(head -n 1 "$mail")" || code=$?
-      case $code in
-        0 | 3) ;;
-        4) mail_line "$mode" "FAILED: Resend refused the failure mail, kept by worker-notify (worker-notify failed)" ;;
-        *) mail_line "$mode" "FAILED: worker-notify could not queue the failure mail (exit $code), kept in $mail for the next run or report"; exit 1 ;;
-      esac
-      rm -f "$mail"
-    done
-  ) 7>"$MAIL_LOCK"
+    flock 8 || exit 1
+    owner=$(owner_of "$mode") || exit 1
+    [ "$owner" = "$key" ] || exit 0
+    { tail -n +2 "$PUBLISHED/$mode" && line "$mode:mail" "$text"; } | write_owned "$mode" "$key"
+  ) 8>"$STATUS_LOCK"
 }
+refresh_view() { ( flock 8 || exit 1; write_view ) 8>"$STATUS_LOCK" || { echo "worker-backup: $STATE/status not regenerated from $PUBLISHED" >&2; return 1; }; }
+owns() { local owner; owner=$(owner_of "$1") && [ "$owner" = "$2" ]; }
+failed_steps() { awk -v m="$1" '$3 ~ /^FAILED/ && $2 != m && $2 != m ":mail" { sub("^" m ":", "", $2); if (!seen[$2]++) printf "%s%s", (n++ ? ", " : ""), $2 }'; }
 # every summary publication reads the state files and copies summary.json under this lock, apart from the run lock that the deploy lock also holds
 locked_summary() { ( flock -w "$SUMMARY_WAIT" 6 || { echo "summary lock $SUMMARY_LOCK still held after $SUMMARY_WAIT s" >&2; exit 1; }; "$@" ) 6>"$SUMMARY_LOCK"; }
 publish_summary() { locked_summary record_summary "$@"; }
 record_summary() {
-  local mode=$1 run=$2 rc=$3 committed=$4
-  helper record "$mode" "$run" "$rc" "$committed" "$POOL" "$RUN_DIR" "$STATE/run-$mode.json" &&
+  local mode=$1 run=$2 rc=$3 committed=$4 dir=$5
+  helper record "$mode" "$run" "$rc" "$committed" "$POOL" "$dir" "$STATE/run-$mode.json" &&
     { [ "$committed" = 0 ] || { cp "$STATE/run-$mode.json" "$STATE/committed-$mode.json.new" && mv "$STATE/committed-$mode.json.new" "$STATE/committed-$mode.json"; }; } &&
     push_summary
 }
 push_summary() {
   helper report "$STATE" "$SUMMARY" &&
-    timeout -k 5 60 incus --project default exec admin -- sh -c 'set -e; install -d -m 0750 -o root -g adminui "$1"; t=$(mktemp "$1/.summary.XXXXXX"); cat >"$t"; chown root:adminui "$t"; chmod 0640 "$t"; mv "$t" "$1/summary.json"' _ "$ADMIN_SUMMARY_DIR" <"$SUMMARY"
+    timeout -k 5 "$ADMIN_COPY_TIMEOUT" incus --project default exec admin -- sh -c 'set -e; install -d -m 0750 -o root -g adminui "$1"; t=$(mktemp "$1/.summary.XXXXXX"); cat >"$t"; chown root:adminui "$t"; chmod 0640 "$t"; mv "$t" "$1/summary.json"' _ "$ADMIN_SUMMARY_DIR" <"$SUMMARY" 2>&1 | head -c "$ADMIN_OUTPUT_MAX"
 }
-report_failure() {
-  local mode=$1 lines=$STATE/$1.tmp run committed=0 reason
-  shift
-  if [ -f "$lines" ]; then
-    reason=$(helper fail "$RUN_DIR/failures" "$mode" "$@") || reason="$* (message not recorded)"
-    run=$(awk 'NR == 1 {print $NF}' "$lines")
-    [ ! -s "$RUN_DIR/manifest-id" ] || committed=1
-    publish_summary "$mode" "$run" 1 "$committed" || line "$mode:summary" "FAILED: summary of $run not published to admin:$ADMIN_SUMMARY_DIR/summary.json" >>"$lines"
-  else
-    reason=$(helper render "$@") || reason="$* (message not rendered)"
-    lines=$(mktemp "$STATE/$mode.report.XXXXXX") && mode_lines "$mode" >"$lines" || return 1
+# a record is complete once id exists and open while lines exists; its run's working files are read only by that record's reporter
+record_dir() { printf '%s/%s/%s' "$RECORDS" "$1" "$2"; }
+run_dir() { printf '%s/%s.%s' "$RUN_ROOT" "$1" "$2"; }
+record_key() {
+  local suffix
+  if [ "$2" = - ]; then suffix=$(head -c 4 /dev/urandom | od -An -tx1 | tr -d ' \n'); else suffix=$(printf '%s' "$2" | sha256sum | cut -c1-8); fi
+  printf '%s.%s' "$1" "$suffix"
+}
+new_record() {
+  local mode=$1 key=$2 invocation=$3 run=$4 kind=$5 dir
+  dir=$(record_dir "$mode" "$key")
+  mkdir -p "$RECORDS/$mode" && mkdir "$dir" && cat >"$dir/lines" && printf '%s %s %s %s\n' "$invocation" "$run" "$kind" "$(mail_id "$mode" "$key")" >"$dir/id.new" && sync "$dir/lines" "$dir/id.new"
+}
+complete_record() { mv "$(record_dir "$1" "$2")/id.new" "$(record_dir "$1" "$2")/id" && sync "$(record_dir "$1" "$2")" "$RECORDS/$1"; }
+open_records() { local d; for d in "$RECORDS/$1"/*; do [ ! -f "$d/id" ] || [ ! -f "$d/lines" ] || basename "$d"; done; }
+record_of() { local d invocation; for d in "$RECORDS/$1"/*; do [ -f "$d/id" ] && read -r invocation _ <"$d/id" && [ "$invocation" = "$2" ] && { basename "$d"; return 0; }; done; return 1; }
+close_record() { rm -f "$(record_dir "$1" "$2")/lines" "$(record_dir "$1" "$2")/final" "$(record_dir "$1" "$2")/handed" "$(record_dir "$1" "$2")/log" && rm -rf "$(run_dir "$1" "$2")"; }
+# a closed or incomplete record outlives by far any failure unit that may still look it up (TimeoutStartSec of worker-backup-failed@.service, checked by worker-backup-helper-test)
+prune_records() {
+  local d now
+  now=$(date +%s)
+  for d in "$RECORDS/$1"/*; do
+    [ -d "$d" ] && { [ ! -f "$d/id" ] || [ ! -f "$d/lines" ]; } && [ $((now - $(stat -c %Y "$d"))) -gt "$CLOSED_KEEP_SECONDS" ] && rm -rf -- "$d"
+  done
+  return 0
+}
+mail_id() { local stamp=${2#*-}; printf '%s-%s' "${stamp%%.*}" "$(printf '%s %s' "$1" "$2" | sha256sum | cut -c1-12)"; }
+keep_log() { [ ! -f "$STATE/last-$1.log" ] || cp "$STATE/last-$1.log" "$STATE/last-$1.failed.log"; }
+# worker-notify --id queues a mail id once: a replay of a record before its handed marker sends no second mail
+report_once() {
+  local mode=$1 key=$2 dir rdir run kind mail label text steps committed=0 code published
+  shift 2
+  dir=$(record_dir "$mode" "$key") rdir=$(run_dir "$mode" "$key")
+  mail_code=
+  read -r _ run kind mail <"$dir/id" || return "$NOT_QUEUED"
+  label=$run
+  [ "$kind" != unit ] || label=$key
+  if [ ! -f "$dir/final" ]; then
+    if [ "$kind" = unit ]; then : >"$dir/final.new"; else cp "$dir/lines" "$dir/final.new"; fi || return "$NOT_QUEUED"
+    if [ $# -gt 0 ]; then
+      text=$(helper fail "$rdir/failures" "$mode" "$@") || text="$* (message not recorded)"
+      if [ "$kind" = unit ]; then
+        text="$text, log in journalctl -u worker-backup@$mode"
+      else
+        [ ! -s "$rdir/manifest-id" ] || committed=1
+        if owns "$mode" "$key"; then
+          publish_summary "$mode" "$run" 1 "$committed" "$rdir" || line "$mode:summary" "FAILED: summary of $run not published to admin:$ADMIN_SUMMARY_DIR/summary.json" >>"$dir/final.new"
+        fi
+        if [ -f "$dir/log" ]; then
+          if keep_log "$mode"; then
+            text="$text, log kept in $STATE/last-$mode.failed.log"
+          else
+            line "$mode" "FAILED: log not kept in $STATE/last-$mode.failed.log" >>"$dir/final.new"
+            text="$text, log in journalctl -u worker-backup@$mode"
+          fi
+        else
+          text="$text, log in journalctl -u worker-backup@$mode"
+        fi
+      fi
+      line "$mode" "FAILED: $text" >>"$dir/final.new" || return "$NOT_QUEUED"
+    fi
+    sync "$dir/final.new" && mv "$dir/final.new" "$dir/final" || return "$NOT_QUEUED"
   fi
-  [ ! -f "$STATE/last-$mode.log" ] || cp "$STATE/last-$mode.log" "$STATE/last-$mode.failed.log" || return 1
-  line "$mode" "FAILED: $reason, log kept in $STATE/last-$mode.failed.log" >>"$lines" && mail_due "$mode" "$lines" && publish_status "$mode" "$lines" || return 1
-  send_report "$mode"
+  if [ -f "$dir/handed" ]; then
+    code=$(cat "$dir/handed")
+  else
+    steps=$(failed_steps "$mode" <"$dir/final")
+    code=0
+    "$NOTIFY" --id "$mail" "$(printf 'backup %s FAILED%s' "$mode" "${steps:+: $steps}" | cut -c1-200)" <"$dir/final" >/dev/null || code=$?
+    mail_code=$code
+    case $code in
+      0 | 3 | 4) printf '%s\n' "$code" >"$dir/handed.new" && sync "$dir/handed.new" && mv "$dir/handed.new" "$dir/handed" && sync "$dir" || return 1 ;;
+      *)
+        [ "$kind" = unit ] || ! publish_status "$mode" "$key" "$dir/final" || mail_line "$mode" "$key" "FAILED: worker-notify could not queue the failure mail of $label (exit $code), retried by the next report"
+        return "$NOT_QUEUED" ;;
+    esac
+  fi
+  mail_code=$code
+  published=0
+  [ "$kind" = unit ] || { publish_status "$mode" "$key" "$dir/final"; published=$?; }
+  case $published in
+    0) [ "$code" != 4 ] || [ "$kind" = unit ] || mail_line "$mode" "$key" "FAILED: failure mail of $label refused at hand-over or already out of attempts, kept in worker-notify failed (worker-notify failed)" || return 1 ;;
+    "$SUPERSEDED") ;;
+    *) return 1 ;;
+  esac
+  close_record "$mode" "$key" || return 1
+  return "$published"
 }
+# every reporter of a mode holds this lock for the whole report
+report_lock() { exec 5>"$REPORT_LOCK-$1.lock" && flock -w "$REPORT_WAIT" 5 || { echo "report lock $REPORT_LOCK-$1.lock still held after $REPORT_WAIT s" >&2; return 1; }; }
 
 if [ -z "$MODE" ]; then
   locked_summary push_summary
   exit
 fi
 if [ $# -eq 2 ]; then
-  report_failure "$MODE" unit_failed "mode=$MODE"
-  exit
+  failed=${MONITOR_INVOCATION_ID-}
+  report_lock "$MODE" || exit 1
+  code=0
+  if [ -n "$failed" ] && key=$(record_of "$MODE" "$failed"); then
+    [ ! -f "$(record_dir "$MODE" "$key")/lines" ] || { report_once "$MODE" "$key" unit_failed "mode=$MODE"; code=$?; }
+  else
+    key=$(record_key "unit-$(date -u +%Y%m%dT%H%M%SZ)" "${failed:--}")
+    new_record "$MODE" "$key" "${failed:--}" - unit </dev/null && complete_record "$MODE" "$key" || exit 1
+    report_once "$MODE" "$key" unit_failed "mode=$MODE"
+    code=$?
+  fi
+  if ! refresh_view; then
+    case $code in 0 | "$SUPERSEDED") code=1 ;; esac
+  fi
+  [ "$code" != "$SUPERSEDED" ] || exit 0
+  exit "$code"
 fi
 
 mkdir -p "$STATE" || exit 1
 exec 9>/run/lock/worker-refresh.lock
 flock -n 9 || { echo "lock /run/lock/worker-refresh.lock held by worker-refresh or worker-backup, retry later" >&2; exit "$LOCK_BUSY"; }
+RUN=run-$(date -u +%Y%m%dT%H%M%SZ)
+KEY=$(record_key "$RUN" "${INVOCATION_ID:--}")
+RUN_DIR=$(run_dir "$MODE" "$KEY")
+RUN_STATUS=$(record_dir "$MODE" "$KEY")/lines
+line "$MODE" "started, $RUN" | new_record "$MODE" "$KEY" "${INVOCATION_ID:--}" "$RUN" run || { echo "record $(record_dir "$MODE" "$KEY") not created" >&2; exit 1; }
+publish_status "$MODE" "$KEY" "$RUN_STATUS" take || { echo "status of $MODE not taken over by $KEY" >&2; exit 1; }
+complete_record "$MODE" "$KEY" || { echo "record $(record_dir "$MODE" "$KEY") not completed" >&2; exit 1; }
 previous=()
 for m in "${MODES[@]}"; do
-  if [ -f "$STATE/$m.tmp" ]; then
-    run=$(awk 'NR == 1 {print $NF}' "$STATE/$m.tmp")
-    if report_failure "$m" never_finished "run=$run"; then
-      previous+=("$m $run never finished, reported by mail, log $STATE/last-$m.failed.log")
-    else
-      previous+=("$m $run never finished, report failed, log $STATE/last-$m.failed.log")
-    fi
-  elif mails_due "$m"; then
-    if send_report "$m"; then
-      previous+=("$m failure mail of the last run handed to worker-notify late")
-    else
-      previous+=("$m failure mail of the last run still not queued")
-    fi
-  fi
+  report_lock "$m" || exit 1
+  mapfile -t dead < <(open_records "$m")
+  for key in "${dead[@]}"; do
+    [ "$m.$key" != "$MODE.$KEY" ] && [ -f "$(record_dir "$m" "$key")/lines" ] || continue
+    read -r _ run kind _ <"$(record_dir "$m" "$key")/id"
+    what="never finished"
+    [ "$run" != - ] || { run=$key what="unit failure"; }
+    before=
+    [ ! -f "$(record_dir "$m" "$key")/final" ] || before=final
+    [ ! -f "$(record_dir "$m" "$key")/handed" ] || before=handed
+    if [ "$kind" = unit ]; then report_once "$m" "$key" unit_failed "mode=$m"; else report_once "$m" "$key" never_finished "run=$run"; fi
+    published=$?
+    [ "$published" != "$NOT_QUEUED" ] || { echo "$m $run $what, its failure mail could not be queued: stopped, $key left for the next report" >&2; exit 1; }
+    case $mail_code:$before in
+      4:*) told="its failure mail refused at hand-over or already out of attempts, kept in worker-notify failed (worker-notify failed)" ;;
+      *:handed) told="its mail handed earlier" ;;
+      *:final) told="its failure mail handed to worker-notify late" ;;
+      *) told="reported by mail" ;;
+    esac
+    case $published:$kind in
+      *:unit | 0:*) fate= ;;
+      "$SUPERSEDED":*) fate=", its status superseded by a later run" ;;
+      *) fate=", its status left to the next published report" ;;
+    esac
+    [ "$published:$before" != 0:handed ] || fate=", its status published late"
+    previous+=("$m $run $what, $told$fate")
+  done
+  prune_records "$m"
+  exec 5>&-
 done
+for p in "${previous[@]}"; do line "$MODE:previous" "$p"; done >>"$RUN_STATUS" || exit 1
+refresh_view || exit 1
 
 rc=0
 step=start
 committed=0
 signalled=0
-RUN=run-$(date -u +%Y%m%dT%H%M%SZ)
 ITEMS=$RUN_DIR/items
 snapshot=
 failure=()
 stored=
 verified=0
 note() { line "$1" "$2" >>"$RUN_STATUS"; }
-# a command's stderr kept for the failure diagnostic of its step, and still written to the run log
 noted() {
   local code=0
   "$@" 2>"$RUN_DIR/stderr" || code=$?
@@ -163,7 +274,6 @@ noted() {
   return "$code"
 }
 stderr_tail() { tail -n 3 "$RUN_DIR/stderr" | tr -s '\n' ' ' | sed 's/ *$//' | cut -c1-300; }
-# fail <step> <code> [key=value...] [-- diagnostic]: the code and its arguments go to summary.json, the English text to the status line
 fail() {
   local target=$1 text
   shift
@@ -177,9 +287,10 @@ finish() {
   if [ "$committed" = 1 ]; then
     date +%s >"$STATE/last-success-$MODE.new" && mv "$STATE/last-success-$MODE.new" "$STATE/last-success-$MODE" || fail "$MODE" last_success_not_recorded "run=$RUN" "file=$STATE/last-success-$MODE"
   fi
-  publish_summary "$MODE" "$RUN" "$rc" "$committed" || fail "$MODE:summary" summary_not_published "run=$RUN" "path=$ADMIN_SUMMARY_DIR/summary.json" "log=$LOG"
+  publish_summary "$MODE" "$RUN" "$rc" "$committed" "$RUN_DIR" || fail "$MODE:summary" summary_not_published "run=$RUN" "path=$ADMIN_SUMMARY_DIR/summary.json" "log=$LOG"
   [ "$signalled" = 0 ] || exit 1
-  rm -rf "$RUN_DIR"
+  [ "$MODE" != nightly ] || rm -rf "$DUMPS"
+  report_lock "$MODE" || exit 1
   if [ "$rc" -eq 0 ]; then
     note "$MODE" "COMPLETE, $RUN"
   elif [ "$committed" = 1 ]; then
@@ -187,10 +298,13 @@ finish() {
   else
     note "$MODE" "FAILED, $RUN not committed or not verified, see $LOG"
   fi
-  [ "$rc" -eq 0 ] || mail_due "$MODE" "$RUN_STATUS" || exit 1
-  publish_status "$MODE" "$RUN_STATUS" || exit 1
-  [ "$rc" -ne 0 ] || exit 0
-  send_report "$MODE" && exit "$REPORTED"
+  if [ "$rc" -eq 0 ]; then
+    publish_status "$MODE" "$KEY" "$RUN_STATUS"
+    case $? in 0 | "$SUPERSEDED") close_record "$MODE" "$KEY" || exit 1 ;; *) exit 1 ;; esac
+    exit 0
+  fi
+  report_once "$MODE" "$KEY"
+  case $? in 0 | "$SUPERSEDED") exit "$REPORTED" ;; esac
   exit 1
 }
 interrupted() {
@@ -367,7 +481,7 @@ export_item() {
 nightly() {
   begin "$MODE:incus-db"
   local diagnostic
-  if mkdir -p "$DUMPS" && noted incus admin sql local .dump >"$DUMPS/local.sql" && noted incus admin sql global .dump >"$DUMPS/global.sql" && noted incus admin init --dump >"$DUMPS/preseed.yaml"; then
+  if rm -rf "$DUMPS" && mkdir -p "$DUMPS" && noted incus admin sql local .dump >"$DUMPS/local.sql" && noted incus admin sql global .dump >"$DUMPS/global.sql" && noted incus admin init --dump >"$DUMPS/preseed.yaml"; then
     if backup "$MODE:incus-db" "$DUMPS"; then
       printf 'incus-db\t%s\t%s\n' "$snapshot" "$stored" >>"$ITEMS"
     else
@@ -407,8 +521,8 @@ weekly() {
     return
   fi
   printf '%s\n' "$targets" >"$RUN_DIR/targets"
-  while read -r kind project name; do
-    export_item "$kind" "$project" "$name"
+  while IFS=$'\t' read -r kind project name; do
+    if [ "$kind" = refused ]; then fail "$MODE:$name" name_refused; else export_item "$kind" "$project" "$name"; fi
   done <<<"$targets"
   commit
   check_structure
@@ -426,12 +540,12 @@ check_structure() {
   local diagnostic
   if noted restic check; then
     note "$MODE:check" "ok, repository structure"
-    helper integrity "$INTEGRITY" structure ok structure_checked >/dev/null
+    helper integrity "$INTEGRITY" structure ok structure_checked >/dev/null || fail "$MODE:check" integrity_not_recorded "file=$INTEGRITY"
     verified=$((verified + 1))
   else
     diagnostic=$(stderr_tail)
     fail "$MODE:check" structure_check_failed "log=$LOG" ${diagnostic:+-- "$diagnostic"}
-    helper integrity "$INTEGRITY" structure failed structure_check_failed "log=$LOG" ${diagnostic:+-- "$diagnostic"} >/dev/null
+    helper integrity "$INTEGRITY" structure failed structure_check_failed "log=$LOG" ${diagnostic:+-- "$diagnostic"} >/dev/null || fail "$MODE:check" integrity_not_recorded "file=$INTEGRITY"
   fi
 }
 
@@ -440,23 +554,23 @@ restore_probe() {
   begin "$MODE:restore"
   if ! manifest=$(restic snapshots --json --tag nightly,manifest | helper previous run-99991231T235959Z) || [ -z "$manifest" ]; then
     fail "$MODE:restore" restore_no_manifest
-    helper integrity "$INTEGRITY" restore failed restore_no_manifest >/dev/null
+    helper integrity "$INTEGRITY" restore failed restore_no_manifest >/dev/null || fail "$MODE:restore" integrity_not_recorded "file=$INTEGRITY"
     return
   fi
   if files=$(restic dump "$manifest" /manifest.json | python3 -c 'import json, sys; print(json.load(sys.stdin)["files"]["snapshot"])') &&
     restic dump "$files" "$RESTORE_PROBE" >"$RUN_DIR/restored" && cmp -s "$RUN_DIR/restored" "$RESTORE_PROBE"; then
     note "$MODE:restore" "ok, $RESTORE_PROBE restored from nightly snapshot ${files:0:8}, identical to the live file"
-    helper integrity "$INTEGRITY" restore ok restore_identical "probe=$RESTORE_PROBE" "snapshot=${files:0:8}" >/dev/null
+    helper integrity "$INTEGRITY" restore ok restore_identical "probe=$RESTORE_PROBE" "snapshot=${files:0:8}" >/dev/null || fail "$MODE:restore" integrity_not_recorded "file=$INTEGRITY"
     verified=$((verified + 1))
   else
     fail "$MODE:restore" restore_mismatch "probe=$RESTORE_PROBE" "manifest=${manifest:0:8}"
-    helper integrity "$INTEGRITY" restore failed restore_mismatch "probe=$RESTORE_PROBE" "manifest=${manifest:0:8}" >/dev/null
+    helper integrity "$INTEGRITY" restore failed restore_mismatch "probe=$RESTORE_PROBE" "manifest=${manifest:0:8}" >/dev/null || fail "$MODE:restore" integrity_not_recorded "file=$INTEGRITY"
   fi
 }
 
 hash_failed() {
   fail "$MODE:remote-hash" "$@"
-  helper integrity "$INTEGRITY" remote_hash failed "$@" >/dev/null
+  helper integrity "$INTEGRITY" remote_hash failed "$@" >/dev/null || fail "$MODE:remote-hash" integrity_not_recorded "file=$INTEGRITY"
 }
 
 remote_hash() {
@@ -481,14 +595,11 @@ remote_hash() {
   esac
 }
 
-exec >"$LOG" 2>&1 </dev/null
-line "$MODE" "started, $RUN" >"$RUN_STATUS" || exit 1
-for p in "${previous[@]}"; do
-  line "$MODE:previous" "$p" >>"$RUN_STATUS"
-done
+exec >"$LOG" 2>&1 </dev/null || { echo "log $LOG not opened" >&2; exit 1; }
+: >"$(record_dir "$MODE" "$KEY")/log" && sync "$(record_dir "$MODE" "$KEY")/log" "$(record_dir "$MODE" "$KEY")" || exit 1
 trap finish EXIT
 trap interrupted TERM INT HUP
-rm -rf "$RUN_DIR" && mkdir -p "$RUN_DIR" && : >"$ITEMS" || { fail "$MODE" run_dir_not_created "dir=$RUN_DIR"; exit 1; }
+mkdir -p "$RUN_DIR" && : >"$ITEMS" || { fail "$MODE" run_dir_not_created "dir=$RUN_DIR"; exit 1; }
 begin "$MODE:unlock"
 restic unlock || fail "$MODE:unlock" unlock_failed
 "$MODE"

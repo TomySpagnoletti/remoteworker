@@ -27,7 +27,7 @@ has() { grep -Eq -- "$1" "$2"; }
 lacks() { ! grep -Eq -- "$1" "$2"; }
 mails() { grep -c '^SUBJECT ' $F/notify.log; }
 wd() { /usr/local/sbin/net-watchdog --simulate $D "$@"; }
-back() { awk -F= -v s="$1" 'BEGIN { OFS = "=" } $1 ~ /^(failing_since|last_failing|bounced_at|reloaded_at)$/ && $2 != "" { $2 -= s } { print }' $D/state >$D/state.t && mv $D/state.t $D/state; }
+back() { local dir=${2:-$D}; awk -F= -v s="$1" 'BEGIN { OFS = "=" } $1 ~ /^(failing_since|last_failing|bounced_at|reloaded_at)$/ && $2 != "" { $2 -= s } { print }' $dir/state >$dir/state.t && mv $dir/state.t $dir/state; }
 fresh() { rm -rf $D; : >$F/notify.log; echo 0 >$F/notify.exit; }
 
 install -d -m 700 /etc/worker $F
@@ -173,6 +173,27 @@ mv $D/outage.saved $D/outage.log
 wd $UP
 ok [ "$(mails)" -eq 1 ]
 ok [ ! -e $D/state ]
+
+echo "== real mode: a missing command is logged with its code, only a timeout brings the link back up"
+R=/var/lib/net-watchdog
+rm -rf $R $F/bin
+install -d $F/bin
+printf '%s\n' '#!/bin/sh' 'printf 000' >$F/bin/curl
+printf '%s\n' '#!/bin/sh' 'exit 1' >$F/bin/ping
+printf '%s\n' '#!/bin/sh' 'exit 0' >$F/bin/ip
+printf '%s\n' '#!/bin/sh' 'exit 127' >$F/bin/ifdown
+printf '%s\n' '#!/bin/sh' '[ -e /root/fake/ifup.hang ] || exit 0' 'rm /root/fake/ifup.hang' 'exec sleep 70' >$F/bin/ifup
+chmod 755 $F/bin/*
+PATH=$F/bin:$PATH /usr/local/sbin/net-watchdog
+back 1200 $R
+touch $F/ifup.hang
+PATH=$F/bin:$PATH /usr/local/sbin/net-watchdog
+ok has "exit 127: ifdown --force eth9" $R/actions.log
+ok [ -z "$(grep -A1 'exit 127: ifdown --force eth9' $R/actions.log | grep 'command killed')" ]
+ok has "exit 124: ifup --force eth9" $R/actions.log
+ok [ "$(grep -c 'command killed after' $R/actions.log)" -eq 1 ]
+ok [ ! -e $F/ifup.hang ]
+rm -rf $R $F/bin
 
 echo "passed $passed, failed $failed"
 [ "$failed" -eq 0 ] || { cat $D/actions.log $F/notify.log 2>/dev/null; exit 1; }

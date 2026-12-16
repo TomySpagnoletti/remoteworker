@@ -1,0 +1,1 @@
+{"capabilities": {"devices": {"create": {"reusable": false, "ephemeral": false, "preauthorized": true, "tags": ["tag:worker"]}}}, "expirySeconds": 180}

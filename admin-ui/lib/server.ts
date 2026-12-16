@@ -5,7 +5,8 @@ import { connectIncus } from "@/lib/incus"
 import type { HttpChannel } from "@/lib/bounded-request"
 import { checkGithubToken, GITHUB_API, githubChannel, type TokenReport } from "@/lib/github"
 import { GITHUB_WEB } from "@/lib/github-links"
-import { deleteWorkerDevice, TAILSCALE_API, tailnetHostnames, tailscaleChannel, type TailscaleApi } from "@/lib/tailscale"
+import { createWorkerAuthKey, deleteAuthKey, deleteWorkerDevice, TAILSCALE_API, tailnetHostnames, tailscaleChannel, type TailscaleApi } from "@/lib/tailscale"
+import type { AuthKeys } from "@/lib/worker/pipelines"
 import { otlpChannel, sendDeletionEvent, type DeletionEvent } from "@/lib/telemetry"
 import { built } from "@/lib/built"
 import { TAILSCALE_HOSTNAME_KEY } from "@/lib/worker/commands"
@@ -30,6 +31,8 @@ function tailscaleApi(): TailscaleApi {
 export function deleteTailscaleNode(nodeId: string): Promise<void> {
   return deleteWorkerDevice(tailscaleApi(), nodeId)
 }
+
+export const workerAuthKeys: AuthKeys = { create: () => createWorkerAuthKey(tailscaleApi()), remove: (id) => deleteAuthKey(tailscaleApi(), id) }
 
 export async function takenHostnames(instances: IncusInstance[], domain: string): Promise<{ hostnames: string[] } | { error: string }> {
   try {

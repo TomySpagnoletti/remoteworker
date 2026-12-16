@@ -31,6 +31,11 @@ def builder_filters(dashboard):
     return [spec.get("filter", {}).get("expression", "") for spec in ns["queries"](dashboard, ns["builder"])]
 
 
+def scope_prefix(spec, agent):
+    context = ("resource.", "resource.") if spec.get("signal") == "logs" else ("", "")
+    return f"{context[0]}host.name IN $project AND {context[1]}service.name LIKE 'project:%:{agent}'"
+
+
 class Dashboards(unittest.TestCase):
     def test_uniform_titles_and_tags(self):
         titles = [name for _, name, _, _ in ns["DASHBOARDS"]]
@@ -44,10 +49,11 @@ class Dashboards(unittest.TestCase):
             dashboard = adapted(repo_path)
             self.assertEqual([v["spec"]["name"] for v in dashboard["spec"]["variables"]], ["project"])
             self.assertEqual(dashboard["spec"]["variables"][0]["spec"]["plugin"]["spec"]["name"], "host.name")
-            filters = builder_filters(dashboard)
-            self.assertTrue(filters, repo_path)
-            for expression in filters:
-                self.assertTrue(expression.startswith(f"host.name IN $project AND service.name LIKE 'project:%:{agent}'"), expression)
+            specs = list(ns["queries"](dashboard, ns["builder"]))
+            self.assertTrue(specs, repo_path)
+            for spec in specs:
+                expression = spec["filter"]["expression"]
+                self.assertTrue(expression.startswith(scope_prefix(spec, agent)), expression)
                 self.assertNotIn("$service_name", expression)
                 self.assertEqual(expression.count("("), expression.count(")"), expression)
             self.assertNotIn("$service_name", json.dumps(dashboard))
@@ -76,13 +82,59 @@ class Dashboards(unittest.TestCase):
             dashboard = adapted(repo_path)
             inner = [q["spec"] for c in ns["queries"](dashboard, lambda n: n.get("kind") == "signoz/CompositeQuery") for q in c["queries"] if q.get("type") == "builder_query"]
             self.assertTrue(inner, repo_path)
+            agent = "claude" if repo_path.startswith("claude") else "codex"
             for spec in inner:
-                self.assertTrue(spec["filter"]["expression"].startswith("host.name IN $project AND service.name LIKE 'project:%:"), spec["filter"])
+                self.assertTrue(spec["filter"]["expression"].startswith(scope_prefix(spec, agent)), spec["filter"])
 
-    def test_codex_keeps_upstream_conditions(self):
+    def test_codex_keeps_upstream_conditions_bound_to_attributes(self):
         filters = builder_filters(adapted("codex/codex-dashboard.json"))
-        for condition in ("model EXISTS", "tool_name EXISTS", "duration_ms EXISTS", "user.email  EXISTS"):
+        for condition in ("attribute.model EXISTS", "attribute.tool_name EXISTS", "attribute.duration_ms EXISTS", "attribute.user.email EXISTS"):
             self.assertTrue(any(f"({condition})" in f for f in filters), condition)
+
+    def test_every_agent_log_key_has_an_explicit_context(self):
+        contexts = ("resource.", "attribute.", "body ")
+        for repo_path in ("claude-code/claude-code-dashboard.json", "codex/codex-dashboard.json"):
+            upstream, dashboard = fetch(repo_path), adapted(repo_path)
+            specs = [spec for spec in ns["queries"](dashboard, ns["builder"]) if spec.get("signal") == "logs"]
+            self.assertTrue(specs, repo_path)
+            for spec in specs:
+                for condition in re.split(r" AND (?![^(]*\))", spec["filter"]["expression"].replace("(", "").replace(")", "")):
+                    self.assertTrue(condition.startswith(contexts), (repo_path, condition))
+                for field in (spec.get("groupBy") or []) + (spec.get("selectFields") or []):
+                    self.assertEqual(field["fieldContext"], "attribute", (repo_path, field))
+                for aggregation in spec.get("aggregations") or []:
+                    argument = re.match(r"^\w+\((.*)\)$", aggregation["expression"]).group(1)
+                    self.assertTrue(argument == "" or argument.startswith("attribute."), (repo_path, aggregation))
+            self.assertEqual(len(list(ns["queries"](upstream, ns["builder"]))), len(list(ns["queries"](dashboard, ns["builder"]))), repo_path)
+
+    def test_log_key_binding_changes_only_the_context(self):
+        self.assertEqual(ns["log_condition"]("model EXISTS"), "attribute.model EXISTS")
+        self.assertEqual(ns["log_condition"]("user.email  EXISTS"), "attribute.user.email EXISTS")
+        self.assertEqual(ns["log_condition"]("body = 'claude_code.api_request'"), "body = 'claude_code.api_request'")
+        self.assertEqual(ns["log_condition"](""), "")
+        self.assertEqual(ns["log_aggregation"]("count()"), "count()")
+        self.assertEqual(ns["log_aggregation"]("sum(output_token_count)"), "sum(attribute.output_token_count)")
+        self.assertEqual(ns["log_aggregation"]("count_distinct(conversation.id,)"), "count_distinct(attribute.conversation.id,)")
+        self.assertEqual(ns["log_aggregation"]("P95(duration_ms)"), "P95(attribute.duration_ms)")
+
+    def test_unknown_upstream_log_forms_stop_the_import(self):
+        for condition in ("model = 'x'", "a EXISTS AND b EXISTS", "has(body, 'x')", "resource.x EXISTS", "attribute.y EXISTS", "body.z EXISTS", "log.w EXISTS"):
+            with self.assertRaises(SystemExit, msg=condition):
+                ns["log_condition"](condition)
+        for expression in ("sum(a) / count()", "count_distinct(a, b)", "rate(sum(a))", "sum(attribute.y)", "count_distinct(resource.x)"):
+            with self.assertRaises(SystemExit, msg=expression):
+                ns["log_aggregation"](expression)
+        dashboard = {"spec": {"variables": [], "panels": {"p": {"spec": {"queries": [{"spec": {"plugin": {"kind": "signoz/BuilderQuery", "spec": {"signal": "logs", "filter": {"expression": "x EXISTS"}, "groupBy": [{"name": "host.name", "fieldContext": "resource"}]}}}}]}}}}}
+        with self.assertRaises(SystemExit):
+            ns["scope_agent"]("codex", "codex.%")(dashboard)
+        dashboard["spec"]["panels"]["p"]["spec"]["queries"][0]["spec"]["plugin"]["spec"]["groupBy"] = [{"name": "host.name"}]
+        with self.assertRaises(SystemExit):
+            ns["scope_agent"]("codex", "codex.%")(dashboard)
+
+    def test_metric_queries_keep_their_unqualified_scope(self):
+        for spec in ns["queries"](adapted("claude-code/claude-code-dashboard.json"), ns["builder"]):
+            if spec.get("signal") == "metrics":
+                self.assertTrue(spec["filter"]["expression"].startswith("host.name IN $project AND service.name LIKE 'project:%:claude'"), spec["filter"])
 
     def test_claude_sql_scope_is_inside_where(self):
         for spec in ns["queries"](adapted("claude-code/claude-code-dashboard.json"), ns["clickhouse"]):

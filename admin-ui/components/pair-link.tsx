@@ -22,7 +22,7 @@ export function PairLink({ link }: { link: string }) {
           <p className="text-xs text-muted-foreground">{t("pairLink")}</p>
           {image && (
             // eslint-disable-next-line @next/next/no-img-element
-            <img src={image} alt={t("pairLinkItem")} width={240} height={240} className="rounded-lg bg-white p-1" data-testid="pair-qr" />
+            <img src={image} alt={t("pairQr")} width={240} height={240} className="rounded-lg bg-white p-1" data-testid="pair-qr" />
           )}
         </div>
         <div className="flex max-w-sm flex-col gap-1 text-xs text-muted-foreground" data-testid="pair-desktop">

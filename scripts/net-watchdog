@@ -99,7 +99,7 @@ act() {
   timeout -k 5 "$ACTION_TIMEOUT" "$@"
   local status=$?
   log "exit $status: $*"
-  if [ "$status" -ge 124 ]; then
+  if [ "$status" -eq 124 ] || [ "$status" -eq 137 ]; then
     log "command killed after ${ACTION_TIMEOUT}s, bringing $IFACE back up"
     timeout -k 5 "$ACTION_TIMEOUT" ip link set "$IFACE" up
     timeout -k 5 "$ACTION_TIMEOUT" ifup --force "$IFACE"

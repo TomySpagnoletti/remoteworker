@@ -36,6 +36,15 @@ describe("forHistory", () => {
     expect(forHistory(login).steps).toEqual([{ id: "login", state: "failed", error: { code: "commandFailed", values: { code: 1, detail: "visit [redacted] then retry" } } }])
   })
 
+  it("redacts login material from every failure of a step error chain, the deepest included", () => {
+    const login = snapshot({
+      kind: "twgLogin",
+      state: "failed",
+      steps: [{ id: "login", state: "failed", error: { code: "commandFailed", values: { code: 1, detail: "enter the code ABCD1234" }, cleanup: { code: "processesNotStopped", values: { message: "enter the code EFGH5678" }, cleanup: { code: "unexpected", values: { message: "enter the code IJKL9012" } } } } }],
+    })
+    expect(forHistory(login).steps[0].error).toEqual({ code: "commandFailed", values: { code: 1, detail: "enter the code [redacted]" }, cleanup: { code: "processesNotStopped", values: { message: "enter the code [redacted]" }, cleanup: { code: "unexpected", values: { message: "enter the code [redacted]" } } } })
+  })
+
   it("redacts a login link cut by the error output bound, never keeping its tail", async () => {
     const { commandFailure } = await import("@/lib/worker/pipelines")
     const stderr = `happier://terminal?key=k&pairingSecret=${"s".repeat(600)} pairing failed`

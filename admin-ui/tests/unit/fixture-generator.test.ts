@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process"
 import { mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -63,5 +64,22 @@ describe("screenshot fixture generator, through the real worker-metrics and work
     expect(mechanism(automation, "project-security-updates")).toMatchObject({ verdict: "failed", details: { instances: [{ instance: "projects/alpha", verdict: "failed" }, { instance: "projects/bravo", verdict: "n/a", reason: "state_unreadable", last_run: null, expected: null }] } })
     expect(mechanism(automation, "metrics")).toMatchObject({ verdict: "failed", last_run: { diagnostic: expect.stringContaining("projects/bravo") } })
     expect(mechanism(run("fresh").automation!, "metrics")).toMatchObject({ verdict: "ok" })
+  })
+})
+
+describe("timer calendars copied by the fixture", () => {
+  const check = (change: string) => {
+    const script = `import importlib.machinery, importlib.util, sys\nspec = importlib.util.spec_from_loader("sample", importlib.machinery.SourceFileLoader("sample", sys.argv[1]))\nsample = importlib.util.module_from_spec(spec)\nspec.loader.exec_module(sample)\n${change}\nsample.check_shipped_timers()\n`
+    return spawnSync("python3", ["-I", "-c", script, join(import.meta.dirname, "../support/fixture/automation-sample.py")], { encoding: "utf8" })
+  }
+
+  it("match the timers shipped in scripts/, the distribution timers excepted", () => {
+    expect(check("")).toMatchObject({ status: 0, stderr: "" })
+  })
+
+  it("refuse a listed timer that scripts/ no longer ships", () => {
+    const renamed = check('sample.HOST_CALENDARS["worker-backup-sunday.timer"] = ("Sun *-*-* 01:00:00", 0)')
+    expect(renamed.status).toBe(1)
+    expect(renamed.stderr).toBe("worker-backup-sunday.timer is not shipped in scripts/ and is not a distribution timer: update the fixture\n")
   })
 })

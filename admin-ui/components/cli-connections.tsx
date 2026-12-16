@@ -13,6 +13,7 @@ import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import type { Cli } from "@/lib/worker/commands"
 import type { CliState } from "@/lib/worker/parse"
+import { errorMessage } from "@/lib/settled"
 
 export type CliRow = { cli: Cli; missing: { keys: string; command: string } | null }
 
@@ -181,7 +182,10 @@ export function CliConnections({ project, repo, rows, busy, refreshKey }: { proj
   const [loaded, setLoaded] = useState<{ key: string; result: CliStatusesResult } | null>(null)
   useEffect(() => {
     let current = true
-    loadCliStatuses(project).then((result) => current && setLoaded({ key: refreshKey, result }))
+    loadCliStatuses(project).then(
+      (result) => current && setLoaded({ key: refreshKey, result }),
+      (error: unknown) => current && setLoaded({ key: refreshKey, result: { ok: false, error: "requestFailed", detail: errorMessage(error) } })
+    )
     return () => {
       current = false
     }

@@ -1,23 +1,24 @@
 import { z } from "zod"
 import { deriveSessionKey, type SessionKey } from "@/lib/auth/session"
+import { SECRET_PATTERNS } from "@/lib/secret-patterns"
 
 const text = z.string().min(1)
+const ARGON2ID = /^\$argon2id\$v=19\$m=\d+,t=\d+,p=\d+\$[A-Za-z0-9+/]+\$[A-Za-z0-9+/]+$/
 
 const schema = z.object({
-  ADMIN_PASSWORD_HASH: z.string().startsWith("$argon2"),
+  ADMIN_PASSWORD_HASH: z.string().regex(ARGON2ID),
   ADMIN_TAILSCALE_LOGIN: text,
   SESSION_SECRET: z.string().min(32),
-  INCUS_URL: z.url(),
+  INCUS_URL: z.string().regex(/^https:\/\/[^/\s]+:\d+$/),
   INCUS_SERVER_NAME: text,
   INCUS_CA: text,
   INCUS_CERT: text,
   INCUS_KEY: text,
   HISTORY_DIR: text,
   OTLP_LOGS_URL: z.url(),
-  TS_AUTHKEY: z.string().regex(/^tskey-auth-[A-Za-z0-9]+-[A-Za-z0-9]+$/),
-  GITHUB_TOKEN: text,
+  GITHUB_TOKEN: z.string().regex(SECRET_PATTERNS.GITHUB_TOKEN),
   TS_OAUTH_CLIENT_ID: text,
-  TS_OAUTH_CLIENT_SECRET: z.string().regex(/^tskey-client-[A-Za-z0-9]+-[A-Za-z0-9]+$/),
+  TS_OAUTH_CLIENT_SECRET: z.string().regex(SECRET_PATTERNS.TS_OAUTH_CLIENT_SECRET),
 })
 
 export type Env = z.infer<typeof schema>

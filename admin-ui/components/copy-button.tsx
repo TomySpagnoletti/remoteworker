@@ -1,26 +1,34 @@
 "use client"
 
-import { CheckIcon, CopyIcon } from "lucide-react"
+import { CheckIcon, CircleAlertIcon, CopyIcon } from "lucide-react"
 import { useTranslations } from "next-intl"
 import { useState } from "react"
 import { Button } from "@/components/ui/button"
 
+const ICONS = { idle: CopyIcon, copied: CheckIcon, failed: CircleAlertIcon } as const
+
 export function CopyButton({ value, item }: { value: string; item: string }) {
   const t = useTranslations("jobs")
-  const [copied, setCopied] = useState(false)
+  const [state, setState] = useState<keyof typeof ICONS>("idle")
+  const Icon = ICONS[state]
   return (
     <Button
       type="button"
       variant="ghost"
       size="icon-sm"
-      aria-label={copied ? t("copied") : t("copy", { item })}
+      data-state={state}
+      aria-label={state === "copied" ? t("copied") : state === "failed" ? t("copyFailed", { item }) : t("copy", { item })}
       onClick={async () => {
-        await navigator.clipboard.writeText(value)
-        setCopied(true)
-        setTimeout(() => setCopied(false), 1500)
+        try {
+          await navigator.clipboard.writeText(value)
+          setState("copied")
+        } catch {
+          setState("failed")
+        }
+        setTimeout(() => setState("idle"), 1500)
       }}
     >
-      {copied ? <CheckIcon /> : <CopyIcon />}
+      <Icon className={state === "failed" ? "text-destructive" : undefined} />
     </Button>
   )
 }

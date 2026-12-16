@@ -34,7 +34,7 @@ export function ProjectScreen({ project, status, vnc, busy }: { project: string;
         {t("screen.nameUnreadable", { message: vnc.message })}
       </p>
     ) : (
-      <p className="text-sm text-muted-foreground" data-testid="screen-unavailable" data-state={vnc.unavailable === "noHost" ? "no-host" : "name-drift"}>
+      <p className="text-sm text-muted-foreground" data-testid="screen-unavailable" data-state={{ noHost: "no-host", nameDrift: "name-drift", tailnetDomainUnreadable: "tailnet-domain-unreadable" }[vnc.unavailable]}>
         {t(`screen.${vnc.unavailable}`)}
       </p>
     )

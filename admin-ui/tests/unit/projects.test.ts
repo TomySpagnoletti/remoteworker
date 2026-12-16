@@ -31,6 +31,7 @@ describe("vncHost", () => {
   it("has no host without a running node or without a project, and names the cause of a failed check", () => {
     expect(vncHost({ name: null, expected })).toEqual({ unavailable: "noHost" })
     expect(vncHost({ error: "tailscale status exited with 1" })).toEqual({ unavailable: "nameUnreadable", message: "tailscale status exited with 1" })
+    expect(vncHost({ tailnetDomainUnreadable: true })).toEqual({ unavailable: "tailnetDomainUnreadable" })
     expect(vncHost(undefined)).toEqual({ unavailable: "noHost" })
   })
 })
@@ -70,14 +71,15 @@ describe("listing", () => {
     expect(await getProject(client(), "t-img-1", TAILNET)).toBeNull()
   })
 
-  it("shows the unreadable tailnet domain as the Tailscale error of every project, without running a command, and keeps listing them", async () => {
+  it("marks every project's Tailscale name as unknown while the tailnet domain is unreadable, without its detail, without running a command, and keeps listing them", async () => {
     const silent = { ...client(), run: async () => { throw new Error("no command expected") } } as unknown as IncusClient
     const tailnet = { error: "tailscale status: tailscaled is not running" }
+    const unknown = { tailnetDomainUnreadable: true }
     expect((await listProjects(silent, tailnet)).map((project) => [project.name, project.tailscale])).toEqual([
-      ["alpha", tailnet],
-      ["beta", tailnet],
+      ["alpha", unknown],
+      ["beta", unknown],
     ])
-    expect((await getProject(silent, "alpha", tailnet))?.tailscale).toEqual(tailnet)
+    expect((await getProject(silent, "alpha", tailnet))?.tailscale).toEqual(unknown)
   })
 
   it("shows the name Tailscale reports next to the one given at creation, never one built from the project name today", async () => {

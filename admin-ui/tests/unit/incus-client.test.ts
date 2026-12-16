@@ -1,4 +1,5 @@
 import { createServer, type Server } from "node:http"
+import type { AddressInfo } from "node:net"
 import { Agent, MockAgent } from "undici"
 import { afterEach, beforeEach, describe, expect, it } from "vitest"
 import { Admission } from "@/lib/bounded-request"
@@ -18,7 +19,7 @@ let client: IncusClient
 beforeEach(() => {
   agent = new MockAgent()
   agent.disableNetConnect()
-  client = new IncusClient(ORIGIN, "projects", { dispatcher: agent, admission: new Admission(8) }, DEADLINE_MS)
+  client = new IncusClient(ORIGIN, "projects", { dispatcher: agent, admission: new Admission(8) }, agent, DEADLINE_MS)
 })
 
 afterEach(async () => {
@@ -286,6 +287,36 @@ describe("IncusClient", () => {
   })
 })
 
+describe("exec streams", () => {
+  it("open their WebSocket upgrades on the stream dispatcher, never on the admitted request pool", async () => {
+    const upgrades: string[] = []
+    const server = createServer()
+    server.on("upgrade", (request, socket) => {
+      upgrades.push(request.url ?? "")
+      socket.destroy()
+    })
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve))
+    const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+    const requests = new MockAgent()
+    requests.disableNetConnect()
+    const streams = new Agent()
+    const admission = new Admission(1)
+    const pool = requests.get(origin)
+    pool.intercept({ path: scopedPath("/1.0/instances/a/exec", "projects"), method: "POST" }).reply(202, { ...async("/1.0/operations/op9"), metadata: { id: "op9", status_code: 103, err: "", metadata: { fds: { control: "c", "0": "i", "1": "o", "2": "e" } } } })
+    pool.intercept({ path: scopedPath("/1.0/operations/op9/wait?timeout=5", "projects"), method: "GET" }).reply(200, sync({ id: "op9", status_code: 400, err: "Timed out waiting for websockets to connect", metadata: null }))
+    try {
+      await expect(new IncusClient(origin, "projects", { dispatcher: requests, admission }, streams, DEADLINE_MS).exec("a", { argv: ["true"] })).rejects.toMatchObject({ message: "cannot open exec stream" })
+      expect(upgrades.map((url) => new URL(url, origin).searchParams.get("secret")).sort()).toEqual(["c", "e", "i", "o"])
+      expect(admission.pending).toBe(0)
+      requests.assertNoPendingInterceptors()
+    } finally {
+      await Promise.all([requests.close(), streams.close()])
+      server.closeAllConnections()
+      await new Promise((resolve) => server.close(resolve))
+    }
+  })
+})
+
 describe("absolute request deadline against a real socket", () => {
   let server: Server
   let origin: string
@@ -309,7 +340,7 @@ describe("absolute request deadline against a real socket", () => {
 
   it("covers a body that never completes and closes its connection", async () => {
     const dispatcher = new Agent({ headersTimeout: 60_000, bodyTimeout: 60_000 })
-    const slow = new IncusClient(origin, "projects", { dispatcher, admission: new Admission(8) }, DEADLINE_MS)
+    const slow = new IncusClient(origin, "projects", { dispatcher, admission: new Admission(8) }, dispatcher, DEADLINE_MS)
     const started = Date.now()
     await expect(slow.getInstance("a")).rejects.toMatchObject({ status: 408 })
     expect(Date.now() - started).toBeLessThan(DEADLINE_MS * 3)

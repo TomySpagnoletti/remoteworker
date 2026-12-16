@@ -10,6 +10,7 @@ HELPER_PREFIX=$(sed -n 's/^HELPER_PREFIX=//p' "$purge")
 [ -n "$HELPER_PREFIX" ] || { echo "signoz-purge-test: HELPER_PREFIX not found in $purge" >&2; exit 1; }
 SOCKET=/run/signoz-purge.sock
 LOCK=/run/signoz-purge/lock
+IDLE_POLLS=30
 failures=0
 check() {
   local label=$1
@@ -19,6 +20,8 @@ check() {
 
 work=$(mktemp -d)
 seeded_hosts=()
+unseeded=
+run_from=
 finish() {
   local status=$? pid
   set +e
@@ -26,10 +29,9 @@ finish() {
   # a purge still running would hold the lock and could record a pending entry after the cleanup; jobs -p lists only this shell's live children
   for pid in $(jobs -p); do kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null; done
   wait
-  [ -z "${suffix-}" ] || stop_socket_purges
+  release_pending || status=1
   [ -z "${merges_stopped-}" ] || ch -q "SYSTEM START MERGES $merges_stopped"
-  [ ${#seeded_hosts[@]} -eq 0 ] || unseed || { echo "signoz-purge-test: seeded rows of ${seeded_hosts[*]} still present" >&2; status=1; }
-  [ -z "${suffix-}" ] || rm -f "$PENDING"/t-*-"$suffix" "$PENDING"/t-*-"$suffix"-x
+  [ -n "$unseeded" ] || [ ${#seeded_hosts[@]} -eq 0 ] || unseed || { echo "signoz-purge-test: seeded rows of ${seeded_hosts[*]} still present" >&2; status=1; }
   rm -rf "$work"
   exit "$status"
 }
@@ -113,12 +115,40 @@ late_span() {
   ch -q "INSERT INTO signoz_traces.tag_attributes_v2 (unix_milli, tag_key, tag_type, tag_data_type, string_value, number_value) VALUES (toUnixTimestamp(now()) * 1000, 'prompt', 'tag', 'string', 'late prompt of $host', NULL), (toUnixTimestamp(now()) * 1000, 'name', 'spanfield', 'string', 'late span of $host', NULL)"
 }
 late_span_gone() { [ "$(ch -q "SELECT (SELECT count() FROM signoz_traces.signoz_index_v3 WHERE trace_id = '$(trace_of "$1")') + (SELECT count() FROM signoz_traces.tag_attributes_v2 WHERE string_value IN ('late prompt of $1', 'late span of $1'))")" = 0 ]; }
-# purges requested through the socket run in their own signoz-purge@ units, outside this shell: stopped by unit, systemctl stop waiting until each is down
-socket_purges() { pgrep -f "signoz-purge project t-[a-z]+-$suffix(-x)?\$" | xargs -r ps -o unit= -p | grep '^signoz-purge@' | sort -u; }
+# purges requested through the socket run in their own signoz-purge@ units, outside this shell: each unit is named by the journal record of its request line, stopped by that name, systemctl stop waiting until it is down
+socket_units() {
+  local from=$1 journal units
+  shift
+  journal=$(journalctl -t signoz-purge --since "@$((from / 1000000))" -q -o json) || { echo "signoz-purge-test: journal of the socket purges unreadable" >&2; return 1; }
+  units=$(jq -r --argjson from "$from" 'select((.__REALTIME_TIMESTAMP | tonumber) >= $from and (.MESSAGE | IN($ARGS.positional[] | "request " + .))) | ._SYSTEMD_UNIT' --args "$@" <<<"$journal") || { echo "signoz-purge-test: journal of the socket purges unparsable" >&2; return 1; }
+  [ -z "$units" ] || sort -u <<<"$units"
+}
+active_units() { [ $# -eq 0 ] || systemctl list-units --plain --no-legend --state=active,activating,deactivating "$@"; }
 stop_socket_purges() {
-  local unit
-  for unit in $(socket_purges); do systemctl stop "$unit"; done
-  [ -z "$(socket_purges)" ]
+  local units unit active
+  units=$(socket_units "$@") || return 1
+  for unit in $units; do systemctl stop "$unit" || return 1; done
+  active=$(active_units $units) || return 1
+  [ -z "$active" ]
+}
+purge_units_idle() {
+  local active
+  for _ in $(seq "$IDLE_POLLS"); do
+    active=$(systemctl list-units --plain --no-legend --state=active,activating,deactivating 'signoz-purge@*') || return 1
+    [ -n "$active" ] || return 0
+    sleep 2
+  done
+  echo "signoz-purge-test: purge units still active after $((IDLE_POLLS * 2)) s: $active" >&2
+  return 1
+}
+# a pending entry is removed only once no socket purge can still write it: a unit may run before its request line reaches the journal
+release_pending() {
+  local host
+  if [ -n "$run_from" ] && ! { stop_socket_purges "$run_from" "${seeded_hosts[@]}" && purge_units_idle; }; then
+    echo "signoz-purge-test: cleanup failed: the socket purge units of this run are not proven stopped, pending entries of ${seeded_hosts[*]} kept in $PENDING" >&2
+    return 1
+  fi
+  for host in "${seeded_hosts[@]}"; do rm -f -- "$PENDING/$host"; done
 }
 pending_of() { cat "$PENDING/$1" 2>/dev/null; }
 meter() { ch -q "INSERT INTO signoz_meter.samples (temporality, metric_name, description, unit, type, is_monotonic, labels, fingerprint, unix_milli, value) VALUES ('Delta', 'signoz.meter.log.count', '', '1', 'Sum', true, '{\"host.name\":\"$1\",\"service.name\":\"project:$1\"}', $(fingerprint_of "meter-$1-$2"), $2 * 1000, 1)"; }
@@ -217,6 +247,7 @@ shared_kept() { [ "$(ch -q "SELECT (SELECT toUInt8(count() > 0) FROM signoz_logs
 unlocked() { flock -n "$LOCK" true; }
 
 suffix=$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')
+run_from=$(date +%s%6N)
 target=t-purge-$suffix
 shared=signoz-purge-test-shared-$suffix
 neighbour=$target-x
@@ -440,14 +471,16 @@ check "adminui purges a project through the socket" answers "\"$socketed\\n\"" 0
 flock "$LOCK" sleep 60 &
 holder=$!
 rm -f "$PENDING/$socketed"
+held_from=$(date +%s%6N)
 send adminui "\"$socketed\\n\"" >/dev/null &
-for _ in $(seq 100); do [ -n "$(socket_purges)" ] && break; sleep 0.1; done
-running=$(socket_purges)
+running=
+for _ in $(seq 100); do running=$(socket_units "$held_from" "$socketed"); [ -n "$running" ] && break; sleep 0.1; done
+was_active=$(active_units $running)
 stopped=0
-stop_socket_purges || stopped=$?
+stop_socket_purges "$held_from" "$socketed" || stopped=$?
 kill "$holder"
 wait
-check "a socket purge still running is stopped by the cleanup, unit down, nothing recorded after it" bash -c '[ -n "$1" ] && [ "$2" = 0 ] && [ -z "$(systemctl list-units --plain --no-legend --state=active,activating,deactivating "$1")" ] && [ ! -e "$3" ]' _ "$running" "$stopped" "$PENDING/$socketed"
+check "a socket purge still running is stopped by the cleanup, unit down, nothing recorded after it" bash -c '[ "$(wc -l <<<"$1")" = 1 ] && [ -n "$1" ] && [ -n "$2" ] && [ "$3" = 0 ] && [ -z "$(systemctl list-units --plain --no-legend --state=active,activating,deactivating "$1")" ] && [ ! -e "$4" ]' _ "$running" "$was_active" "$stopped" "$PENDING/$socketed"
 check "the socket purge erased the project" gone "$socketed"
 check "the socket refuses a reserved name" answers '"admin\n"' 2
 check "the socket refuses an invalid name" answers '"a;b\n"' 2
@@ -486,7 +519,12 @@ check "neighbour collector series removed with its project" [ "$(collector_count
 check "a tag value no remaining host reports is removed with the last one" shared_kept 0
 purged_at=$(pending_of "$kept")
 check "a project purge records its late re-purge" [ -n "$purged_at" ]
-check "an entry waits until SigNoz has flushed its meter past the deletion" sh -c 'flushed=$(/usr/local/sbin/signoz-sql -q "SELECT max(unix_milli) FROM signoz_meter.samples" </dev/null) && [ "$flushed" -le $(($4 * 1000)) ] || exit 0; "$1" late "$2" >/dev/null && [ "$(cat "$3/$2")" = "$4" ]' _ "$purge" "$kept" "$PENDING" "$purged_at"
+flushed=$(ch -q "SELECT max(unix_milli) FROM signoz_meter.samples")
+if [ "$flushed" -le $((purged_at * 1000)) ]; then
+  check "an entry waits until SigNoz has flushed its meter past the deletion" sh -c '"$1" late "$2" >/dev/null && [ "$(cat "$3/$2")" = "$4" ]' _ "$purge" "$kept" "$PENDING" "$purged_at"
+else
+  echo "skip an entry waits until SigNoz has flushed its meter past the deletion: this SigNoz already flushed its meter after the deletion"
+fi
 # the entry's own time is used and the test never writes an entry itself
 late_case() {
   meter "$kept" $((purged_at - 600))
@@ -541,7 +579,7 @@ check "a host seeded in two partitions of logs_v2 for the cleanup case" [ "$(ch 
 check "test cleanup removes what the purge keeps on purpose (collector series of the other Incus project)" unseed
 check "test cleanup rewrites every partition it deleted from: the two-partition host is gone from the disk" [ "$(on_disk "$split")" = 0 ]
 check "test cleanup leaves no deleted-row mask in the active parts of the tables the purge handles" unmasked "$work/target"
-seeded_hosts=()
+unseeded=1
 
 [ "$failures" = 0 ] || { echo "signoz-purge-test: $failures failures" >&2; exit 1; }
 echo "signoz-purge-test: all checks passed"

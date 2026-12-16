@@ -37,7 +37,7 @@ APT_PINS=/etc/apt/preferences.d
 REPOSITORY_FIELDS=(repo_name repo_key repo_key_url repo_fingerprint repo_uri repo_suite repo_component repo_packages repo_track repo_family)
 APT_REPOSITORIES=(
   "pgdg|postgresql|https://www.postgresql.org/media/keys/ACCC4CF8.asc|B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8|https://apt.postgresql.org/pub/repos/apt|noble-pgdg|main|postgresql-client-$PG_CLIENT_MAJOR|$PG_CLIENT_MAJOR.*|"
-  "redis|redis|https://packages.redis.io/gpg|54318FA4052D1E61A6B6F7BB5F4349D6BF53AA0C|https://packages.redis.io/deb|noble|main|redis-tools|6:8.*|redis redis-sentinel redis-server redis-tools"
+  "redis|redis|https://packages.redis.io/keys/deb|7D18B3118601AE8E7164060C1DAFBC586C45B649|https://packages.redis.io/deb|noble|main|redis-tools|6:8.*|redis redis-sentinel redis-server redis-tools"
   "kitware|kitware|https://apt.kitware.com/keys/kitware-archive-latest.asc|4DBEBE3EEC96E7B8C6EC5BE99E92FDC6C5B9BA75|https://apt.kitware.com/ubuntu|noble|main|cmake cmake-data|4.*|cmake cmake-data cmake-curses-gui cmake-qt-gui cmake-doc"
   "mysql|mysql|https://repo.mysql.com/RPM-GPG-KEY-mysql-2025|BCA43417C3B485DD128EC6D4B7B3B788A8D3785C|https://repo.mysql.com/apt/ubuntu|noble|mysql-8.4-lts|mysql-client|8.4.*|mysql-client mysql-server mysql-common mysql-community-client mysql-community-client-core mysql-community-client-plugins mysql-community-server mysql-community-server-core mysql-community-server-debug mysql-community-test mysql-community-test-debug mysql-testsuite mysql-router mysql-router-community mysql-shell"
 )
@@ -57,6 +57,8 @@ VERSIONS=/var/lib/worker-tools/versions.json
 PRODUCT_VERSION=/usr/local/lib/worker/VERSION
 CLI_PATH=/usr/local/sbin/worker
 ALIAS_PATH=/usr/local/sbin/rw
+ADMIN_FNM_DIR=/usr/local/lib/fnm
+ADMIN_NODE_DIR=/opt/fnm
 FETCH_BUDGET=1500
 NOTICE=worker-notice:
 RELEASES=(
@@ -284,7 +286,9 @@ export HOME=$home PATH=$home/@NODE_DEFAULT_BIN@:/usr/local/bin:/usr/bin:/bin
 export TRACE_TO_LANGFUSE=true LANGFUSE_CODEX_PUBLIC_KEY=@LANGFUSE_CLIENT_KEY@ LANGFUSE_CODEX_SECRET_KEY=@LANGFUSE_CLIENT_KEY@ LANGFUSE_CODEX_BASE_URL=http://127.0.0.1:14319 LANGFUSE_CODEX_TAGS=codex LANGFUSE_CODEX_FAIL_ON_ERROR=true LANGFUSE_CODEX_DEBUG=true
 cd / || fail "cannot enter /"
 errors=$(printf '%s' "$payload" | node "$tracer" 2>&1 >/dev/null) && exit 0
-fail "tracer failed: $(grep -m1 'fatal' <<<"$errors" | tail -c 500)"
+status=$?
+cause=$(grep -m1 'fatal' <<<"$errors") || cause=$(tr '\n' ' ' <<<"$errors")
+fail "tracer failed with exit code $status: ${cause:0:500}"
 EOF
       ;;
     /usr/local/bin/agent-vnc)
@@ -303,7 +307,7 @@ EOF
       cat <<'EOF'
 case $- in *i*) ;; *) return ;; esac
 if [ -n "${SSH_CONNECTION-}" ] && [ "$PWD" = "$HOME" ]; then
-  if read -r worker_repo </etc/worker/repo 2>/dev/null && [ -d "$worker_repo" ]; then
+  if read -r worker_repo 2>/dev/null </etc/worker/repo && [ -d "$worker_repo" ]; then
     cd "$worker_repo"
   else
     echo "worker: /etc/worker/repo missing or not naming a directory, staying in ~" >&2
@@ -508,7 +512,7 @@ idle_for() {
 }
 
 as_dev() {
-  sudo --preserve-env=HAPPIER_GITHUB_TOKEN,GH_TOKEN -H -u "$DEV" bash -c 'cd "$HOME"; . "$HOME/.bashrc"; set -euo pipefail; eval "$1"; shift; "$@" </dev/null' _ "$(declare -p NODE_MAJOR NODE_DEFAULT_BIN NOTICE FETCH_BUDGET FETCH_OPTS M365_CONFIG TWG_INSTALLER TWG_BINARY BUN_SIGNING_KEY; declare -f notice fetch retry release_verified node_runtime npm_tools codex_install agent_clis bun_update twg_update uv_update deno_update rust_update playwright_deps relay_profile plugins codex_hooks_loaded)" "$@"
+  sudo -H -u "$DEV" bash -c 'IFS= read -r HAPPIER_GITHUB_TOKEN && IFS= read -r GH_TOKEN || exit 1; for v in HAPPIER_GITHUB_TOKEN GH_TOKEN; do if [ -n "${!v}" ]; then export "$v"; else unset "$v"; fi; done; cd "$HOME"; . "$HOME/.bashrc"; set -euo pipefail; eval "$1"; shift; "$@" </dev/null' _ "$(declare -p NODE_MAJOR NODE_DEFAULT_BIN NOTICE FETCH_BUDGET FETCH_OPTS M365_CONFIG TWG_INSTALLER TWG_BINARY BUN_SIGNING_KEY; declare -f notice fetch retry release_verified node_runtime npm_tools codex_install agent_clis bun_update twg_update uv_update deno_update rust_update playwright_deps relay_profile plugins codex_hooks_loaded)" "$@" < <(printf '%s\n' "${HAPPIER_GITHUB_TOKEN-}" "${GH_TOKEN-}")
 }
 
 node_runtime() {
@@ -636,7 +640,6 @@ rust_update() (
   [ "$(command -v rustc) $(command -v cargo)" = "$HOME/.cargo/bin/rustc $HOME/.cargo/bin/cargo" ] && [ "$(rustup --version 2>/dev/null | awk 'NR == 1 {print $2}') $(rustc --version | awk '{print $2}') $(cargo --version | awk '{print $2}')" = "$rustup_version $rust_version $rust_version" ] || { echo "rust: rustup $rustup_version, rustc and cargo $rust_version not reachable from ~/.cargo/bin" >&2; exit 1; }
 )
 
-# the Happier relay is reached through the tailnet domain: its profile follows the URL worker update receives
 relay_profile() {
   local url=$1 settings=$HOME/.happier/settings.json server
   current() { jq -r --arg n "$server" '.servers[$n] | [.serverUrl, .webappUrl] | join(" ")' "$settings"; }
@@ -647,7 +650,6 @@ relay_profile() {
   echo "$NOTICE Happier relay profile $server moved to $url"
 }
 
-# system packages of the three Playwright engines only: each project installs the browsers of its own Playwright version
 playwright_deps() (
   local dir
   dir=$(mktemp -d) || exit 1
@@ -956,22 +958,24 @@ retry() {
   return 1
 }
 
+fetch_parsed() { local body; body=$(fetch --max-time 60 "$1") || return 1; printf '%s' "$body" | python3 -c "$2"; }
+
 latest_release() {
   local source=$1
   case $source in
     github:*)
       [ -n "${GITHUB_TOKEN-}" ] || { echo "no GitHub token (GITHUB_TOKEN)"; return 1; }
-      fetch --max-time 60 "https://api.github.com/repos/${source#github:}/releases/latest" | python3 -c 'import json, sys; print(json.load(sys.stdin)["tag_name"])' ;;
+      fetch_parsed "https://api.github.com/repos/${source#github:}/releases/latest" 'import json, sys; print(json.load(sys.stdin)["tag_name"])' ;;
     npm:*)
-      fetch --max-time 60 "https://registry.npmjs.org/${source#npm:}/latest" | python3 -c 'import json, sys; print(json.load(sys.stdin)["version"])' ;;
+      fetch_parsed "https://registry.npmjs.org/${source#npm:}/latest" 'import json, sys; print(json.load(sys.stdin)["version"])' ;;
     go:*)
-      fetch --max-time 60 "${source#go:}" | python3 -c 'import json, sys; print(next(r["version"] for r in json.load(sys.stdin) if r["stable"]))' ;;
+      fetch_parsed "${source#go:}" 'import json, sys; print(next(r["version"] for r in json.load(sys.stdin) if r["stable"]))' ;;
     composer:*)
-      fetch --max-time 60 "${source#composer:}" | python3 -c 'import json, sys; print(json.load(sys.stdin)["stable"][0]["version"])' ;;
+      fetch_parsed "${source#composer:}" 'import json, sys; print(json.load(sys.stdin)["stable"][0]["version"])' ;;
     rustup:*)
-      fetch --max-time 60 "${source#rustup:}" | python3 -c 'import sys, tomllib; print(tomllib.loads(sys.stdin.read())["version"])' ;;
+      fetch_parsed "${source#rustup:}" 'import sys, tomllib; print(tomllib.loads(sys.stdin.read())["version"])' ;;
     rust:*)
-      fetch --max-time 60 "${source#rust:}" | python3 -c 'import sys, tomllib; print(tomllib.loads(sys.stdin.read())["pkg"]["rust"]["version"].split()[0])' ;;
+      fetch_parsed "${source#rust:}" 'import sys, tomllib; print(tomllib.loads(sys.stdin.read())["pkg"]["rust"]["version"].split()[0])' ;;
     installer:*)
       local version
       version=$(fetch --max-time 60 "${source#installer:}" | sed -n 's/^DEFAULT_VERSION="\(.*\)"$/\1/p') || return 1
@@ -984,15 +988,15 @@ release_names() { local entry; for entry in "${RELEASES[@]}"; do echo "${entry%%
 release_patterns() { local entry; for entry in "${RELEASES[@]}"; do echo "${entry##*|}"; done; }
 
 releases() {
-  local entry name source pattern tag pairs=()
+  local entry name source pattern out tag pairs=()
   [ -z "${GITHUB_TOKEN-}" ] || [[ $GITHUB_TOKEN =~ $GITHUB_TOKEN_PATTERN ]] || die "GITHUB_TOKEN is not a GitHub fine-grained token (github_pat_…)"
   for entry in "${RELEASES[@]}"; do
     name=${entry%%|*} source=${entry#*|} pattern=${entry##*|}
     source=${source%%|*}
-    if tag=$(latest_release "$source" 2>&1) && [[ $tag =~ $pattern ]]; then
+    if out=$(latest_release "$source" 2>&1) && tag=${out##*$'\n'} && [[ $tag =~ $pattern ]]; then
       pairs+=("$name" "$tag")
     else
-      echo "worker: release $name not resolved: $(tail -1 <<<"$tag")" >&2
+      echo "worker: release $name not resolved: ${out##*$'\n'}" >&2
       pairs+=("$name" "")
     fi
   done
@@ -1002,7 +1006,6 @@ releases() {
 skipped() { notice "SKIPPED $1: $2"; }
 resolved() { [ -n "${RELEASE[$1]}" ] || { skipped "$1" "release not resolved by worker releases"; return 1; }; }
 
-# worker update project and agents read a third line, the URL of the Happier relay (HAPPIER_PUBLIC_SERVER_URL written into admin by worker-secret sync-site)
 read_releases() {
   local input=() manifest names=() values=() i lines=2 expected="the manifest of worker releases then the GitHub token (empty line: none)"
   [ "${1-}" != relay ] || { lines=3 expected="$expected then the URL of the Happier relay"; }
@@ -1337,7 +1340,7 @@ update_agents() {
 }
 
 update_admin() {
-  local fnm=/usr/local/lib/fnm/fnm current versions v
+  local fnm=$ADMIN_FNM_DIR/fnm current versions v
   read_releases
   take_lock
   cli_alias
@@ -1347,8 +1350,8 @@ update_admin() {
   vendor_quiet
   tmp=$(mktemp -d)
   trap 'rm -rf "$tmp"' EXIT
-  fnm_fetch /usr/local/lib/fnm root
-  export FNM_DIR=/opt/fnm
+  fnm_fetch "$ADMIN_FNM_DIR" root
+  export FNM_DIR=$ADMIN_NODE_DIR
   "$fnm" install "$NODE_MAJOR"
   "$fnm" default "$NODE_MAJOR"
   current=$("$fnm" exec --using=default node -v)
@@ -1367,16 +1370,20 @@ browser_on() {
   sudo -u "$DEV" sh -c 'umask 077 && mkdir -p "${1%/*}" && { [ -s "$1" ] || tr -dc A-Za-z0-9 </dev/urandom | head -c 8 >"$1"; } && grep -qxE "[A-Za-z0-9]{8}" "$1"' _ "$VNC_PASSWORD" || die "$VNC_PASSWORD does not hold an 8-character VNC password"
   browser_units
   vnc_publish
-  user_systemctl enable --now --quiet "${BROWSER_UNITS[@]}"
+  user_systemctl enable --now --quiet "${BROWSER_UNITS[@]}" || { browser_down; die "${BROWSER_UNITS[*]} did not start: turned off again, HTTPS $VNC_PORT unpublished"; }
   devtools_up
   echo "agent browser on"
 }
 
-browser_off() {
-  take_lock
+browser_down() {
   user_systemctl disable --now --quiet "${BROWSER_UNITS[@]}"
   [ "$(browser_state)" = "$(browser_all disabled)" ] || die "${BROWSER_UNITS[*]} still enabled"
   vnc_unpublish
+}
+
+browser_off() {
+  take_lock
+  browser_down
   echo "agent browser off"
 }
 

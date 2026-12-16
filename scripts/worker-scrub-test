@@ -31,8 +31,9 @@ echo "== healthy pool: ok, no mail"
 ok [ $? -eq 0 ]
 ok [ "$(result)" = "True 0 0" ]
 ok [ ! -e "$work/mails" ]
+cp "$work/state/last.log" "$work/last.log.healthy"
 
-echo "== maintenance lock held: scrub skipped, explicit failure"
+echo "== maintenance lock held: scrub skipped, explicit failure, log of the last scrub kept and not mailed"
 flock "$work/lock" sleep 5 &
 sleep 1
 "$work/worker-scrub" 2>"$work/err" >/dev/null
@@ -40,6 +41,9 @@ ok [ $? -eq 1 ]
 ok has "held by worker-refresh or worker-backup" "$work/err"
 ok has "^SUBJECT scrub of $work/mnt FAILED: .*held by worker-refresh or worker-backup" "$work/mails"
 ok [ "$(result)" = "True 0 0" ]
+ok cmp -s "$work/state/last.log" "$work/last.log.healthy"
+ok [ -s "$work/state/last.log" ]
+ok [ -z "$(grep _errors: "$work/mails")" ]
 wait
 rm "$work/mails"
 
@@ -54,6 +58,18 @@ ok [ "$(result | cut -d' ' -f1)" = False ]
 ok [ "$(result | cut -d' ' -f2)" -ge 1 ]
 ok has "^SUBJECT scrub of $work/mnt FAILED: scrub exited [0-9]+, [1-9][0-9]* errors detected \(csum_errors [0-9]+\), [0-9]+ uncorrectable, 0 corrected" "$work/mails"
 ok has "csum_errors: [1-9]" "$work/mails"
+rm "$work/mails"
+
+echo "== result impossible to write: failure that names the cause, result and temporary files untouched"
+mv "$work/state/last.json" "$work/last.json.saved"
+mkdir "$work/state/last.json"
+"$work/worker-scrub" >/dev/null 2>&1
+ok [ $? -eq 1 ]
+ok has "^SUBJECT scrub of $work/mnt FAILED: scrub exited [0-9]+, result not recorded \(IsADirectoryError: .*\), $work/state/last.json unchanged$" "$work/mails"
+ok [ -z "$(ls -A "$work/state/last.json")" ]
+ok [ -z "$(ls -A "$work/state" | grep '^\.last\.')" ]
+rmdir "$work/state/last.json"
+mv "$work/last.json.saved" "$work/state/last.json"
 
 echo "== pool not mounted: explicit failure"
 umount "$work/mnt"

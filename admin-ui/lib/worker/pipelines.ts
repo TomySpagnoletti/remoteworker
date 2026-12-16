@@ -67,10 +67,13 @@ import {
   waitTailscaled,
 } from "@/lib/worker/commands"
 import type { ReleasesResolver } from "@/lib/worker/releases"
+import { AuthKeyNotDeleted, type AuthKey } from "@/lib/tailscale"
 import { agentRefusal, type AgentActivity, parseAgentActivity, parseWorkerExitCodes, type WorkerExitCodes, parseClaudeAuthMethod, parseRemoteControlState, type RemoteControlState } from "@/lib/worker/parse"
 import { gwsConsent, happierLink, happierLinkSecrets, happierLinkServer, loginUrl, loopbackRedirect, m365DeviceLogin, parseCliStatus, parseDeviceCode, parseHostKey, parseTailscaleNode, parseTailscaleStatus, stripAnsi, tailscaleProfileSaved, twgDeviceLogin, vercelDeviceLogin, withoutQrCode } from "@/lib/worker/parse"
 
-export type ProvisionSecrets = { tsAuthKey: string; githubToken: string }
+export type AuthKeys = { create: () => Promise<AuthKey>; remove: (id: string) => Promise<void> }
+
+export type ProvisionSecrets = { githubToken: string; authKeys: AuthKeys }
 
 export type ProvisionConfig = { image: string; tailnetDomain: string; hostname?: string; secrets?: ProvisionSecrets }
 
@@ -90,16 +93,25 @@ function jobRun(client: IncusClient, name: string, context: StepContext, command
   return client.run(name, inJobSlice(jobSlice(context.jobId), command), { ...options, signal: context.signal })
 }
 
-async function stopJobProcesses(client: IncusClient, name: string, jobId: string): Promise<void> {
+async function stopJobProcesses(client: IncusClient, name: string, jobId: string): Promise<StepError | null> {
   let exitCode: number
   try {
-    if ((await client.getInstance(name))?.status !== "Running") return
+    if ((await client.getInstance(name))?.status !== "Running") return null
     exitCode = (await client.run(name, stopJobSlice(jobSlice(jobId)), { deadline: { ms: SLICE_STOP_DEADLINE_MS, label: "stop of the job processes" } })).exitCode
   } catch (error) {
-    if (error instanceof IncusError && error.status === 404) return
-    throw new StepError("processesNotStopped", { message: error instanceof Error ? error.message : String(error) })
+    if (error instanceof IncusError && error.status === 404) return null
+    return new StepError("processesNotStopped", { message: error instanceof Error ? error.message : String(error) })
   }
-  if (exitCode !== 0) throw new StepError("sliceNotStopped", { code: exitCode })
+  return exitCode === 0 ? null : new StepError("sliceNotStopped", { code: exitCode })
+}
+
+function asStepError(error: unknown): StepError {
+  return error instanceof StepError ? error : new StepError("unexpected", { message: error instanceof Error ? error.message : String(error) })
+}
+
+function withCleanup(error: unknown, cleanup: StepError): StepError {
+  const failure = asStepError(error)
+  return new StepError(failure.code, failure.values, failure.cleanup ? withCleanup(failure.cleanup, cleanup) : cleanup)
 }
 
 function contained(client: IncusClient, name: string, steps: StepDefinition[]): StepDefinition[] {
@@ -109,8 +121,8 @@ function contained(client: IncusClient, name: string, steps: StepDefinition[]): 
       try {
         return await step.run(context)
       } catch (error) {
-        await stopJobProcesses(client, name, context.jobId)
-        throw error
+        const cleanup = await stopJobProcesses(client, name, context.jobId)
+        throw cleanup ? withCleanup(error, cleanup) : error
       }
     },
   }))
@@ -146,15 +158,15 @@ export function provisionSteps(client: IncusClient, name: string, repo: string, 
 
 function provisionStepList(client: IncusClient, name: string, repo: string, config: ProvisionConfig): StepDefinition[] {
   let fresh = false
-  const secretFor = (context: StepContext, key: keyof ProvisionSecrets, variable: string): string => {
-    if (!fresh || !config.secrets) throw new StepError("notFresh", { name: variable })
-    return context.secret(config.secrets[key])
+  const freshSecrets = (refusal: StepError): ProvisionSecrets => {
+    if (!fresh || !config.secrets) throw refusal
+    return config.secrets
   }
   return [
     {
       id: "create",
       run: async (context) => {
-        if (config.secrets) for (const secret of Object.values(config.secrets)) context.secret(secret)
+        if (config.secrets) context.secret(config.secrets.githubToken)
         if (await client.getInstance(name)) return
         if (!config.hostname) throw new StepError("instanceMissing")
         await client.createFromImage(name, config.image, PROJECT_PROFILES, { [REPO_CONFIG_KEY]: repo, [TAILSCALE_HOSTNAME_KEY]: config.hostname }, { signal: context.signal })
@@ -183,17 +195,26 @@ function provisionStepList(client: IncusClient, name: string, repo: string, conf
       needs: ["waitTailscaled"],
       run: async (context) => {
         const instance = await requireInstance(client, name)
-        if ((await settledTailscale(client, name, context)).backendState !== "Running") await mustSucceed(client, name, context, tailscaleUp(tailscaleHostnameOf(instance)), `${secretFor(context, "tsAuthKey", "TS_AUTHKEY")}\n`)
-        const stdout = await tailscaleStatusOutput(client, name, context)
-        const { backendState, dnsName } = parseTailscaleStatus(stdout)
-        const node = parseTailscaleNode(stdout)
-        if (node === null) throw new StepError("unexpected", { message: `tailscale up left the container ${backendState}` })
-        const recorded = instance.config[TAILSCALE_NODE_KEY]
-        if (recorded === undefined) await client.setConfig(name, { [TAILSCALE_NODE_KEY]: node })
-        else if (recorded !== node) throw new StepError("tailscaleNodeChanged", { recorded, node })
-        if (!dnsName) throw new StepError("tailscaleNameMissing")
-        const expected = expectedTailscaleName(instance, config.tailnetDomain)
-        if (dnsName !== expected) throw new StepError("tailscaleNameDrift", { name: dnsName, expected })
+        let notDeleted: StepError | null = null
+        if ((await settledTailscale(client, name, context)).backendState !== "Running") {
+          const { authKeys } = freshSecrets(new StepError("authKeyNotFresh"))
+          notDeleted = await withAuthKey(authKeys, context, (key) => mustSucceed(client, name, context, tailscaleUp(tailscaleHostnameOf(instance)), `${key}\n`))
+        }
+        try {
+          const stdout = await tailscaleStatusOutput(client, name, context)
+          const { backendState, dnsName } = parseTailscaleStatus(stdout)
+          const node = parseTailscaleNode(stdout)
+          if (node === null) throw new StepError("unexpected", { message: `tailscale up left the container ${backendState}` })
+          const recorded = instance.config[TAILSCALE_NODE_KEY]
+          if (recorded === undefined) await client.setConfig(name, { [TAILSCALE_NODE_KEY]: node })
+          else if (recorded !== node) throw new StepError("tailscaleNodeChanged", { recorded, node })
+          if (!dnsName) throw new StepError("tailscaleNameMissing")
+          const expected = expectedTailscaleName(instance, config.tailnetDomain)
+          if (dnsName !== expected) throw new StepError("tailscaleNameDrift", { name: dnsName, expected })
+        } catch (error) {
+          throw notDeleted ? withCleanup(error, notDeleted) : error
+        }
+        if (notDeleted) throw notDeleted
       },
     },
     {
@@ -212,7 +233,7 @@ function provisionStepList(client: IncusClient, name: string, repo: string, conf
       id: "github",
       needs: ["start"],
       run: async (context) => {
-        if ((await probe(client, name, context, ghAuthStatus, "GitHub login check")).exitCode !== 0) await mustSucceed(client, name, context, ghAuthLogin, `${secretFor(context, "githubToken", "GITHUB_TOKEN")}\n`)
+        if ((await probe(client, name, context, ghAuthStatus, "GitHub login check")).exitCode !== 0) await mustSucceed(client, name, context, ghAuthLogin, `${freshSecrets(new StepError("notFresh", { name: "GITHUB_TOKEN" })).githubToken}\n`)
         await mustSucceed(client, name, context, ghSetupGit)
       },
     },
@@ -243,6 +264,31 @@ function provisionStepList(client: IncusClient, name: string, repo: string, conf
       },
     },
   ]
+}
+
+async function withAuthKey(authKeys: AuthKeys, context: StepContext, join: (key: string) => Promise<unknown>): Promise<StepError | null> {
+  let created: AuthKey
+  try {
+    created = await authKeys.create()
+  } catch (error) {
+    throw error instanceof AuthKeyNotDeleted ? new StepError("tailscaleKeyNotDeleted", { key: error.id, message: error.message }) : error
+  }
+  const { id, key } = created
+  context.secret(key)
+  let joinFailure: { error: unknown } | null = null
+  try {
+    await join(key)
+  } catch (error) {
+    joinFailure = { error }
+  }
+  let notDeleted: StepError | null = null
+  try {
+    await authKeys.remove(id)
+  } catch (error) {
+    notDeleted = new StepError("tailscaleKeyNotDeleted", { key: id, message: error instanceof Error ? error.message : String(error) })
+  }
+  if (joinFailure === null) return notDeleted
+  throw notDeleted ? withCleanup(joinFailure.error, notDeleted) : joinFailure.error
 }
 
 async function tailscaleStatusOutput(client: IncusClient, name: string, context: StepContext): Promise<string> {
@@ -728,13 +774,14 @@ async function runWorker(client: IncusClient, name: string, context: StepContext
 export type UpdateInputs = { releases: ReleasesResolver; githubToken: string; relay: string }
 
 async function updateWith(client: IncusClient, name: string, context: StepContext, command: ExecCommand, { releases, githubToken, relay }: UpdateInputs): Promise<void> {
+  const token = context.secret(githubToken)
   let manifest: string
   try {
     manifest = await releases()
   } catch (error) {
     throw new StepError("releasesUnresolved", { message: error instanceof Error ? error.message : String(error) })
   }
-  await runWorker(client, name, context, command, `${manifest}${context.secret(githubToken)}\n${relay}\n`)
+  await runWorker(client, name, context, command, `${manifest}${token}\n${relay}\n`)
 }
 
 export function updateAgentsSteps(client: IncusClient, name: string, inputs: UpdateInputs): StepDefinition[] {

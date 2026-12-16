@@ -8,11 +8,12 @@ import type { TailnetDomain } from "@/lib/site"
 import { nextOrder } from "@/lib/worker/order"
 import type { Order } from "@/lib/write-order"
 
-export type TailscaleName = { name: string | null; expected: string } | { error: string }
+export type TailscaleName = { name: string | null; expected: string } | { error: string } | { tailnetDomainUnreadable: true }
 
-export type VncHost = { host: string } | { unavailable: "noHost" | "nameDrift" } | { unavailable: "nameUnreadable"; message: string }
+export type VncHost = { host: string } | { unavailable: "noHost" | "nameDrift" | "tailnetDomainUnreadable" } | { unavailable: "nameUnreadable"; message: string }
 
 export function vncHost(tailscale: TailscaleName | undefined): VncHost {
+  if (tailscale && "tailnetDomainUnreadable" in tailscale) return { unavailable: "tailnetDomainUnreadable" }
   if (tailscale && "error" in tailscale) return { unavailable: "nameUnreadable", message: tailscale.error }
   if (!tailscale || tailscale.name === null) return { unavailable: "noHost" }
   return tailscale.name === tailscale.expected ? { host: tailscale.expected } : { unavailable: "nameDrift" }
@@ -72,7 +73,7 @@ function recentTailscaleName(client: IncusClient, instance: IncusInstance, tailn
 }
 
 async function observe(client: IncusClient, instance: IncusInstance, tailnet: TailnetDomain, recent: boolean): Promise<TailscaleName> {
-  if ("error" in tailnet) return { error: tailnet.error }
+  if ("error" in tailnet) return { tailnetDomainUnreadable: true }
   const tailnetDomain = tailnet.domain
   let expected: string
   try {
@@ -187,10 +188,6 @@ export async function readInstructionsVersion(client: IncusClient, name: string,
   const order = nextOrder()
   const bytes = await client.readFileBytes(name, INSTRUCTION_FILES[agent])
   return { content: bytes?.toString("utf8") ?? null, base: contentBase(bytes), order }
-}
-
-export async function readInstructions(client: IncusClient, name: string, agent: InstructionAgent): Promise<string | null> {
-  return (await readInstructionsVersion(client, name, agent)).content
 }
 
 export type InstructionsWrite = "written" | "changed" | "notRegular" | "lockNotRegular" | "incomplete"

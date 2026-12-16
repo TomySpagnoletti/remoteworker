@@ -1,6 +1,6 @@
 import { join } from "node:path"
 import argon2 from "@node-rs/argon2"
-import { E2E_CLI_CONFIG, E2E_HISTORY_DIR, E2E_PASSWORD, E2E_SESSION_SECRET, E2E_TAILSCALE_LOGIN, E2E_TS_AUTHKEY } from "./e2e"
+import { E2E_CLI_CONFIG, E2E_HISTORY_DIR, E2E_PASSWORD, E2E_SESSION_SECRET, E2E_TAILSCALE_LOGIN } from "./e2e"
 
 export const BROWSER_USE = {
   locale: "fr-FR",
@@ -31,7 +31,6 @@ export function appServer(port: number, env: Record<string, string>) {
       ADMIN_PASSWORD_HASH: argon2.hashSync(E2E_PASSWORD),
       ADMIN_TAILSCALE_LOGIN: E2E_TAILSCALE_LOGIN,
       SESSION_SECRET: E2E_SESSION_SECRET,
-      TS_AUTHKEY: E2E_TS_AUTHKEY,
       GITHUB_TOKEN: "github_pat_E2eInvalidTokenForUpdatesOnly0123456789abcdef",
       TS_OAUTH_CLIENT_ID: "kE2eInvalidCNTRL",
       TS_OAUTH_CLIENT_SECRET: "tskey-client-kE2eInvalidCNTRL-invalid",

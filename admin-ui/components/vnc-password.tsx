@@ -19,7 +19,7 @@ export function VncPassword({ project }: { project: string }) {
         <code className="rounded-md bg-muted px-1.5 py-0.5 font-mono tracking-wider" data-testid="vnc-password">
           {result.password}
         </code>
-        <CopyButton value={result.password} item={t("password")} />
+        <CopyButton value={result.password} item={t("passwordItem")} />
         <Button type="button" variant="ghost" size="sm" onClick={() => setResult(null)}>
           {t("hidePassword")}
         </Button>

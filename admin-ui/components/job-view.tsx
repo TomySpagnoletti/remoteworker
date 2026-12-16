@@ -13,7 +13,8 @@ import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { useOperationsTab } from "@/components/project-tabs"
 import { opensOperations, UNCANCELLABLE_JOBS } from "@/lib/jobs/kinds"
-import type { JobSnapshot, JobState, StepState } from "@/lib/jobs/registry"
+import type { JobError, JobErrorCode, JobSnapshot, JobState, StepState } from "@/lib/jobs/registry"
+import { HAPPIER_PAIRING_SECONDS, LOGIN_TIMEOUT_SECONDS, WORKER_LOCK_WAIT_SECONDS } from "@/lib/worker/commands"
 import { cn } from "@/lib/utils"
 
 const STEP_ICONS: Record<StepState, React.ReactNode> = {
@@ -31,6 +32,38 @@ const JOB_ICONS: Record<JobState, React.ReactNode> = {
   cancelled: <BanIcon aria-hidden className="size-4 text-muted-foreground" />,
 }
 
+const LIMIT_SECONDS: Partial<Record<JobErrorCode, number>> = { inputTimeout: LOGIN_TIMEOUT_SECONDS, redirectTimeout: LOGIN_TIMEOUT_SECONDS, pairingExpired: HAPPIER_PAIRING_SECONDS, updateLocked: WORKER_LOCK_WAIT_SECONDS }
+
+function cleanups(error: JobError): JobError[] {
+  return error.cleanup ? [error.cleanup, ...cleanups(error.cleanup)] : []
+}
+
+export function StepError({ error }: { error: JobError }) {
+  const t = useTranslations("jobs")
+  const tProject = useTranslations("project")
+  const text = (failure: JobError) => {
+    const limit = LIMIT_SECONDS[failure.code]
+    return t(`error.${failure.code}`, { ...(failure.values as Record<string, string>), setupRun: tProject("setupRun"), ...(limit !== undefined && { minutes: limit / 60 }) })
+  }
+  return (
+    <>
+      <span className="basis-full pl-5.5 text-xs text-destructive sm:basis-auto sm:pl-0" data-testid="step-error">
+        {text(error)}
+      </span>
+      {typeof error.values?.detail === "string" && (
+        <code className="basis-full pl-5.5 font-mono text-xs wrap-anywhere whitespace-pre-wrap text-destructive" data-testid="step-error-detail">
+          {error.values.detail}
+        </code>
+      )}
+      {cleanups(error).map((cleanup, index) => (
+        <span key={index} className="basis-full pl-5.5 text-xs text-destructive" data-testid="step-error-cleanup">
+          {text(cleanup)}
+        </span>
+      ))}
+    </>
+  )
+}
+
 function useDuration(job: JobSnapshot, now: number) {
   const format = useFormatter()
   const seconds = Math.max(0, Math.round(((job.finishedAt ?? now) - job.createdAt) / 1000))
@@ -40,7 +73,6 @@ function useDuration(job: JobSnapshot, now: number) {
 
 export function JobView({ initial, expanded }: { initial: JobSnapshot; expanded: boolean }) {
   const t = useTranslations("jobs")
-  const tProject = useTranslations("project")
   const when = useWhen()
   const router = useRouter()
   const showOperations = useOperationsTab()
@@ -136,12 +168,7 @@ export function JobView({ initial, expanded }: { initial: JobSnapshot; expanded:
                   <span className={cn("min-w-0", step.state === "skipped" || step.state === "pending" ? "text-muted-foreground" : undefined)}>{t(`step.${step.id}`)}</span>
                 </span>
                 <span className="sr-only">{t(`stepState.${step.state}`)}</span>
-                {step.error && <span className="basis-full pl-5.5 text-xs text-destructive sm:basis-auto sm:pl-0">{t(`error.${step.error.code}`, { ...(step.error.values as Record<string, string>), setupRun: tProject("setupRun") })}</span>}
-                {typeof step.error?.values?.detail === "string" && (
-                  <code className="basis-full pl-5.5 font-mono text-xs wrap-anywhere whitespace-pre-wrap text-destructive" data-testid="step-error-detail">
-                    {step.error.values.detail}
-                  </code>
-                )}
+                {step.error && <StepError error={step.error} />}
               </li>
             ))}
           </ol>
@@ -154,7 +181,7 @@ export function JobView({ initial, expanded }: { initial: JobSnapshot; expanded:
                     <ExternalLinkIcon data-icon="inline-end" />
                   </a>
                 </Button>
-                <CopyButton value={job.info.url} item="URL" />
+                <CopyButton value={job.info.url} item={t("urlItem")} />
               </div>
               <code className="font-mono text-xs wrap-anywhere text-muted-foreground" data-testid="job-url">
                 {job.info.url}
@@ -168,7 +195,7 @@ export function JobView({ initial, expanded }: { initial: JobSnapshot; expanded:
               <code className="rounded-md bg-muted px-2 py-0.5 font-mono text-base tracking-wider" data-testid="job-code">
                 {job.info.code}
               </code>
-              <CopyButton value={job.info.code} item={t("code")} />
+              <CopyButton value={job.info.code} item={t("codeItem")} />
             </div>
           )}
           {job.info.notices && (
@@ -186,7 +213,7 @@ export function JobView({ initial, expanded }: { initial: JobSnapshot; expanded:
             <div className="flex flex-col gap-1 text-xs">
               <div className="flex items-center gap-1 text-muted-foreground">
                 {t("knownHosts")}
-                <CopyButton value={job.info.knownHosts} item={t("knownHosts")} />
+                <CopyButton value={job.info.knownHosts} item={t("knownHostsItem")} />
               </div>
               <code className="rounded-md bg-muted px-2 py-1 font-mono wrap-anywhere" data-testid="job-known-hosts">
                 {job.info.knownHosts}

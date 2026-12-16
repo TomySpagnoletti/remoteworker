@@ -15,7 +15,7 @@ import { CLASSIC_REQUIRED_SCOPES, CLASSIC_SCOPES, classicTokenUrl, fineGrainedTo
 
 const LINK = "inline-flex items-center gap-1 underline-offset-4 hover:underline focus-visible:rounded-sm focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none"
 
-export function GithubTokenField({ repo, project, error }: { repo: string | null; project: string | null; error: React.ReactNode }) {
+export function GithubTokenField({ repo, project, error, onTokenChange }: { repo: string | null; project: string | null; error: React.ReactNode; onTokenChange?: (token: string) => void }) {
   const t = useTranslations("token")
   const when = useWhen()
   const format = useFormatter()
@@ -43,7 +43,10 @@ export function GithubTokenField({ repo, project, error }: { repo: string | null
           spellCheck={false}
           className="min-w-0 flex-1 font-mono"
           value={token}
-          onChange={(event) => setToken(event.target.value)}
+          onChange={(event) => {
+            setToken(event.target.value)
+            onTokenChange?.(event.target.value)
+          }}
           aria-invalid={invalid || undefined}
           aria-describedby={["githubToken-help", invalid ? "githubToken-error" : ""].join(" ").trim()}
         />

@@ -52,6 +52,7 @@ logged() {
 }
 
 check "relay answers on its published port" in_ct timeout 180 sh -c 'until curl -fs -o /dev/null --max-time 5 "$1/"; do sleep 2; done' _ "$RELAY"
+check "the root serves the placeholder page without any external resource" in_ct sh -c 'page=$(curl -fsS --max-time 10 "$1/") && printf "%s" "$page" | grep -q "There is literally nothing here." && ! printf "%s" "$page" | grep -qiE "(src|href)=\"?(https?:)?//"' _ "$RELAY"
 check "relay enforces required_e2ee as worker-refresh checks it" in_ct sh -c 'curl -fsS --max-time 20 "$1/v1/features" | jq -e "$2" >/dev/null' _ "$RELAY" "$HAPPIER_E2EE"
 check "WebSocket upgrade through the published port answers 101" in_ct sh -c 'curl --http1.1 -s -i -N --max-time 5 -H "Connection: Upgrade" -H "Upgrade: websocket" -H "Sec-WebSocket-Version: 13" -H "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==" "$1/v1/updates/?EIO=4&transport=websocket" | head -1 | grep -q " 101 "' _ "$RELAY"
 gateway=$(inspect '{{range .NetworkSettings.Networks}}{{.Gateway}}{{end}}')

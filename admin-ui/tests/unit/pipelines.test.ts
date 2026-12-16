@@ -3,9 +3,10 @@ import type { ExecCommand, ExecHandle, ExecOptions, ExecResult, FileOwner, Incus
 import { forHistory } from "@/lib/jobs/history"
 import { JobRegistry, OUTPUT_LIMIT, PREEMPTED_BY_DELETE, StepError, type JobKind, type JobSnapshot, type StepDefinition } from "@/lib/jobs/registry"
 import { jobSlice, PROBE_DEADLINE_MS } from "@/lib/worker/commands"
-import { browserSteps, claudeLoginSteps, codexLoginSteps, deleteSteps, fullUpdateSteps, githubLoginSteps, gwsLoginSteps, HAPPIER_READY_TIMEOUT_MS, happierPairSteps, LOGIN_PARSE_LIMIT, m365LoginSteps, provisionSteps, remoteControlStartSteps, remoteControlStopSteps, supabaseLoginSteps, twgLoginSteps, updateAgentsSteps, vercelLoginSteps } from "@/lib/worker/pipelines"
+import { type AuthKeys, browserSteps, claudeLoginSteps, codexLoginSteps, deleteSteps, fullUpdateSteps, githubLoginSteps, gwsLoginSteps, HAPPIER_READY_TIMEOUT_MS, happierPairSteps, LOGIN_PARSE_LIMIT, m365LoginSteps, provisionSteps, remoteControlStartSteps, remoteControlStopSteps, supabaseLoginSteps, twgLoginSteps, updateAgentsSteps, vercelLoginSteps } from "@/lib/worker/pipelines"
 import type { HappierState } from "@/lib/worker/projects"
 import type { DeletionEvent } from "@/lib/telemetry"
+import { AuthKeyNotDeleted } from "@/lib/tailscale"
 import { RELAY } from "../support/happier-status"
 import { WORKER_LOCK } from "../support/worker-lock"
 
@@ -183,7 +184,30 @@ async function run(kind: JobKind, steps: StepDefinition[]) {
 
 const states = (job: JobSnapshot) => Object.fromEntries(job.steps.map((step) => [step.id, step.state]))
 const IMAGE = { image: "template", tailnetDomain: "example.ts.net", hostname: "proj-alpha" }
-const SECRETS = { ...IMAGE, secrets: { tsAuthKey: "tskey-secret", githubToken: "ghp_secret" } }
+const TS_KEY = "tskey-auth-kKeyCNTRL-s3cretKey"
+
+class FakeAuthKeys {
+  created: string[] = []
+  removed: string[] = []
+  events: string[] = []
+  constructor(private readonly failures: { create?: string; remove?: string } = {}) {}
+
+  create = async () => {
+    if (this.failures.create) throw new Error(this.failures.create)
+    this.created.push("kKeyCNTRL")
+    this.events.push("create")
+    return { id: "kKeyCNTRL", key: TS_KEY }
+  }
+
+  remove = async (id: string) => {
+    this.events.push("remove")
+    if (this.failures.remove) throw new Error(this.failures.remove)
+    this.removed.push(id)
+  }
+}
+
+const withSecrets = (authKeys: AuthKeys = new FakeAuthKeys()) => ({ ...IMAGE, secrets: { githubToken: "ghp_secret", authKeys } })
+const SECRETS = withSecrets()
 const recorded: DeletionEvent[] = []
 const purged: string[] = []
 const removedNodes: string[] = []
@@ -191,12 +215,12 @@ const hooks = (recordDeletion = async (event: DeletionEvent) => void recorded.pu
 
 describe("secrets of a job", () => {
   it("are redacted from the output and from the error kept on a failed step, for every kind of job", async () => {
-    const fake = new FakeIncus().script(/tailscale status/, NEEDS_LOGIN).script(/tailscale up/, { exitCode: 1, stdout: "using key tskey-secret\n", stderr: "backend error: invalid key: tskey-secret\n" }).script(/gh auth status/, { exitCode: 1 }).script(/gh auth login/, { exitCode: 1, stderr: "error validating token ghp_secret: HTTP 401\n" })
+    const fake = new FakeIncus().script(/tailscale status/, NEEDS_LOGIN).script(/tailscale up/, { exitCode: 1, stdout: `using key ${TS_KEY}\n`, stderr: `backend error: invalid key: ${TS_KEY}\n` }).script(/gh auth status/, { exitCode: 1 }).script(/gh auth login/, { exitCode: 1, stderr: "error validating token ghp_secret: HTTP 401\n" })
     const job = await run("provision", provisionSteps(client(fake), "alpha", "o/r", SECRETS))
     expect(job.steps.find((step) => step.id === "tailscale")?.error).toEqual({ code: "commandFailed", values: { code: 1, detail: "backend error: invalid key: [redacted]" } })
     expect(job.steps.find((step) => step.id === "github")?.error).toEqual({ code: "commandFailed", values: { code: 1, detail: "error validating token [redacted]: HTTP 401" } })
     expect(job.output).toContain("using key [redacted]")
-    expect(JSON.stringify(job)).not.toMatch(/tskey-secret|ghp_secret/)
+    expect(JSON.stringify(job)).not.toMatch(/s3cretKey|ghp_secret/)
   })
 
   it("are redacted when an update echoes the GitHub token it received on standard input", async () => {
@@ -242,7 +266,7 @@ describe("provision", () => {
     const fake = new FakeIncus().script(/tailscale status/, NEEDS_LOGIN).script(/gh auth status/, { exitCode: 1 })
     const job = await run("provision", provisionSteps(client(fake), "alpha", "o/r", IMAGE))
     expect(states(job)).toEqual({ create: "done", start: "done", waitTailscaled: "done", tailscale: "failed", hostKey: "skipped", github: "failed", clone: "skipped", recordRepoPath: "skipped", trustRepository: "skipped", startBrowser: "skipped" })
-    expect(job.steps.find((step) => step.id === "tailscale")?.error).toEqual({ code: "notFresh", values: { name: "TS_AUTHKEY" } })
+    expect(job.steps.find((step) => step.id === "tailscale")?.error).toEqual({ code: "authKeyNotFresh" })
     expect(fake.calls.some((call) => /tailscale up/.test(call.argv.join(" ")) || call.argv.includes("--with-token"))).toBe(false)
     expect(job.info.knownHosts).toBeUndefined()
     expect(fake.instances.get("alpha")).toMatchObject({ status: "Running", profiles: ["default", "project"], config: { "user.repo": "o/r", "user.tailscale-hostname": "proj-alpha" } })
@@ -271,20 +295,119 @@ describe("provision", () => {
 
   it("sends secrets on stdin only, to the container it just created, and clones into ~/src", async () => {
     const fake = new FakeIncus().script(/tailscale status/, NEEDS_LOGIN, JOINED).script(/gh auth status/, { exitCode: 1 }).script(/^test -d/, { exitCode: 1 })
-    const job = await run("provision", provisionSteps(client(fake), "alpha", "o/r", SECRETS))
+    const job = await run("provision", provisionSteps(client(fake), "alpha", "o/r", withSecrets()))
     expect(job.state).toBe("done")
     expect(job.info).toEqual({ tailscaleName: "proj-alpha.example.ts.net", knownHosts: `proj-alpha,proj-alpha.example.ts.net ${HOST_KEY.trim()}` })
-    expect(fake.calls.every((call) => !call.argv.join(" ").includes("secret"))).toBe(true)
-    expect(fake.stdinOf(/tailscale up/)).toEqual(["tskey-secret\n"])
+    expect(fake.calls.every((call) => !/secret|s3cret|tskey/.test(call.argv.join(" ")))).toBe(true)
+    expect(fake.stdinOf(/tailscale up/)).toEqual([`${TS_KEY}\n`])
     expect(fake.stdinOf(/--with-token/)).toEqual(["ghp_secret\n"])
     expect(JSON.stringify(job)).not.toContain("ghp_secret")
-    expect(JSON.stringify(job)).not.toContain("tskey-secret")
+    expect(JSON.stringify(job)).not.toContain("s3cretKey")
     expect(fake.calls.some((call) => call.argv.join(" ").endsWith("mkdir -p /home/dev/src"))).toBe(true)
     expect(fake.calls.some((call) => call.argv.join(" ").endsWith("gh repo clone o/r /home/dev/src/r"))).toBe(true)
     const clone = fake.calls.findIndex((call) => call.argv.join(" ").endsWith("gh repo clone o/r /home/dev/src/r"))
     const trust = fake.calls.findIndex((call) => /remoteDialogSeen = true/.test(call.argv.join(" ")))
     expect(trust).toBeGreaterThan(clone)
     expect(fake.calls[trust].argv.at(-1)).toBe("/home/dev/src/r")
+  })
+
+  it("creates one auth key right before tailscale up and deletes it once the node has joined, before any later step", async () => {
+    const fake = new FakeIncus().script(/tailscale status/, NEEDS_LOGIN, JOINED).script(/gh auth status/, { exitCode: 0 }).script(/^test -d/, { exitCode: 0 })
+    const keys = new FakeAuthKeys()
+    const at = { create: -1, remove: -1 }
+    const traced = { create: () => ((at.create = fake.calls.length), keys.create()), remove: (id: string) => ((at.remove = fake.calls.length), keys.remove(id)) }
+    const job = await run("provision", provisionSteps(client(fake), "alpha", "o/r", withSecrets(traced)))
+    expect(states(job).tailscale).toBe("done")
+    expect(keys.events).toEqual(["create", "remove"])
+    expect(keys.removed).toEqual(["kKeyCNTRL"])
+    expect(line(fake.calls[at.create])).toMatch(/tailscale up/)
+    expect(at.remove).toBe(at.create + 1)
+    expect(fake.calls.findIndex((call) => /ssh-keygen/.test(line(call)))).toBeGreaterThan(at.remove)
+  })
+
+  it("deletes the auth key when tailscale up fails", async () => {
+    const fake = new FakeIncus().script(/tailscale status/, NEEDS_LOGIN).script(/tailscale up/, { exitCode: 1, stderr: "backend error: invalid key\n" }).script(/gh auth status/, { exitCode: 0 }).script(/^test -d/, { exitCode: 0 })
+    const keys = new FakeAuthKeys()
+    const job = await run("provision", provisionSteps(client(fake), "alpha", "o/r", withSecrets(keys)))
+    expect(job.steps.find((step) => step.id === "tailscale")).toMatchObject({ state: "failed", error: { code: "commandFailed" } })
+    expect(keys.events).toEqual(["create", "remove"])
+    expect(keys.removed).toEqual(["kKeyCNTRL"])
+  })
+
+  it("deletes the auth key when the operation is cancelled during tailscale up", async () => {
+    const fake = new FakeIncus().script(/tailscale status/, NEEDS_LOGIN).script(/tailscale up/, { exitCode: 0, hang: true })
+    const keys = new FakeAuthKeys()
+    const registry = new JobRegistry()
+    const started = registry.start("provision", "alpha", provisionSteps(client(fake), "alpha", "o/r", withSecrets(keys)))!
+    while (!fake.calls.some((call) => /tailscale up/.test(line(call)))) await tick()
+    registry.cancel(started.id)
+    await settle(registry, started)
+    expect(keys.events).toEqual(["create", "remove"])
+  })
+
+  it("deletes the auth key, never sending it to tailscale up, when the operation is cancelled while Tailscale creates it", async () => {
+    const fake = new FakeIncus().script(/tailscale status/, NEEDS_LOGIN)
+    const keys = new FakeAuthKeys()
+    const { promise: answered, resolve: answer } = Promise.withResolvers<void>()
+    let creating = false
+    const create = keys.create
+    keys.create = async () => {
+      creating = true
+      await answered
+      return create()
+    }
+    const registry = new JobRegistry()
+    const started = registry.start("provision", "alpha", provisionSteps(client(fake), "alpha", "o/r", withSecrets(keys)))!
+    while (!creating) await tick()
+    expect(registry.cancel(started.id)).toBe(true)
+    answer()
+    const job = await settle(registry, started)
+    expect(job.state).toBe("cancelled")
+    expect(keys.events).toEqual(["create", "remove"])
+    expect(keys.removed).toEqual(["kKeyCNTRL"])
+    expect(fake.calls.some((call) => /tailscale up/.test(line(call)))).toBe(false)
+  })
+
+  const NOT_DELETED = { code: "tailscaleKeyNotDeleted", values: { key: "kKeyCNTRL", message: "Tailscale refused to delete auth key kKeyCNTRL (500): echo [redacted]" } }
+  const undeletable = () => new FakeAuthKeys({ remove: `Tailscale refused to delete auth key kKeyCNTRL (500): echo ${TS_KEY}` })
+
+  it("records the node it joined as and checks its name before naming the auth key it could not delete, never its secret", async () => {
+    const fake = new FakeIncus().script(/tailscale status/, NEEDS_LOGIN, JOINED).script(/gh auth status/, { exitCode: 0 }).script(/^test -d/, { exitCode: 0 })
+    const job = await run("provision", provisionSteps(client(fake), "alpha", "o/r", withSecrets(undeletable())))
+    expect(job.steps.find((step) => step.id === "tailscale")).toEqual({ id: "tailscale", state: "failed", error: NOT_DELETED })
+    expect(fake.instances.get("alpha")!.config["user.tailscale-node-id"]).toBe("nAlphaCNTRL")
+    expect(states(job)).toMatchObject({ hostKey: "skipped", startBrowser: "skipped" })
+  })
+
+  it("keeps a failed name check of the joined node first, the auth key it could not delete after it", async () => {
+    const fake = new FakeIncus().script(/tailscale status/, NEEDS_LOGIN, tailscaleAs("Running", "proj-alpha-1.example.ts.net.")).script(/gh auth status/, { exitCode: 0 }).script(/^test -d/, { exitCode: 0 })
+    const job = await run("provision", provisionSteps(client(fake), "alpha", "o/r", withSecrets(undeletable())))
+    expect(job.steps.find((step) => step.id === "tailscale")?.error).toEqual({ code: "tailscaleNameDrift", values: { name: "proj-alpha-1.example.ts.net", expected: "proj-alpha.example.ts.net" }, cleanup: NOT_DELETED })
+    expect(fake.instances.get("alpha")!.config["user.tailscale-node-id"]).toBe("nAlphaCNTRL")
+  })
+
+  it("keeps a failed join first, the auth key it could not delete after it", async () => {
+    const fake = new FakeIncus().script(/tailscale status/, NEEDS_LOGIN).script(/tailscale up/, { exitCode: 1 }).script(/gh auth status/, { exitCode: 0 }).script(/^test -d/, { exitCode: 0 })
+    const job = await run("provision", provisionSteps(client(fake), "alpha", "o/r", withSecrets(undeletable())))
+    expect(job.steps.find((step) => step.id === "tailscale")?.error).toEqual({ code: "commandFailed", values: { code: 1 }, cleanup: NOT_DELETED })
+    expect(fake.calls.filter((call) => /tailscale status/.test(line(call)))).toHaveLength(1)
+  })
+
+  it("names, as not deleted, a key Tailscale created without a valid secret and could not delete, and never runs tailscale up", async () => {
+    const fake = new FakeIncus().script(/tailscale status/, NEEDS_LOGIN).script(/gh auth status/, { exitCode: 0 }).script(/^test -d/, { exitCode: 0 })
+    const keys: AuthKeys = { create: async () => Promise.reject(new AuthKeyNotDeleted("kLeftCNTRL", "Tailscale answered its creation without a valid secret, then its deletion failed: Tailscale refused to delete auth key kLeftCNTRL (500)")), remove: async () => undefined }
+    const job = await run("provision", provisionSteps(client(fake), "alpha", "o/r", withSecrets(keys)))
+    expect(job.steps.find((step) => step.id === "tailscale")?.error).toEqual({ code: "tailscaleKeyNotDeleted", values: { key: "kLeftCNTRL", message: "Tailscale answered its creation without a valid secret, then its deletion failed: Tailscale refused to delete auth key kLeftCNTRL (500)" } })
+    expect(fake.calls.some((call) => /tailscale up/.test(line(call)))).toBe(false)
+  })
+
+  it("never runs tailscale up when the auth key cannot be created", async () => {
+    const fake = new FakeIncus().script(/tailscale status/, NEEDS_LOGIN).script(/gh auth status/, { exitCode: 0 }).script(/^test -d/, { exitCode: 0 })
+    const keys = new FakeAuthKeys({ create: "Tailscale refused to create an auth key (403): missing scope auth_keys" })
+    const job = await run("provision", provisionSteps(client(fake), "alpha", "o/r", withSecrets(keys)))
+    expect(job.steps.find((step) => step.id === "tailscale")).toEqual({ id: "tailscale", state: "failed", error: { code: "unexpected", values: { message: "Tailscale refused to create an auth key (403): missing scope auth_keys" } } })
+    expect(fake.calls.some((call) => /tailscale up/.test(line(call)))).toBe(false)
+    expect(keys.events).toEqual([])
   })
 
   it("turns the agent browser on through the worker command once Tailscale is up", async () => {
@@ -306,20 +429,24 @@ describe("provision", () => {
     expect(job.steps.find((step) => step.id === "trustRepository")).toMatchObject({ state: "failed", error: { code } })
   })
 
-  it("never sends a secret to a container that existed before the job", async () => {
+  it("never creates an auth key for, nor sends a secret to, a container that existed before the job", async () => {
     const fake = new FakeIncus().running("alpha").script(/tailscale status/, NEEDS_LOGIN).script(/gh auth status/, { exitCode: 1 })
-    const job = await run("provision", provisionSteps(client(fake), "alpha", "o/r", SECRETS))
+    const keys = new FakeAuthKeys()
+    const job = await run("provision", provisionSteps(client(fake), "alpha", "o/r", withSecrets(keys)))
     expect(states(job)).toMatchObject({ create: "done", tailscale: "failed", github: "failed", clone: "skipped" })
-    expect(job.steps.find((step) => step.id === "tailscale")?.error).toEqual({ code: "notFresh", values: { name: "TS_AUTHKEY" } })
+    expect(job.steps.find((step) => step.id === "tailscale")?.error).toEqual({ code: "authKeyNotFresh" })
     expect(job.steps.find((step) => step.id === "github")?.error).toEqual({ code: "notFresh", values: { name: "GITHUB_TOKEN" } })
+    expect(keys.created).toEqual([])
     expect(fake.calls.every((call) => call.stdin === "")).toBe(true)
     expect(fake.calls.some((call) => /tailscale up/.test(call.argv.join(" ")) || call.argv.includes("--with-token"))).toBe(false)
   })
 
   it("is idempotent on retry once everything is in place", async () => {
     const fake = new FakeIncus().running("alpha").script(/gh auth status/, { exitCode: 0 }).script(/^test -d/, { exitCode: 0 })
-    const job = await run("provision", provisionSteps(client(fake), "alpha", "o/r", SECRETS))
+    const keys = new FakeAuthKeys()
+    const job = await run("provision", provisionSteps(client(fake), "alpha", "o/r", withSecrets(keys)))
     expect(job.state).toBe("done")
+    expect(keys.created).toEqual([])
     expect(fake.calls.some((call) => /tailscale up/.test(call.argv.join(" ")) || call.argv.includes("clone") || call.stdin !== "")).toBe(false)
   })
 
@@ -354,7 +481,7 @@ describe("provision", () => {
     expect(fake.instances.get("alpha")!.config["user.tailscale-node-id"]).toBe("nOldCNTRL")
   })
 
-  it("records the node of a project joined before nodes were recorded, when its installation is resumed", async () => {
+  it("records the node of a joined container whose node was not recorded yet, when its installation is resumed", async () => {
     const fake = new FakeIncus().running("alpha").script(/gh auth status/, { exitCode: 0 }).script(/^test -d/, { exitCode: 0 })
     delete fake.instances.get("alpha")!.config["user.tailscale-node-id"]
     const job = await run("provision", provisionSteps(client(fake), "alpha", "o/r", IMAGE))
@@ -390,11 +517,20 @@ describe("provision", () => {
     expect(fake.stops).toEqual([])
   })
 
-  it("reports processes of a failed step that the slice stop could not end", async () => {
+  it("reports processes of a failed step that the slice stop could not end, with the failure of the step itself", async () => {
     const fake = new FakeIncus().running("alpha").script(/gh auth status/, { exitCode: 1 })
     fake.stopExitCode = 1
     const job = await run("provision", provisionSteps(client(fake), "alpha", "o/r", IMAGE))
-    expect(job.steps.find((step) => step.id === "github")).toEqual({ id: "github", state: "failed", error: { code: "sliceNotStopped", values: { code: 1 } } })
+    expect(job.steps.find((step) => step.id === "github")).toEqual({ id: "github", state: "failed", error: { code: "notFresh", values: { name: "GITHUB_TOKEN" }, cleanup: { code: "sliceNotStopped", values: { code: 1 } } } })
+  })
+
+  it("keeps the failed join, then the auth key it could not delete, then the processes it could not stop, in the job and its history", async () => {
+    const fake = new FakeIncus().script(/tailscale status/, NEEDS_LOGIN).script(/tailscale up/, { exitCode: 1 }).script(/gh auth status/, { exitCode: 0 }).script(/^test -d/, { exitCode: 0 })
+    fake.stopExitCode = 1
+    const job = await run("provision", provisionSteps(client(fake), "alpha", "o/r", withSecrets(new FakeAuthKeys({ remove: "Tailscale refused to delete auth key kKeyCNTRL (500)" }))))
+    const expected = { code: "commandFailed", values: { code: 1 }, cleanup: { code: "tailscaleKeyNotDeleted", values: { key: "kKeyCNTRL", message: "Tailscale refused to delete auth key kKeyCNTRL (500)" }, cleanup: { code: "sliceNotStopped", values: { code: 1 } } } }
+    expect(job.steps.find((step) => step.id === "tailscale")?.error).toEqual(expected)
+    expect(forHistory(job).steps.find((step) => step.id === "tailscale")?.error).toEqual(expected)
   })
 
   it.each([["degraded\n", "done"], ["starting\n", "failed"]])("accepts a booted container only once systemd reports %j", async (stdout, state) => {
@@ -804,6 +940,14 @@ describe("updates", () => {
     expect(fake.calls.map((call) => call.stdin)).toEqual(["", "", "", `${MANIFEST}ghp_updateToken\n${RELAY}\n`])
     expect(JSON.stringify(job)).not.toContain("ghp_updateToken")
     expect(fake.calls.every((call) => !call.argv.join(" ").includes("ghp_updateToken"))).toBe(true)
+  })
+
+  it("redacts the GitHub token from a releases failure that echoes it", async () => {
+    const job = await run("updateAgents", updateAgentsSteps(client(new FakeIncus()), "alpha", { ...INPUTS, releases: async () => {
+      throw new Error("Command failed: worker releases\nGitHub refused token ghp_updateToken (401)")
+    } }))
+    expect(job.steps[1]).toMatchObject({ state: "failed", error: { code: "releasesUnresolved", values: { message: "Command failed: worker releases\nGitHub refused token [redacted] (401)" } } })
+    expect(JSON.stringify(job)).not.toContain("ghp_updateToken")
   })
 
   it("never updates without the releases manifest", async () => {

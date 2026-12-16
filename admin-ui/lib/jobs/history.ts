@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto"
 import { mkdir, readdir, readFile, rename, writeFile } from "node:fs/promises"
 import { join } from "node:path"
-import { REDACTED, SECRET_INFO_KEYS, type JobInfoKey, type JobKind, type JobSnapshot } from "@/lib/jobs/registry"
+import { REDACTED, SECRET_INFO_KEYS, type JobError, type JobInfoKey, type JobKind, type JobSnapshot } from "@/lib/jobs/registry"
 import { compareJobs } from "@/lib/jobs/paging"
 import { isLoginUrl } from "@/lib/worker/parse"
 
@@ -18,12 +18,20 @@ export function redactOutput(kind: JobKind, output: string): string {
     .replace(/(enter the code )[A-Z0-9]{6,16}\b/g, `$1${REDACTED}`)
 }
 
+function errorForHistory(kind: JobKind, error: JobError): JobError {
+  return {
+    ...error,
+    ...(error.values ? { values: Object.fromEntries(Object.entries(error.values).map(([key, value]) => [key, typeof value === "string" ? redactOutput(kind, value) : value])) } : {}),
+    ...(error.cleanup ? { cleanup: errorForHistory(kind, error.cleanup) } : {}),
+  }
+}
+
 export function forHistory(snapshot: JobSnapshot): JobSnapshot {
   return {
     ...snapshot,
     info: Object.fromEntries(Object.entries(snapshot.info).filter(([key]) => !SECRET_INFO_KEYS.has(key as JobInfoKey))),
     awaitingInput: false,
-    steps: snapshot.steps.map((step) => (step.error?.values ? { ...step, error: { ...step.error, values: Object.fromEntries(Object.entries(step.error.values).map(([key, value]) => [key, typeof value === "string" ? redactOutput(snapshot.kind, value) : value])) } } : step)),
+    steps: snapshot.steps.map((step) => (step.error ? { ...step, error: errorForHistory(snapshot.kind, step.error) } : step)),
     output: redactOutput(snapshot.kind, snapshot.output),
   }
 }

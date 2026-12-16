@@ -14,7 +14,7 @@ const TONE_TEXT: Record<Tone, string> = { neutral: "", warning: "text-amber-700 
 const STATE_TONE: Record<BackupElement["state"], Tone> = { committed: "neutral", substitute: "warning", missing: "danger", deleted: "muted", exported: "neutral", failed: "danger" }
 const OUTCOME_TONE: Record<BackupRun["outcome"], Tone> = { complete: "neutral", partial: "warning", failed: "danger" }
 
-export function Tag({ tone, children, testId }: { tone: Tone; children: React.ReactNode; testId?: string }) {
+function Tag({ tone, children, testId }: { tone: Tone; children: React.ReactNode; testId?: string }) {
   return (
     <span className={cn("inline-flex items-center gap-1.5 text-sm", TONE_TEXT[tone])} data-tone={tone} data-testid={testId}>
       <span aria-hidden className={cn("size-1.5 shrink-0 rounded-full", TONE_DOT[tone])} />
@@ -23,7 +23,7 @@ export function Tag({ tone, children, testId }: { tone: Tone; children: React.Re
   )
 }
 
-export function ElementState({ element }: { element: BackupElement }) {
+function ElementState({ element }: { element: BackupElement }) {
   const t = useTranslations("backups")
   return (
     <Tag tone={STATE_TONE[element.state]} testId="backup-state">
@@ -32,7 +32,7 @@ export function ElementState({ element }: { element: BackupElement }) {
   )
 }
 
-export function ElementCopy({ element }: { element: BackupElement }) {
+function ElementCopy({ element }: { element: BackupElement }) {
   const t = useTranslations("backups")
   const when = useWhen()
   if (element.snapshot_run === null) return <span className="text-muted-foreground">{t("noCopy")}</span>

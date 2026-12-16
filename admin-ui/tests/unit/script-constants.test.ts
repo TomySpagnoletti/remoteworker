@@ -1,10 +1,13 @@
 import { describe, expect, it } from "vitest"
 import { readFileSync } from "node:fs"
 import { join } from "node:path"
-import { extractBackupMessages, extractRelayPattern, extractReservedProjects, extractSiteConstants, extractWorkerConstants, VNC_SERVE_PORT_NAME } from "@/lib/worker/script-constants"
+import { AUTH_KEY_REQUEST_FILE, extractAgentProfile, extractBackupMessages, extractLangfuseEnvironmentMax, extractRelayPattern, extractReservedProjects, extractSecretPatterns, extractSiteConstants, extractWorkerConstants, parseAuthKeyRequest, VNC_SERVE_PORT_NAME } from "@/lib/worker/script-constants"
+import { SECRET_PATTERNS } from "@/lib/secret-patterns"
+import { AUTH_KEY_REQUEST } from "@/lib/tailscale"
 import { BACKUP_MESSAGES } from "@/lib/backups"
+import { LANGFUSE_ENVIRONMENT_MAX } from "@/lib/project-name"
 import { parseProjectPrefix, parseRelay, PROJECTS_FILE, RELAY_FILE, SERVICE_KEYS, SERVICES_FILE } from "@/lib/site"
-import { AGENT_PROFILE, BROWSER_UNITS, DEV_HOME, VNC_DISPLAY_PORT, VNC_PASSWORD_PATH, VNC_SERVE_PORT, VNC_WS_PATH } from "@/lib/worker/commands"
+import { BROWSER_UNITS, DEV_HOME, VNC_DISPLAY_PORT, VNC_PASSWORD_PATH, VNC_SERVE_PORT, VNC_WS_PATH } from "@/lib/worker/commands"
 
 const script = (lines: string[]) => ["#!/bin/bash", ...lines, "main"].join("\n")
 const VALID = [
@@ -16,6 +19,7 @@ const VALID = [
   "VNC_DISPLAY_PORT=5901",
   "VNC_WS_PATH=/vnc-ws",
   "BROWSER_UNITS=(agent-vnc.service agent-chrome.service agent-vnc-bridge.service)",
+  "LOCK_WAIT=600",
 ]
 const replacing = (prefix: string, line: string) => VALID.map((entry) => (entry.startsWith(prefix) ? line : entry))
 
@@ -28,8 +32,8 @@ describe("constants read from scripts/worker at build", () => {
       browserUnits: ["agent-vnc.service", "agent-chrome.service", "agent-vnc-bridge.service"],
       devHome: "/home/dev",
       vncPasswordPath: "/home/dev/.config/tigervnc/password",
-      agentProfile: "/home/dev/.config/agent-chrome",
       happierUnit: "happier-daemon.default.service",
+      lockWaitSeconds: 600,
     })
   })
 
@@ -41,12 +45,26 @@ describe("constants read from scripts/worker at build", () => {
     ["a path outside $DEV_HOME", replacing("VNC_PASSWORD=", "VNC_PASSWORD=/etc/vnc/password")],
     ["a port that is not a number", replacing("VNC_DISPLAY_PORT=", "VNC_DISPLAY_PORT=0x170d")],
     ["a port beyond 65535", replacing("VNC_DISPLAY_PORT=", "VNC_DISPLAY_PORT=65536")],
+    ["a lock wait that is not a number of seconds", replacing("LOCK_WAIT=", "LOCK_WAIT=10m")],
   ])("refuses %s", (_case, lines) => {
     expect(() => extractWorkerConstants(script(lines))).toThrow("scripts/worker")
   })
 
+  it("reads the agent browser profile under DEV_HOME for the tests alone, the interface never needing it", () => {
+    expect(extractAgentProfile(script(VALID))).toBe("/home/dev/.config/agent-chrome")
+    expect(() => extractAgentProfile(script(replacing("CHROME_PROFILE=", "CHROME_PROFILE=/tmp/chrome")))).toThrow("scripts/worker")
+    expect(extractWorkerConstants(script(VALID.filter((line) => !line.startsWith("CHROME_PROFILE="))))).not.toHaveProperty("agentProfile")
+  })
+
   it("accepts the last TCP port", () => {
     expect(extractWorkerConstants(script(replacing("VNC_DISPLAY_PORT=", "VNC_DISPLAY_PORT=65535"))).vncDisplayPort).toBe(65535)
+  })
+
+  it("reads the Langfuse environment length of worker-throwaway, refusing a missing or second assignment", () => {
+    expect(extractLangfuseEnvironmentMax("LANGFUSE_ENVIRONMENT_MAX=40\n")).toBe(40)
+    expect(() => extractLangfuseEnvironmentMax("LANGFUSE_ENVIRONMENT_MAX=40\nLANGFUSE_ENVIRONMENT_MAX=41\n")).toThrow("scripts/worker-throwaway")
+    expect(() => extractLangfuseEnvironmentMax("LANGFUSE_MAX=40\n")).toThrow("scripts/worker-throwaway")
+    expect(LANGFUSE_ENVIRONMENT_MAX).toBe(extractLangfuseEnvironmentMax(readFileSync(join(import.meta.dirname, "../../worker-scripts/worker-throwaway"), "utf8")))
   })
 
   it("reads the reserved project names of signoz-purge, refusing a second assignment", () => {
@@ -60,16 +78,41 @@ describe("constants read from scripts/worker at build", () => {
     for (const value of [VNC_SERVE_PORT, VNC_DISPLAY_PORT]) expect(Number.isInteger(value) && value > 0 && value <= 65535).toBe(true)
     expect(VNC_DISPLAY_PORT).not.toBe(VNC_SERVE_PORT)
     expect(BROWSER_UNITS).toContain("agent-vnc-bridge.service")
-    for (const path of [VNC_PASSWORD_PATH, AGENT_PROFILE]) expect(path.startsWith(`${DEV_HOME}/`)).toBe(true)
+    expect(VNC_PASSWORD_PATH.startsWith(`${DEV_HOME}/`)).toBe(true)
   })
 })
 
 describe("admin service names read from scripts/worker-secret at build", () => {
-  const SITE = ["ADMIN_SITE=/etc/worker/site", "SERVICES_FILE=services.env", "RELAY_KEY=SERVICE_HAPPIER", "PROJECTS_FILE=projects.env", "PROJECT_PREFIX_KEY=PROJECT_HOSTNAME_PREFIX", "PROJECT_PREFIX_PATTERN=^[a-z][a-z0-9-]{0,30}-$", "SERVICE_NAME=^[a-z][a-z0-9-]{0,62}$", "SERVICES=(SERVICE_ADMIN=http://127.0.0.1:3100 SERVICE_SIGNOZ=http://127.0.0.1:8080 SERVICE_LANGFUSE=http://127.0.0.1:3000 SERVICE_HAPPIER=http://127.0.0.1:3005)", "URL_FILES=(langfuse-urls.env=langfuse-langfuse-web-1:SERVICE_LANGFUSE:NEXTAUTH_URL happier-urls.env=happier-relay-1:SERVICE_HAPPIER:HAPPIER_PUBLIC_SERVER_URL,HAPPIER_WEBAPP_URL)"]
+  const SITE = ["ADMIN_SITE=/etc/worker/site", "SERVICES_FILE=services.env", "RELAY_KEY=SERVICE_HAPPIER", "PROJECTS_FILE=projects.env", "PROJECT_PREFIX_KEY=PROJECT_HOSTNAME_PREFIX", "PROJECT_PREFIX_PATTERN=^[a-z][a-z0-9-]{0,30}-$", "TAILNET_DOMAIN_PATTERN='^[a-z0-9-]+([.][a-z0-9-]+)+$'", "SERVICE_NAME=^[a-z][a-z0-9-]{0,62}$", "SERVICES=(SERVICE_ADMIN=http://127.0.0.1:3100 SERVICE_SIGNOZ=http://127.0.0.1:8080 SERVICE_LANGFUSE=http://127.0.0.1:3000 SERVICE_HAPPIER=http://127.0.0.1:3005)", "URL_FILES=(langfuse-urls.env=langfuse-langfuse-web-1:SERVICE_LANGFUSE:NEXTAUTH_URL happier-urls.env=happier-relay-1:SERVICE_HAPPIER:HAPPIER_PUBLIC_SERVER_URL,HAPPIER_WEBAPP_URL)"]
   const replaced = (prefix: string, line: string) => SITE.map((entry) => (entry.startsWith(prefix) ? line : entry))
 
   it("reads the file of admin, the label rule and the keys of the four services", () => {
-    expect(extractSiteConstants(script(SITE))).toEqual({ servicesFile: "/etc/worker/site/services.env", serviceName: "^[a-z][a-z0-9-]{0,62}$", serviceKeys: ["SERVICE_ADMIN", "SERVICE_SIGNOZ", "SERVICE_LANGFUSE", "SERVICE_HAPPIER"], relayFile: "/etc/worker/site/happier-urls.env", relayVariable: "HAPPIER_PUBLIC_SERVER_URL", projectsFile: "/etc/worker/site/projects.env", projectPrefixKey: "PROJECT_HOSTNAME_PREFIX", projectPrefixPattern: "^[a-z][a-z0-9-]{0,30}-$" })
+    expect(extractSiteConstants(script(SITE))).toEqual({ servicesFile: "/etc/worker/site/services.env", serviceName: "^[a-z][a-z0-9-]{0,62}$", serviceKeys: ["SERVICE_ADMIN", "SERVICE_SIGNOZ", "SERVICE_LANGFUSE", "SERVICE_HAPPIER"], relayFile: "/etc/worker/site/happier-urls.env", relayVariable: "HAPPIER_PUBLIC_SERVER_URL", projectsFile: "/etc/worker/site/projects.env", projectPrefixKey: "PROJECT_HOSTNAME_PREFIX", projectPrefixPattern: "^[a-z][a-z0-9-]{0,30}-$", tailnetDomainPattern: "^[a-z0-9-]+([.][a-z0-9-]+)+$" })
+  })
+
+  it.each([
+    ["a POSIX class", "PROJECT_PREFIX_PATTERN='^[[:lower:]]+-$'", "[["],
+    ["a word boundary", "PROJECT_PREFIX_PATTERN='^\\<[a-z]+-$'", "\\<"],
+    ["a back-reference", "PROJECT_PREFIX_PATTERN='^([a-z])\\1-$'", "\\1"],
+    ["a digit escape, a literal d in glibc ERE", "PROJECT_PREFIX_PATTERN='^\\d+-$'", "\\d"],
+    ["a backslash inside brackets, a literal backslash in POSIX", "PROJECT_PREFIX_PATTERN='^[^\\s]+-$'", "[^\\"],
+    ["an empty bracket, a literal ] in POSIX", "PROJECT_PREFIX_PATTERN='^[]a]+-$'", "[]"],
+    ["a non-capturing group", "PROJECT_PREFIX_PATTERN='^(?:[a-z])+-$'", "(?"],
+    ["a lazy quantifier", "PROJECT_PREFIX_PATTERN='^[a-z]+?-$'", "+?"],
+    ["an unescaped dot, which in glibc ERE also matches a line break", "PROJECT_PREFIX_PATTERN='^[a-z].-$'", "."],
+    ["a bound without its minimum, {0,n} in glibc ERE", "PROJECT_PREFIX_PATTERN='^[a-z]{,30}-$'", "{,30}"],
+    ["a bound with three numbers", "PROJECT_PREFIX_PATTERN='^[a-z]{1,2,3}-$'", "{1,2,3}"],
+    ["a bound with a letter", "PROJECT_PREFIX_PATTERN='^[a-z]{1a}-$'", "{1a}"],
+    ["an unclosed bound", "PROJECT_PREFIX_PATTERN='^[a-z]{2-$'", "{2-$"],
+  ])("refuses a rule with %s, which a JavaScript regular expression reads differently", (_case, line, construct) => {
+    expect(() => extractSiteConstants(script(replaced("PROJECT_PREFIX_PATTERN=", line)))).toThrow(`PROJECT_PREFIX_PATTERN in scripts/worker-secret uses ${construct}`)
+  })
+
+  it("accepts every rule of the shipped worker and worker-secret, escaped dots and optional groups included", () => {
+    const scripts = join(import.meta.dirname, "../../worker-scripts")
+    expect(() => extractSiteConstants(readFileSync(join(scripts, "worker-secret"), "utf8"))).not.toThrow()
+    expect(() => extractSecretPatterns(readFileSync(join(scripts, "worker-secret"), "utf8"), readFileSync(join(scripts, "worker"), "utf8"))).not.toThrow()
+    expect(() => extractRelayPattern(readFileSync(join(scripts, "worker"), "utf8"))).not.toThrow()
   })
 
   it("reads a rule written in single quotes as bash does, and refuses unbalanced quotes", () => {
@@ -88,6 +131,8 @@ describe("admin service names read from scripts/worker-secret at build", () => {
     ["a missing project prefix rule", SITE.filter((line) => !line.startsWith("PROJECT_PREFIX_PATTERN="))],
     ["a project prefix rule that is not a regular expression", replaced("PROJECT_PREFIX_PATTERN=", "PROJECT_PREFIX_PATTERN=^[a-z$")],
     ["a missing relay key", SITE.filter((line) => !line.startsWith("RELAY_KEY="))],
+    ["a missing tailnet domain rule", SITE.filter((line) => !line.startsWith("TAILNET_DOMAIN_PATTERN="))],
+    ["a tailnet domain rule with an unescaped dot", replaced("TAILNET_DOMAIN_PATTERN=", "TAILNET_DOMAIN_PATTERN='^[a-z0-9-]+(.[a-z0-9-]+)+$'")],
     ["no file for the Happier relay", replaced("URL_FILES=", "URL_FILES=(langfuse-urls.env=langfuse-langfuse-web-1:SERVICE_LANGFUSE:NEXTAUTH_URL)")],
   ])("refuses %s", (_case, lines) => {
     expect(() => extractSiteConstants(script(lines))).toThrow("scripts/worker-secret")
@@ -96,6 +141,37 @@ describe("admin service names read from scripts/worker-secret at build", () => {
   it("gives the interface the values of the shipped scripts/worker-secret", () => {
     expect(SERVICES_FILE).toMatch(/^\/[a-z0-9_/.-]+\.env$/)
     expect(Object.keys(SERVICE_KEYS)).toEqual(["admin", "signoz", "langfuse", "happier"])
+  })
+})
+
+describe("secret formats read from scripts/worker-secret at build", () => {
+  const TOKEN = "GITHUB_TOKEN_PATTERN='^github_pat_[A-Za-z0-9_]{40,}$'"
+  const SECRETS = [
+    "TS_OAUTH_CLIENT_SECRET_PATTERN='^tskey-client-[A-Za-z0-9]+-[A-Za-z0-9]+$'",
+    TOKEN,
+    "GUID='^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'",
+    "GOOGLE_OAUTH_CLIENT_ID_PATTERN='^[0-9]+-[a-z0-9]+\\.apps\\.googleusercontent\\.com$'",
+    "GOOGLE_OAUTH_PROJECT_ID_PATTERN='^[a-z][a-z0-9-]{4,28}[a-z0-9]$'",
+    "GOOGLE_OAUTH_CLIENT_SECRET_PATTERN='^GOCSPX-[A-Za-z0-9_-]{20,}$'",
+  ]
+
+  it("reads the rule of each secret the UI checks, the GitHub token rule shared with scripts/worker", () => {
+    const patterns = extractSecretPatterns(script(SECRETS), script([TOKEN]))
+    expect(patterns).toMatchObject({ GITHUB_TOKEN: "^github_pat_[A-Za-z0-9_]{40,}$", GOOGLE_OAUTH_CLIENT_ID: "^[0-9]+-[a-z0-9]+\\.apps\\.googleusercontent\\.com$" })
+    expect(patterns.M365_CLIENT_ID).toBe(patterns.M365_TENANT_ID)
+  })
+
+  it("refuses a missing rule, a rule that is not a regular expression, or a GitHub token rule that scripts/worker states differently", () => {
+    expect(() => extractSecretPatterns(script(SECRETS.filter((line) => !line.startsWith("GUID="))), script([TOKEN]))).toThrow("GUID must be assigned exactly once in scripts/worker-secret")
+    expect(() => extractSecretPatterns(script([...SECRETS.slice(1), "TS_OAUTH_CLIENT_SECRET_PATTERN='^tskey-[$'"]), script([TOKEN]))).toThrow("is not a regular expression")
+    expect(() => extractSecretPatterns(script(SECRETS), script(["GITHUB_TOKEN_PATTERN='^github_pat_[A-Za-z0-9_]{30,}$'"]))).toThrow("GITHUB_TOKEN_PATTERN differs between scripts/worker")
+    expect(() => extractSecretPatterns(script(SECRETS), script([]))).toThrow("GITHUB_TOKEN_PATTERN must be assigned exactly once in scripts/worker")
+  })
+
+  it("gives the interface the rules of the shipped scripts", () => {
+    const scripts = join(import.meta.dirname, "../../worker-scripts")
+    const shipped = extractSecretPatterns(readFileSync(join(scripts, "worker-secret"), "utf8"), readFileSync(join(scripts, "worker"), "utf8"))
+    expect(Object.fromEntries(Object.entries(SECRET_PATTERNS).map(([key, rule]) => [key, rule.source]))).toEqual(Object.fromEntries(Object.entries(shipped).map(([key, source]) => [key, new RegExp(source).source])))
   })
 })
 
@@ -159,5 +235,24 @@ describe("backup message codes read from scripts/worker-backup-helper at build",
     expect(messages).toEqual(BACKUP_MESSAGES)
     expect(messages.storagebox_low).toEqual(["used_bytes", "size_bytes", "free_percent", "min_percent"])
     expect(numbers).toContain("files")
+  })
+})
+
+describe("auth key request of scripts/tailscale-auth-key.json", () => {
+  const REQUEST = { capabilities: { devices: { create: { reusable: false, ephemeral: false, preauthorized: true, tags: ["tag:worker"] } } }, expirySeconds: 180 }
+
+  it("is the request the UI sends, read from the file at build time", () => {
+    expect(AUTH_KEY_REQUEST).toEqual(parseAuthKeyRequest(readFileSync(join(import.meta.dirname, "../../worker-scripts", AUTH_KEY_REQUEST_FILE), "utf8")))
+  })
+
+  it.each([
+    ["not JSON", "{", "is not JSON"],
+    ["an unknown capability field", JSON.stringify({ ...REQUEST, capabilities: { devices: { create: { ...REQUEST.capabilities.devices.create, extra: true } } } }), "capabilities.devices.create"],
+    ["an unknown top-level field", JSON.stringify({ ...REQUEST, description: "x" }), "is not an auth key request"],
+    ["no expiry", JSON.stringify({ capabilities: REQUEST.capabilities }), "expirySeconds"],
+    ["no tag", JSON.stringify({ ...REQUEST, capabilities: { devices: { create: { ...REQUEST.capabilities.devices.create, tags: [] } } } }), "capabilities.devices.create.tags"],
+  ])("refuses a file with %s, naming the file", (_, text, message) => {
+    expect(() => parseAuthKeyRequest(text)).toThrow(`scripts/${AUTH_KEY_REQUEST_FILE}`)
+    expect(() => parseAuthKeyRequest(text)).toThrow(message)
   })
 })

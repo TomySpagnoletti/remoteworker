@@ -3,8 +3,17 @@
 @import "shadcn/tailwind.css";
 
 @source not "../worker-scripts";
+@source not "../VERSION";
 
 @custom-variant dark (&:is(.dark *));
+
+@utility scroll-shadow-x {
+  background:
+    linear-gradient(to right, var(--background) 30%, transparent) left center / 2.5rem 100% no-repeat local,
+    linear-gradient(to left, var(--background) 30%, transparent) right center / 2.5rem 100% no-repeat local,
+    radial-gradient(farthest-side at 0 50%, color-mix(in oklch, var(--foreground) 25%, transparent), transparent) left center / 0.75rem 100% no-repeat scroll,
+    radial-gradient(farthest-side at 100% 50%, color-mix(in oklch, var(--foreground) 25%, transparent), transparent) right center / 0.75rem 100% no-repeat scroll;
+}
 
 @theme inline {
     --font-heading: var(--font-sans);

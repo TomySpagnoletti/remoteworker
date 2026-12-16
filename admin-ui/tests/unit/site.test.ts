@@ -1,5 +1,9 @@
-import { describe, expect, it } from "vitest"
-import { adminServiceUrl, parseAdminServices, parseTailnetDomain, rememberedDomain, SERVICES_FILE, TAILNET_DOMAIN_MAX_AGE_MS } from "@/lib/site"
+import { execFileSync } from "node:child_process"
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { afterEach, describe, expect, it, vi } from "vitest"
+import { adminServiceUrl, parseAdminServices, parseTailnetDomain, rememberedDomain, SERVICES_FILE, TAILNET_DOMAIN_MAX_AGE_MS, tailnetDomain } from "@/lib/site"
 
 const SERVICES = "SERVICE_ADMIN=s-0a1b2c3d\nSERVICE_SIGNOZ=s-4e5f6a7b\nSERVICE_LANGFUSE=s-8c9d0e1f\nSERVICE_HAPPIER=s-2a3b4c5d\n"
 
@@ -17,6 +21,22 @@ describe("tailnet domain", () => {
     ["a suffix carrying a URL", status("Running", "evil.example/x")],
   ])("refuses %s", (_, json) => {
     expect(() => parseTailnetDomain(json)).toThrow()
+  })
+
+  it("accepts exactly the suffixes bash accepts with TAILNET_DOMAIN_PATTERN of scripts/worker-secret", () => {
+    const suffixes = ["example.ts.net", "tail-1a2b.ts.net", "a.b", "", "example", "example.ts.net.", ".example.ts.net", "Example.ts.net", "evil.example/x", "a..b", "exa mple.ts.net"]
+    const script = `eval "$(grep '^TAILNET_DOMAIN_PATTERN=' "$1")"; shift; for d; do [[ $d =~ $TAILNET_DOMAIN_PATTERN ]] && echo 1 || echo 0; done`
+    const bash = execFileSync("bash", ["-c", script, "bash", join(import.meta.dirname, "../../worker-scripts/worker-secret"), ...suffixes], { encoding: "utf8" }).trim().split("\n")
+    const accepted = (suffix: string) => {
+      try {
+        parseTailnetDomain(status("Running", suffix))
+        return "1"
+      } catch {
+        return "0"
+      }
+    }
+    expect(suffixes.map(accepted)).toEqual(bash)
+    expect(bash.slice(0, 3)).toEqual(["1", "1", "1"])
   })
 })
 
@@ -69,5 +89,22 @@ describe("rememberedDomain", () => {
     expect(second).toBe(first)
     expect(await read()).toEqual({ domain: "example.ts.net" })
     expect(reads).toBe(2)
+  })
+})
+
+describe("tailnet domain read", () => {
+  afterEach(() => vi.unstubAllEnvs())
+
+  it("runs tailscale status with PATH alone, never the UI secrets", async () => {
+    const bin = mkdtempSync(join(tmpdir(), "site-tailscale-"))
+    try {
+      writeFileSync(join(bin, "tailscale"), `#!/bin/sh\n[ "$*" = "status --json --peers=false" ] || exit 64\nprintf '{"BackendState": "Running", "MagicDNSSuffix": "%sexample.ts.net"}\\n' "\${SESSION_SECRET:+leaked.}"\n`)
+      chmodSync(join(bin, "tailscale"), 0o755)
+      vi.stubEnv("PATH", `${bin}:${process.env.PATH}`)
+      vi.stubEnv("SESSION_SECRET", "unit-session-secret")
+      expect(await tailnetDomain()).toEqual({ domain: "example.ts.net" })
+    } finally {
+      rmSync(bin, { recursive: true, force: true })
+    }
   })
 })

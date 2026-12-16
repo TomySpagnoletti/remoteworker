@@ -1,4 +1,4 @@
-import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { dirname } from "node:path"
 import { CLIS, INSTRUCTION_FILES, projectHostname, REPO_CONFIG_KEY, REPO_PATH_FILE, TAILSCALE_HOSTNAME_KEY, TOOL_VERSIONS_PATH, VNC_PASSWORD_PATH, WORKER_STATE_KEY, type Cli } from "@/lib/worker/commands"
 import { generateHost, type HostState } from "./generate"
@@ -10,7 +10,7 @@ export type ProjectFixture = {
   name: string
   repo: string
   hostname: string
-  status: "Running" | "Stopped"
+  status: "Running" | "Stopped" | "Starting" | "Bogus"
   deleting?: boolean
   tailscale: boolean
   reportedName?: string
@@ -63,7 +63,9 @@ export function takeRequests(name: string): string[] {
 }
 
 export function updateProject(name: string, change: Partial<ProjectFixture>): void {
-  writeFileSync(`${instanceDir(name)}/state.json`, JSON.stringify({ ...readProject(name), ...change }))
+  const state = `${instanceDir(name)}/state.json`
+  writeFileSync(`${state}.next`, JSON.stringify({ ...readProject(name), ...change }))
+  renameSync(`${state}.next`, state)
 }
 
 export function instanceOf(project: ProjectFixture) {

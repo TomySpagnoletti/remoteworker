@@ -25,10 +25,19 @@ export async function assertThrowaway(client: IncusClient, name: string): Promis
   return name
 }
 
+async function remove(client: IncusClient, instance: IncusInstance): Promise<void> {
+  if (instance.status !== "Stopped") await client.changeState(instance.name, "stop", true)
+  await client.deleteInstance(instance.name)
+  await purgeTelemetry(instance.name)
+}
+
 export async function removeThrowaways(client: IncusClient): Promise<void> {
-  for (const instance of (await client.listInstances()).filter(isOurs)) {
-    if (instance.status !== "Stopped") await client.changeState(instance.name, "stop", true)
-    await client.deleteInstance(instance.name)
-    await purgeTelemetry(instance.name)
+  for (const instance of (await client.listInstances()).filter(isOurs)) await remove(client, instance)
+}
+
+export async function removeCreatedProjects(client: IncusClient, created: Record<string, string>): Promise<void> {
+  for (const [name, repo] of Object.entries(created)) {
+    const instance = await client.getInstance(name)
+    if (instance?.config[REPO_CONFIG_KEY] === repo) await remove(client, instance)
   }
 }

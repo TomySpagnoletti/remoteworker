@@ -2,20 +2,64 @@
 set -uo pipefail
 dir=$(dirname "$(readlink -f "$0")")
 . "$dir/test-lib.sh"
+
+unit=$(mktemp -d) || exit 1
+domain_case() { ( eval "$(sed -n '/^TAILNET_DOMAIN_PATTERN=/p' "$dir/worker-secret"; sed -n '/^tailnet_domain() {$/,/^}$/p' "$dir/worker-refresh")"; [ "$2" = loaded ] || TAILNET_DOMAIN_PATTERN=; suffix=$1; in_ct() { printf '{"MagicDNSSuffix": "%s"}' "$suffix"; }; tailnet_domain && echo " accepted" || echo refused ) | paste -sd' '; }
+check "a tailnet domain read from admin is used only when it matches the pattern of worker-secret" equals "$(domain_case tail0123.ts.net loaded)" "tail0123.ts.net accepted"
+for bad in "x@169.254.169.254" "evil.example/ -o /etc/x" "Tail.ts.net" "ts" "" "a.b c.d"; do
+  check "tailnet domain '$bad' from admin refused" equals "$(domain_case "$bad" loaded)" refused
+done
+check "no tailnet domain accepted without the pattern of worker-secret" equals "$(domain_case tail0123.ts.net missing)" refused
+replay_case() {
+  (
+    eval "$(sed -n '/^STATUS_FIELD_MAX=/p; /^KEEP_RUNS=/p; /^clean() {$/,/^}$/p; /^line() /p; /^lines_of() /p; /^mail_settled() {$/,/^}$/p; /^delivered() /p; /^owner_alive() {$/,/^}$/p; /^newest_run() /p; /^report_run() {$/,/^}$/p; /^report_orphans() {$/,/^}$/p' "$dir/worker-refresh")"
+    STATE=$unit RUNS=$unit/runs REPORT_LOCK=$unit/report.lock NOTIFY=$unit/notify ADMIN_STATUS_DIR=/var/lib/worker-refresh RUN=$unit/runs/current
+    publish() { cp "$1/status" "$unit/admin-$2"; }
+    printf '#!/bin/sh\necho "$1" >>%s/mails\ncat >/dev/null\necho m-1\n' "$unit" >"$NOTIFY"
+    chmod 755 "$NOTIFY"
+    run() { mkdir -p "$RUNS/$1" && echo status >"$RUNS/$1/report" && line "$RUNS/$1" run "$2" && touch "$RUNS/$1/finished"; }
+    run 20000101T000000-old "FAILED: older run, report not delivered"
+    run 20000102T000000-new "newer run, delivered"
+    echo 1 >"$RUNS/20000102T000000-new/published"
+    cp "$RUNS/20000102T000000-new/status" "$unit/admin-status"
+    cp "$RUNS/20000102T000000-new/status" "$unit/status"
+    report_orphans >/dev/null 2>&1
+    old=$RUNS/20000101T000000-old new=$RUNS/20000102T000000-new
+    cmp -s "$unit/admin-status" "$new/status" && cmp -s "$unit/status" "$new/status" && echo "newest kept in admin and on the host"
+    [ "$(cat "$old/published")" = "$(lines_of "$old")" ] && [ -s "$old/mail" ] && echo "replayed run recorded as published and mailed"
+    grep -q " publish  *superseded by the later run 20000102T000000-new, not copied to admin:/var/lib/worker-refresh/status nor to $unit/status$" "$old/status" && echo "superseded noted"
+    echo "mails $(cat "$unit/mails")"
+    run 20000103T000000-last "FAILED: newest run, report not delivered"
+    report_orphans >/dev/null 2>&1
+    cmp -s "$unit/admin-status" "$RUNS/20000103T000000-last/status" && cmp -s "$unit/status" "$RUNS/20000103T000000-last/status" && echo "a newer replayed run is published"
+    run 20000105T000000-later "FAILED: maintenance lock held, nothing done"
+    run 20000104T000000-own "started before the later run, finished after it"
+    report_run "$RUNS/20000104T000000-own" >/dev/null 2>&1
+    cmp -s "$unit/admin-status" "$RUNS/20000104T000000-own/status" && cmp -s "$unit/status" "$RUNS/20000104T000000-own/status" && echo "a run's own report is published even after a later-started run finished"
+  )
+}
+check "a replayed run never overwrites the status of a later run of the same report name" equals "$(replay_case)" "newest kept in admin and on the host
+replayed run recorded as published and mailed
+superseded noted
+mails worker-refresh FAILED
+a newer replayed run is published
+a run's own report is published even after a later-started run finished"
+rm -r "$unit"
+
 TW=/usr/local/sbin/worker-throwaway
 REAL=/var/lib/worker-refresh
-T=$(mktemp -d /root/defer-test.XXXXXX)
 ADMIN_DIR=/root/defer-test-status-$$
 exec 8>/run/lock/worker-refresh.lock
 flock -n 8 || { echo "FAIL worker-refresh or worker-backup holds /run/lock/worker-refresh.lock"; exit 1; }
 NAME=$($TW launch t-defer $$) || exit 1
+T=
 cleanup() {
-  incus --project projects exec "$NAME" -- pkill -u dev -f defer-agent.py </dev/null
   $TW drop "$NAME" >/dev/null || miss "$NAME not dropped"
   incus --project default exec admin -- rm -rf "$ADMIN_DIR" </dev/null
-  rm -rf "$T"
+  [ -z "$T" ] || rm -rf "$T"
 }
 trap cleanup EXIT
+T=$(mktemp -d /root/defer-test.XXXXXX) || exit 1
 in_ct() { incus --project projects exec "$NAME" -- "$@" </dev/null; }
 DEV_UID=$(in_ct id -u dev)
 incus --project projects config unset "$NAME" user.worker-refresh </dev/null
@@ -43,7 +87,8 @@ mails() { wc -l <"$T/mails" 2>/dev/null || echo 0; }
 
 agent() {
   incus --project projects exec "$NAME" -- sudo -H -u dev sh -c 'cat >/tmp/defer-agent.py; cd /tmp; setsid python3 /tmp/defer-agent.py "$1" </dev/null >/dev/null 2>&1 &' _ "$1" <<'PY'
-import subprocess, sys, time
+import os, subprocess, sys, time
+open("/tmp/defer-agent.pid", "w").write(str(os.getpid()))
 hook = lambda action, payload: subprocess.run(["/usr/local/bin/agent-turn", action, "claude"], input=payload.encode())
 hook("start", '{"session_id": "s-defer"}')
 if sys.argv[1] == "malformed":
@@ -67,7 +112,7 @@ retry
 check "second retry: alert recalled without ACTION NEEDED" sh -c 'case $1 in *"skipped: agent working: "*"alert sent "*) case $1 in *"ACTION NEEDED"*) exit 1 ;; esac ;; *) echo "     got $1"; exit 1 ;; esac' _ "$(line_of)"
 check "second retry: no new mail" equals "$(mails)" 1
 
-in_ct pkill -u dev -f defer-agent.py
+in_ct sh -c 'kill "$(cat /tmp/defer-agent.pid)" && rm /tmp/defer-agent.pid'
 retry
 check "agent gone: deferred project updated by the retry run" sh -c 'case $1 in *"ok (guest-reported)"*) ;; *) echo "     got $1"; exit 1 ;; esac' _ "$(line_of)"
 check "agent gone: deferral removed" test ! -e "$T/state/deferred/$NAME"

@@ -10,6 +10,10 @@ import traceback
 RUN_TAG = re.compile(r"run-\d{8}T\d{6}Z")
 NIGHTLY = ("incus-db", "files")
 THROWAWAY = "user.worker-throwaway"
+THROWAWAY_NAME = re.compile(r"^t-[a-z0-9-]{1,38}$")
+THROWAWAY_MARK = re.compile(r"^[0-9a-f-]{36}:[0-9]+:[0-9]+:[0-9]+$")
+THROWAWAY_STATE = "/var/lib/worker-throwaway"
+THROWAWAY_PROJECT = "projects"
 
 
 # summary.json carries codes and arguments, translated by the admin UI; English text is rendered from this table for status lines and mails only
@@ -17,6 +21,7 @@ MESSAGES = {
     "restic_backup_failed": "restic backup exited {exit}",
     "restic_backup_rejected": "restic backup exited {exit}, {read_bytes} read, {added_bytes} stored, {seconds}, snapshot {snapshot}",
     "last_success_not_recorded": "{run} committed but not recorded in {file}",
+    "integrity_not_recorded": "check result not recorded in {file}",
     "summary_not_published": "summary of {run} not built or not copied to admin:{path}, see {log}",
     "interrupted": "interrupted during {step}",
     "unit_failed": "worker-backup@{mode}.service failed, was killed, timed out or never got the lock, see journalctl -u worker-backup@{mode}",
@@ -55,6 +60,7 @@ MESSAGES = {
     "run_dir_not_created": "cannot create an empty {dir}",
     "helper_failed": "worker-backup-helper {command} exited {exit}, traceback in the run log",
     "unlock_failed": "restic unlock (stale locks of killed runs) failed",
+    "name_refused": "name holds white space, control characters or a backslash (shown escaped), not exported",
     "volume_shared": "attached to several instances ({users}), one volume belongs to one instance: not exported",
     "no_export": "no export in {run} ({causes}) nor in an earlier committed run",
     "earlier_export_incomplete": "no export in {run} ({causes}), and the earlier export of {earlier} lacks one of its volumes",
@@ -101,7 +107,6 @@ def render(m):
     return text + ": " + m["diagnostic"] if m.get("diagnostic") else text
 
 
-# words: [key=value...] [+ <nested code> <its words>] [-- diagnostic]; a list key repeats, the nested message becomes causes
 def parse_message(code, words):
     if code not in MESSAGES:
         raise ValueError("unknown message code %s" % code)
@@ -131,8 +136,11 @@ def parse_message(code, words):
 
 def append_failure(path, step, m):
     if os.path.isdir(os.path.dirname(path)):
+        entry = json.dumps(dict(m, step=step))
+        if os.path.exists(path) and entry in open(path).read().splitlines():
+            return
         with open(path, "a") as f:
-            f.write(json.dumps(dict(m, step=step)) + "\n")
+            f.write(entry + "\n")
 
 
 def load(path):
@@ -171,8 +179,20 @@ def dependencies(instance, projects):
     return [(dev["pool"], volume_project(instance["project"], projects), dev["source"]) for dev in instance["expanded_devices"].values() if dev.get("type") == "disk" and dev.get("pool") and dev.get("source")]
 
 
+def throwaway(instance):
+    mark = (instance.get("config") or {}).get(THROWAWAY, "")
+    if instance["project"] != THROWAWAY_PROJECT or not THROWAWAY_NAME.fullmatch(instance["name"]) or not THROWAWAY_MARK.fullmatch(mark):
+        return False
+    try:
+        with open(os.path.join(THROWAWAY_STATE, instance["name"])) as f:
+            state = f.read().split()
+    except OSError:
+        return False
+    return len(state) == 2 and mark == "%s:%s" % (state[1], state[0])
+
+
 def backed_up(instances):
-    return [i for i in instances if THROWAWAY not in (i.get("config") or {})]
+    return [i for i in instances if not throwaway(i)]
 
 
 def shared_volumes(instances, projects, pool):
@@ -180,7 +200,7 @@ def shared_volumes(instances, projects, pool):
     for i in instances:
         for dpool, p, n in dependencies(i, projects):
             if dpool == pool:
-                users.setdefault((p, n), []).append("%s/%s" % (i["project"], i["name"]))
+                users.setdefault((p, n), []).append(escaped("%s/%s" % (i["project"], i["name"])))
     return {k: sorted(v) for k, v in users.items() if len(v) > 1}
 
 
@@ -201,8 +221,29 @@ def targets(instances, volumes, projects, pool, excluded):
     return out
 
 
+def unsafe(text):
+    return any(c.isspace() or not c.isprintable() or c == "\\" for c in text)
+
+
+def escaped(text):
+    return "".join(c if c.isprintable() and not c.isspace() and c != "\\" else "\\x%02x" % ord(c) if ord(c) < 0x100 else "\\u%04x" % ord(c) if ord(c) < 0x10000 else "\\U%08x" % ord(c) for c in text) if unsafe(text) else text
+
+
 def element(kind, project, name):
+    project, name = escaped(project), escaped(name)
     return "%s/%s.tar" % (project, name) if kind == "instance" else "%s/volumes/%s.tar" % (project, name)
+
+
+def target_line(kind, project, name):
+    return "refused\t%s\t%s" % (escaped(project), element(kind, project, name)) if unsafe(project) or unsafe(name) else "%s\t%s\t%s" % (kind, project, name)
+
+
+def read_targets(path):
+    return [tuple(line.rstrip("\n").split("\t")) for line in open(path) if line.strip()] if os.path.exists(path) else []
+
+
+def target_element(target):
+    return target[2] if target[0] == "refused" else element(*target)
 
 
 def run_tag(snapshot):
@@ -241,8 +282,8 @@ def weekly_manifest(run, pool, fresh, items, instances, projects, prior, origin)
     for i in sorted(instances, key=lambda i: (i["project"], i["name"])):
         own = element("instance", i["project"], i["name"])
         deps = dependencies(i, projects)
-        conflicts = [message("volume_also_attached", {"volume": "%s/%s" % (p, n), "others": [u for u in shared[(p, n)] if u != "%s/%s" % (i["project"], i["name"])]}) for dp, p, n in deps if dp == pool and (p, n) in shared]
-        blocked = conflicts or [message("volume_not_exported", {"volume": "%s/%s/%s" % d}) for d in deps if d[0] != pool or element("volume", d[1], d[2]) not in fresh]
+        conflicts = [message("volume_also_attached", {"volume": escaped("%s/%s" % (p, n)), "others": [u for u in shared[(p, n)] if u != escaped("%s/%s" % (i["project"], i["name"]))]}) for dp, p, n in deps if dp == pool and (p, n) in shared]
+        blocked = conflicts or [message("volume_not_exported", {"volume": escaped("%s/%s/%s" % d)}) for d in deps if d[0] != pool or element("volume", d[1], d[2]) not in fresh]
         if own in fresh and not blocked:
             needs = [volume_entry(pool, p, n, fresh[element("volume", p, n)]) for _, p, n in deps]
             instance_entries.append({"project": i["project"], "name": i["name"], "path": "/" + own, "snapshot": fresh[own], "volumes": [{k: v[k] for k in ("project", "pool", "name", "snapshot")} for v in needs]})
@@ -258,7 +299,7 @@ def weekly_manifest(run, pool, fresh, items, instances, projects, prior, origin)
         needs = []
         for v in kept["volumes"]:
             versions = prior_volumes.get((v["project"], v["name"]), {})
-            needs.append(versions.get(v["snapshot"]) if "snapshot" in v else next(iter(versions.values()), None) if len(versions) == 1 else None)
+            needs.append(versions.get(v["snapshot"]))
         if not all(needs):
             notes[own] = message("earlier_export_incomplete", {"run": run, "causes": reasons, "earlier": [origin.get(kept["snapshot"])]})
             continue
@@ -302,7 +343,7 @@ def nightly_manifest(run, fresh, prior, origin):
 
 def referenced(doc):
     if doc["mode"] == "weekly":
-        return [e["snapshot"] for k in ("volumes", "instances") for e in doc[k]] + [v["snapshot"] for i in doc["instances"] for v in i["volumes"] if "snapshot" in v]
+        return [e["snapshot"] for k in ("volumes", "instances") for e in doc[k]] + [v["snapshot"] for i in doc["instances"] for v in i["volumes"]]
     return [doc[name]["snapshot"] for name in NIGHTLY if name in doc]
 
 
@@ -373,8 +414,9 @@ CHECKS = ("structure", "remote_hash", "restore")
 def integrity(path, check, ok, m):
     if check not in CHECKS or ok not in ("ok", "failed"):
         raise ValueError("integrity %s %s: unknown check or result" % (check, ok))
-    doc = load(path) if os.path.exists(path) else {}
-    doc = {c: doc.get(c) for c in CHECKS}
+    doc = load(path) if os.path.exists(path) else {c: None for c in CHECKS}
+    if set(doc) != set(CHECKS):
+        raise ValueError("%s holds %s, not the checks %s" % (path, sorted(doc), list(CHECKS)))
     doc[check] = dict(m, at=now_iso(), ok=ok == "ok")
     write_json(path, doc)
 
@@ -408,7 +450,7 @@ def record(mode, run, rc, committed, pool, d):
     if mode == "nightly":
         names = list(NIGHTLY)
     else:
-        names = {element(*t) for t in (tuple(line.split()) for line in open(path("targets")) if line.strip())} if os.path.exists(path("targets")) else set()
+        names = {target_element(t) for t in read_targets(path("targets"))}
         names |= {element("instance", i["project"], i["name"]) for i in instances} | deleted
         names |= {element("volume", p, n) for p, n in shared_volumes(instances, projects, pool)}
         names = sorted(names)
@@ -453,8 +495,8 @@ def write_manifest(mode, run, pool, d):
     prior = load(path("previous.json")) if os.path.exists(path("previous.json")) else None
     if mode == "weekly":
         deleted = {line.strip() for line in open(path("deleted"))} if os.path.exists(path("deleted")) else set()
-        items = [t for t in (tuple(line.split()) for line in open(path("targets")) if line.strip()) if element(*t) not in deleted]
-        instances = [i for i in backed_up(load(path("instances.json"))) if element("instance", i["project"], i["name"]) not in deleted]
+        items = [t for t in read_targets(path("targets")) if t[0] != "refused" and element(*t) not in deleted]
+        instances = [i for i in backed_up(load(path("instances.json"))) if not unsafe(i["project"]) and not unsafe(i["name"]) and element("instance", i["project"], i["name"]) not in deleted]
         doc, notes = weekly_manifest(run, pool, fresh, items, instances, load(path("projects.json")), prior, origin)
     else:
         doc, notes = nightly_manifest(run, fresh, prior, origin)
@@ -476,8 +518,8 @@ def main(cmd, args):
             return 1
         print(line)
     elif cmd == "targets":
-        for kind, project, name in targets(load(args[0]), load(args[1]), load(args[2]), args[3], set(args[4:])):
-            print(kind, project, name)
+        for t in targets(load(args[0]), load(args[1]), load(args[2]), args[3], set(args[4:])):
+            print(target_line(*t))
     elif cmd == "previous":
         sid = previous(json.load(sys.stdin), args[0])
         if sid:
@@ -513,8 +555,6 @@ def main(cmd, args):
         m = parse_message(code, args[3:])
         append_failure(failures, step, m)
         print(render(m))
-    elif cmd == "render":
-        print(render(parse_message(args[0], args[1:])))
     elif cmd == "integrity":
         path, check, ok, code = args[:4]
         m = parse_message(code, args[4:])
@@ -538,7 +578,7 @@ def main(cmd, args):
     elif cmd == "backups":
         print(" ".join(u.rsplit("/", 1)[1] for u in json.load(sys.stdin)))
     else:
-        print("usage: worker-backup-helper summary|targets|previous|manifest|kept|forget|hashes|fail|render|integrity|record|report|listed|busy|backups ...", file=sys.stderr)
+        print("usage: worker-backup-helper summary|targets|previous|manifest|kept|forget|hashes|fail|integrity|record|report|listed|busy|backups ...", file=sys.stderr)
         return 2
     return 0
 

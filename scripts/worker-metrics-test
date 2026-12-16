@@ -954,7 +954,7 @@ class Automation(Base):
 
     def test_alert_rules_state(self):
         saved = metrics.output
-        answer = {"expected": ["A", "B"], "rules": [{"alert": "A", "state": "inactive", "disabled": False, "frequency": "1m0s"}, {"alert": "B", "state": "firing", "disabled": False, "frequency": "1m0s"}, {"alert": "extra", "state": "inactive", "disabled": False, "frequency": "5m0s"}]}
+        answer = {"expected": {"B": "1m0s", "A": "1m0s"}, "rules": [{"alert": "A", "state": "inactive", "disabled": False}, {"alert": "B", "state": "firing", "disabled": False}, {"alert": "extra", "state": "inactive", "disabled": False}]}
         metrics.output = lambda cmd, timeout=30: json.dumps(answer)
         mechanism = {"group": "monitoring", "id": "alert-rules", "signoz_rules": True, "grace_s": 300}
         try:
@@ -964,8 +964,13 @@ class Automation(Base):
             answer["rules"].pop(0)
             e = metrics.mechanism_entry(mechanism, self.NOW)
             self.assertEqual((e["verdict"], e["details"]["missing"], e["details"]["disabled"], e["last_run"]["detail"]["code"]), ("failed", ["A"], ["B"], "rules_unhealthy"))
-            answer["rules"] = [{"alert": "A", "state": "inactive", "disabled": False, "frequency": "1m0s"}, {"alert": "B", "state": "pending", "disabled": False, "frequency": "1m0s"}]
-            self.assertEqual(metrics.mechanism_entry(mechanism, self.NOW)["last_run"]["detail"]["code"], "rules_evaluating")
+            answer["rules"] = [{"alert": "A", "state": "recovering", "disabled": False}, {"alert": "B", "state": "pending", "disabled": False}]
+            answer["expected"]["A"] = "5m0s"
+            e = metrics.mechanism_entry(mechanism, self.NOW)
+            self.assertEqual((e["verdict"], e["schedule"]["every_s"], e["last_run"]["detail"]["code"]), ("ok", 300, "rules_evaluating"))
+            answer["rules"][0]["state"] = "nodata"
+            e = metrics.mechanism_entry(mechanism, self.NOW)
+            self.assertEqual((e["verdict"], e["details"]["unhealthy"]), ("failed", ["A"]))
         finally:
             metrics.output = saved
         self.assertEqual([metrics.duration_s(t) for t in ("1m0s", "5m0s", "1h0m0s", "30s")], [60, 300, 3600, 30])

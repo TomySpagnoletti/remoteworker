@@ -4,12 +4,203 @@ set -uo pipefail
 TW=/usr/local/sbin/worker-throwaway
 STATE=/var/lib/worker-throwaway
 BAD=t-AAAA
+CANARY=/root/worker-throwaway-canary-$$
 config() { incus --project projects config get "$1" "$2" </dev/null; }
 exists() { [ -n "$(incus --project projects list "^$1\$" -f csv -c n </dev/null)" ]; }
 absent() { ! exists "$1"; }
 code() { "$@" >/dev/null 2>&1; echo $?; }
-purge_case() { ( eval "$(sed -n '/^langfuse_purge() {$/,/^}$/p' "$TW")"; incus() { head -c 1000000 /dev/zero | tr '\0' 9; head -c 1000000 /dev/zero | tr '\0' 9 >&2; }; langfuse_purge t-x 1000000000 2>"$1" | wc -c; wc -c <"$1"; rm -f "$1" ) | paste -sd' '; }
-check "the Langfuse purge reads at most 64 bytes of answer and 4096 of errors from admin" equals "$(purge_case "$(mktemp)")" "64 4096"
+functions() { sed -n '/^[A-Z_]*=/p; /^[a-z_]*() {.*}$/p; /^[a-z_]*() {$/,/^}$/p' "$TW"; }
+unit=$(mktemp -d) || exit 1
+fake_bin() { mkdir -p "$unit/bin" && printf '#!/bin/sh\necho "incus $*" >>%s/calls\n%s\n' "$unit" "$1" >"$unit/bin/incus" && printf '#!/bin/sh\necho "timeout $*" >>%s/calls\nexec %s "$@"\n' "$unit" "$(command -v timeout)" >"$unit/bin/timeout" && chmod 755 "$unit/bin/incus" "$unit/bin/timeout" && : >"$unit/calls"; }
+purge_case() { ( eval "$(functions)"; fake_bin 'head -c 1000000 /dev/zero | tr "\\0" 9; head -c 1000000 /dev/zero | tr "\\0" 9 >&2'; PATH=$unit/bin:$PATH langfuse_purge t-x 1000000000 2>"$unit/err" | wc -c; wc -c <"$unit/err" ) | paste -sd' '; }
+check "the Langfuse purge reads at most 64 bytes of answer and 4096 of errors from admin" equals "$(purge_case)" "64 4096"
+eval "$(sed -n '/^[A-Z_]*=/p' "$TW")"
+check "the Langfuse purge is bounded in admin and on the host" equals "$(grep -E '^(timeout|incus) ' "$unit/calls" | sed 's/ *$//')" "timeout -k 10 $((LANGFUSE_PURGE_BUDGET + ADMIN_KILL_GRACE + 30)) incus --project default exec admin -- timeout -k $ADMIN_KILL_GRACE $LANGFUSE_PURGE_BUDGET bash -c
+incus --project default exec admin -- timeout -k $ADMIN_KILL_GRACE $LANGFUSE_PURGE_BUDGET bash -c"
+bound_case() { ( eval "$(functions)"; fake_bin 'while [ "$1" != -- ]; do shift; done; shift; exec "$@"'; start=$SECONDS; PATH=$unit/bin:$PATH in_admin 1 "$ADMIN_KILL_GRACE" sleep 20; echo "exit $? within $((SECONDS - start < 10)) $(grep -c "^timeout -k $ADMIN_KILL_GRACE 1 sleep 20\$" "$unit/calls")" ); }
+check "a call into admin past its budget is killed in admin" equals "$(bound_case)" "exit 124 within 1 1"
+signoz_case() { ( eval "$(functions)"; fake_bin 'exit 0'; STATE=$unit/state; mkdir -p "$STATE"; echo "1000 b:1:1 2000" >"$STATE/t-x"; langfuse_purge() { echo 0; }; PATH=$unit/bin:$PATH purge t-x; grep -c "^timeout -k 10 $((SIGNOZ_PURGE_BUDGET + SIGNOZ_KILL_GRACE + 30)) incus --project default exec admin -- timeout -k $SIGNOZ_KILL_GRACE $SIGNOZ_PURGE_BUDGET /usr/local/sbin/signoz-purge project t-x$" "$unit/calls"; rm -r "$STATE" ); }
+check "the SigNoz purge is bounded in admin and on the host" equals "$(signoz_case)" 1
+check "a SigNoz purge past its budget keeps the STOP_WAIT_SECONDS of its cleanup before being killed" sh -c '[ "$1" = "$2" ] && [ "$3" -gt "$2" ]' _ "$(sed -n 's/^STOP_WAIT_SECONDS=//p' "$(dirname "$(readlink -f "$0")")/signoz-purge")" "$SIGNOZ_STOP_WAIT" "$SIGNOZ_KILL_GRACE"
+signoz_noise_case() { ( eval "$(functions)"; fake_bin 'head -c 1000000 /dev/zero | tr "\\0" 9 >&2'; STATE=$unit/state; mkdir -p "$STATE"; echo "1000 b:1:1 2000" >"$STATE/t-x"; langfuse_purge() { echo 0; }; schedule_recheck() { :; }; PATH=$unit/bin:$PATH purge t-x 2>"$unit/err"; echo "exit $? bytes $(tr -cd 9 <"$unit/err" | wc -c | tr -d ' ')"; rm -r "$STATE" ); }
+check "the SigNoz purge reads at most $ADMIN_STDERR_MAX bytes of errors from admin, drains the rest and still succeeds, the output complete when it returns" equals "$(signoz_noise_case)" "exit 0 bytes $ADMIN_STDERR_MAX"
+forged_state_case() { ( eval "$(functions)"; fake_bin 'exit 0'; STATE=$unit/state; mkdir -p "$STATE"; echo "x[\$(>$unit/canary)] b:1:1 2000" >"$STATE/t-x"; PATH=$unit/bin:$PATH purge t-x 2>&1; echo "exit $? calls $(grep -c . "$unit/calls") canary $([ -e "$unit/canary" ] && echo run || echo absent)"; rm -r "$STATE" ); }
+check "purge refuses a state file whose creation time is not a number, nothing evaluated" equals "$(forged_state_case)" "worker-throwaway: t-x has no recorded creation and deletion time
+exit 1 calls 0 canary absent"
+sweep_case() {
+  (
+    eval "$(functions)"
+    STATE=$unit/state SWEEP_LOCK=$unit/sweep.lock STATE_LOCK=$unit/state.lock
+    mkdir -p "$STATE"
+    echo "1 00000000-0000-0000-0000-000000000000:1:1 2000" >"$STATE/t-old"
+    incus() {
+      echo "incus $*" >>"$unit/calls"
+      case "$*" in
+        "--project projects list -f csv -c n") printf '%s\n' web t-forged t-short t-rex t-old ;;
+        "--project projects list ^t-old\$ -f csv -c n") echo t-old ;;
+        "--project projects config get t-rex $KEY") echo "00000000-0000-0000-0000-000000000000:1:1:1" ;;
+        "--project projects config get t-old $KEY") echo "00000000-0000-0000-0000-000000000000:1:1:1" ;;
+        "--project projects config get web $KEY") echo "00000000-0000-0000-0000-000000000000:1:1:1" ;;
+        "--project projects config get t-forged $KEY") echo "x:1:1:KEY[\$(>$unit/canary)]" ;;
+        "--project projects config get t-short $KEY") echo "00000000-0000-0000-0000-000000000000:1:1" ;;
+        *) return 1 ;;
+      esac
+    }
+    : >"$unit/calls"
+    sweep 2>&1
+    echo "exit $? state $(ls "$STATE" | paste -sd,) other calls $(grep -vc -e ' list ' -e ' config get ' "$unit/calls") canary $([ -e "$unit/canary" ] && echo run || echo absent)"
+    rm -r "$STATE"
+  )
+}
+check "sweep leaves untouched a marked instance not named t-*, a malformed mark, a forged mark without state file and an instance named like a deleted throwaway whose state waits for the Langfuse recheck, nothing evaluated" equals "$(sweep_case)" "worker-throwaway: web carries user.worker-throwaway but is not named like a throwaway or its mark is not <boot id>:<pid>:<start time>:<epoch>, left untouched
+worker-throwaway: t-forged carries user.worker-throwaway but is not named like a throwaway or its mark is not <boot id>:<pid>:<start time>:<epoch>, left untouched
+worker-throwaway: t-short carries user.worker-throwaway but is not named like a throwaway or its mark is not <boot id>:<pid>:<start time>:<epoch>, left untouched
+worker-throwaway: t-rex carries user.worker-throwaway but $unit/state/t-rex does not record it as a running throwaway with that mark, left untouched
+worker-throwaway: t-old carries user.worker-throwaway but $unit/state/t-old does not record it as a running throwaway with that mark, left untouched
+exit 1 state t-old other calls 0 canary absent"
+drop_case() {
+  (
+    eval "$(functions)"
+    STATE=$unit/state
+    mkdir -p "$STATE"
+    echo "1 00000000-0000-0000-0000-000000000000:1:1 2000" >"$STATE/t-old"
+    incus() {
+      echo "incus $*" >>"$unit/calls"
+      case "$*" in
+        "--project projects list ^t-old\$ -f csv -c n") echo t-old ;;
+        "--project projects config get t-old $KEY") echo "00000000-0000-0000-0000-000000000000:1:1:1" ;;
+        *) return 1 ;;
+      esac
+    }
+    : >"$unit/calls"
+    drop t-old 2>&1
+    echo "exit $? other calls $(grep -vc -e ' list ' -e ' config get ' "$unit/calls")"
+    rm -r "$STATE"
+  )
+}
+check "drop refuses an instance named like a deleted throwaway whose state waits for the Langfuse recheck" equals "$(drop_case)" "worker-throwaway: t-old carries user.worker-throwaway but $unit/state/t-old does not record it as a running throwaway with that mark, left untouched
+exit 1 other calls 0"
+retire_case() {
+  (
+    eval "$(functions)"
+    STATE=$unit/state STATE_LOCK=$unit/state.lock STATE_LOCK_WAIT=1
+    mkdir -p "$STATE"
+    echo "1 00000000-0000-0000-0000-000000000000:1:1" >"$STATE/t-y"
+    incus() { :; }
+    flock "$STATE_LOCK" sleep 5 &
+    holder=$!
+    sleep 1
+    ( retire t-y "$STATE_LOCK_WAIT" ) 8>"$STATE_LOCK"
+    echo "exit $? state $(cat "$STATE/t-y")"
+    wait "$holder"
+    ( retire t-y "$STATE_LOCK_WAIT" ) 8>"$STATE_LOCK"
+    echo "exit $? deletion time recorded $(read -r _ _ deleted <"$STATE/t-y"; [ -n "$deleted" ] && echo yes || echo no)"
+    rm -r "$STATE"
+  )
+}
+check "sweep does not retire a launch's state file while that launch holds the state lock" equals "$(retire_case 2>&1)" "worker-throwaway: $unit/state.lock busy, t-y left for the next sweep
+exit 4 state 1 00000000-0000-0000-0000-000000000000:1:1
+exit 0 deletion time recorded yes"
+launch_case() {
+  (
+    eval "$(functions)"
+    fake_bin 'case " $* " in *" launch "*) exec sleep 20 ;; esac'
+    STATE=$unit/state STATE_LOCK=$unit/state.lock LAUNCH_BUDGET=1
+    start=$SECONDS
+    ( PATH=$unit/bin:$PATH launch t-l $$ ) 2>&1 | sed 's/t-l-[0-9a-f]*/t-l-<hex>/'
+    echo "exit ${PIPESTATUS[0]} within $((SECONDS - start < 10)) state words $(cat "$STATE"/t-l-* | wc -w | tr -d ' ') lock free $(flock -n "$STATE_LOCK" true && echo yes || echo no)"
+    rm -r "$STATE"
+  )
+}
+check "launch gives up on an instance creation past its budget, keeping the state file for the sweep and releasing the state lock" equals "$(launch_case)" "worker-throwaway: t-l-<hex> not created (incus launch failed or passed 1 s), left to the sweep through its state file
+exit 1 within 1 state words 2 lock free yes"
+deleted_case() {
+  (
+    eval "$(functions)"
+    STATE=$unit/state STATE_LOCK=$unit/state.lock STATE_LOCK_WAIT=600
+    mkdir -p "$STATE"
+    echo "1 00000000-0000-0000-0000-000000000000:1:1 2000" >"$STATE/t-z"
+    incus() { :; }
+    flock "$STATE_LOCK" sleep 5 &
+    holder=$!
+    sleep 1
+    start=$SECONDS
+    ( retire t-z "$STATE_LOCK_WAIT" ) 8>"$STATE_LOCK"
+    echo "exit $? within $((SECONDS - start < 3))"
+    wait "$holder"
+    rm -r "$STATE"
+  )
+}
+check "the purge of a deleted throwaway does not wait for the state lock" equals "$(deleted_case 2>&1)" "exit 0 within 1"
+lock_timeout_case() {
+  (
+    eval "$(functions)"
+    STATE=$unit/state SWEEP_LOCK=$unit/sweep.lock STATE_LOCK=$unit/state.lock STATE_LOCK_WAIT=2
+    mkdir -p "$STATE"
+    for n in t-a t-b t-c; do echo "1 00000000-0000-0000-0000-000000000000:1:1" >"$STATE/$n"; done
+    incus() { :; }
+    flock "$STATE_LOCK" sleep 8 &
+    holder=$!
+    sleep 1
+    start=$SECONDS
+    sweep 2>&1
+    echo "exit $? within $((SECONDS - start < 5))"
+    wait "$holder"
+    rm -r "$STATE"
+  )
+}
+check "after a first state lock timeout, the sweep stops waiting for that lock and fails" equals "$(lock_timeout_case)" "worker-throwaway: $unit/state.lock busy, t-a left for the next sweep
+worker-throwaway: $unit/state.lock busy, t-b left for the next sweep
+worker-throwaway: $unit/state.lock busy, t-c left for the next sweep
+exit 1 within 1"
+full_disk_case() {
+  (
+    eval "$(functions)"
+    fake_bin 'exit 0'
+    STATE=$unit/state STATE_LOCK=$unit/state.lock
+    mkdir -p "$STATE"
+    echo "1 00000000-0000-0000-0000-000000000000:1:1" >"$STATE/t-w"
+    incus() { :; }
+    out=$( ( trap '' XFSZ; ulimit -f 0; PATH=$unit/bin:$PATH launch t-f $$ ) 2>&1 )
+    echo "launch exit $? message $(grep -c '^worker-throwaway: state file of t-f-[0-9a-f]* not written$' <<<"$out") instance calls $(grep -c . "$unit/calls")"
+    out=$( ( trap '' XFSZ; ulimit -f 0; retire t-w 1 ) 8>"$STATE_LOCK" 2>&1 )
+    echo "retire exit $? message $(grep -c '^worker-throwaway: state file of t-w not written$' <<<"$out")"
+    echo "entries $(ls -A "$STATE" | paste -sd,) t-w $(cat "$STATE/t-w")"
+    rm -r "$STATE"
+  )
+}
+check "a state file write that fails (full disk) stops the launch before any instance and leaves the previous state intact, no temporary file left" equals "$(full_disk_case)" "launch exit 1 message 1 instance calls 0
+retire exit 1 message 1
+entries t-w t-w 1 00000000-0000-0000-0000-000000000000:1:1"
+orphan_case() {
+  (
+    eval "$(functions)"
+    STATE=$unit/state SWEEP_LOCK=$unit/sweep.lock STATE_LOCK=$unit/state.lock
+    mkdir -p "$STATE"
+    echo "1 00000000-0000-0000-0000-000000000000:1:1" >"$STATE/t-orph"
+    incus() {
+      echo "incus $*" >>"$unit/calls"
+      case "$*" in
+        "--project projects list -f csv -c n"|"--project projects list ^t-orph\$ -f csv -c n") echo t-orph ;;
+        "--project projects config get t-orph $KEY") ;;
+        *) return 1 ;;
+      esac
+    }
+    : >"$unit/calls"
+    sweep 2>&1
+    echo "exit $? state $(ls "$STATE" | paste -sd,) other calls $(grep -vc -e ' list ' -e ' config get ' "$unit/calls")"
+    rm -r "$STATE"
+  )
+}
+check "sweep reports, and leaves untouched, a throwaway whose creator ended but whose mark was removed" equals "$(orphan_case)" "worker-throwaway: t-orph still exists after its creator ended but was not dropped (mark removed or changed), left untouched
+exit 1 state t-orph other calls 0"
+rm -r "$unit"
+name_fits() { [[ $1 =~ $NAME ]] && echo fits || echo refused; }
+check "a throwaway name is whole in the $LANGFUSE_ENVIRONMENT_MAX characters Langfuse keeps of an environment" equals "$(name_fits "t-$(printf '%0*d' $((LANGFUSE_ENVIRONMENT_MAX - 2)) 0)") $(name_fits "t-$(printf '%0*d' $((LANGFUSE_ENVIRONMENT_MAX - 1)) 0)")" "fits refused"
+check "launch refuses a prefix whose name would pass $LANGFUSE_ENVIRONMENT_MAX characters" sh -c 'out=$("$1" launch "$2" $$ 2>&1); [ $? = 64 ] && case $out in "worker-throwaway: name $2-"*" must match $3") ;; *) echo "     got $out"; exit 1 ;; esac' _ "$TW" "t-$(printf '%0*d' $((LANGFUSE_ENVIRONMENT_MAX - 10)) 0)" "$NAME"
+recheck_case() { ( eval "$(sed -n '/^schedule_recheck() {$/,/^}$/p' "$TW")"; RECHECK_LOCK=$(mktemp) || exit 1; waiting=$1; systemctl() { [ "$*" != "list-units --type=timer --state=waiting --plain --no-legend worker-throwaway-recheck-*" ] || printf '%s' "$waiting"; }; systemd-run() { printf '%s\n' "$*" | sed 's/recheck-[0-9]*/recheck-<epoch>/'; }; schedule_recheck t-x; echo "exit $?"; rm -f "$RECHECK_LOCK" ) | paste -sd' '; }
+check "recheck: a sweep is scheduled $LANGFUSE_RECHECK s plus 300 ahead when none waits, bounded to $RECHECK_RUNTIME_MAX s" equals "$(recheck_case '')" "--quiet --collect --timer-property=RemainAfterElapse=no --property=RuntimeMaxSec=$RECHECK_RUNTIME_MAX --unit=worker-throwaway-recheck-<epoch> --on-active=$((LANGFUSE_RECHECK + 300)) $SELF sweep exit 0"
+check "recheck: nothing scheduled while a recheck timer waits" equals "$(recheck_case 'worker-throwaway-recheck-1.timer loaded active waiting')" "exit 0"
 
 sleep 900 &
 OWNER=$!
@@ -18,7 +209,7 @@ LIVE=$($TW launch t-tw $$) || { kill "$OWNER"; $TW drop "$DEAD"; exit 1; }
 cleanup() {
   [ -z "${fake-}" ] || systemctl stop "$fake.timer" "$fake.service" 2>/dev/null
   kill "$OWNER" 2>/dev/null
-  rm -f "$STATE/$BAD"
+  rm -f "$STATE/$BAD" "$CANARY"
   for name in "$DEAD" "$LIVE"; do
     if exists "$name"; then
       [ -n "$(config "$name" user.worker-throwaway)" ] || incus --project projects config set "$name" user.worker-throwaway "$MARK" </dev/null
@@ -42,6 +233,11 @@ check "container booted with otelcol and dev's session" incus --project projects
 incus --project projects config unset "$LIVE" user.worker-throwaway </dev/null
 check "drop refuses an instance without mark" equals "$(code $TW drop "$LIVE")" 1
 check "unmarked instance kept" exists "$LIVE"
+incus --project projects config set "$LIVE" user.worker-throwaway "x:1:1:KEY[\$(>$CANARY)]" </dev/null
+out=$($TW sweep 2>&1)
+status=$?
+check "sweep: a forged mark is refused, nothing evaluated" sh -c '[ "$1" = 1 ] && printf "%s" "$2" | grep -qx "worker-throwaway: $3 carries user.worker-throwaway but is not named like a throwaway or its mark is not <boot id>:<pid>:<start time>:<epoch>, left untouched" && [ ! -e "$4" ]' _ "$status" "$out" "$LIVE" "$CANARY"
+check "sweep: the instance with a forged mark is kept" exists "$LIVE"
 incus --project projects config set "$LIVE" user.worker-throwaway "$MARK" </dev/null
 
 fakebin=$(mktemp -d) || exit 1
@@ -56,12 +252,21 @@ check "sweep: that throwaway is kept" exists "$LIVE"
 kill "$OWNER"
 wait "$OWNER" 2>/dev/null
 : >"$STATE/$BAD"
+fakebin=$(mktemp -d) || exit 1
+printf '#!/bin/sh\ncase " $* " in *" delete -f %s "*) echo "Error: injected" >&2; exit 1 ;; esac\nexec %s "$@"\n' "$DEAD" "$(command -v incus)" >"$fakebin/incus"
+chmod 755 "$fakebin/incus"
+out=$(PATH=$fakebin:$PATH $TW sweep 2>&1)
+status=$?
+rm -rf "$fakebin"
+check "sweep: a failed drop is reported" sh -c '[ "$1" = 1 ] && printf "%s" "$2" | grep -qx "worker-throwaway: $3 not confirmed deleted"' _ "$status" "$out" "$DEAD"
+check "sweep goes on after a failed drop" grep -qx "worker-throwaway: $STATE/$BAD is not a throwaway state file" <<<"$out"
+check "sweep: the throwaway whose drop failed is kept for the next sweep" exists "$DEAD"
 out=$($TW sweep 2>&1)
 status=$?
-check "sweep reports the invalid state entry" equals "$status" 1
+check "sweep reports the invalid state entry" sh -c '[ "$1" = 1 ] && printf "%s" "$2" | grep -qx "worker-throwaway: $3 is not a throwaway state file"' _ "$status" "$out" "$STATE/$BAD"
 check "sweep drops the throwaway of a dead owner" grep -qx "dropped $DEAD" <<<"$out"
 check "dead owner's throwaway deleted" absent "$DEAD"
-check "sweep goes on after a failed drop" grep -qx "rechecked $DEAD" <<<"$out"
+check "sweep goes on after an invalid state entry" grep -qx "rechecked $DEAD" <<<"$out"
 check "sweep keeps the throwaway of a live owner" exists "$LIVE"
 check "recent state kept for the Langfuse recheck, with its deletion time" bash -c 'read -r created owner deleted <"$1" && [ "$deleted" -ge "$created" ]' _ "$STATE/$DEAD"
 rm "$STATE/$BAD"
@@ -72,7 +277,7 @@ systemd-run --quiet --unit="$fake" --on-active=1 sleep 60
 sleep 4
 check "a recheck timer whose sweep is running is active but not waiting (not counted as the next recheck)" sh -c '[ -n "$(systemctl list-units --type=timer --state=active --plain --no-legend "$1.timer")" ] && [ -z "$(systemctl list-units --type=timer --state=waiting --plain --no-legend "$1.timer")" ]' _ "$fake"
 systemctl stop "$fake.timer" "$fake.service" 2>/dev/null
-check "a Langfuse recheck sweep is scheduled while a state file waits" sh -c '[ -n "$(systemctl list-units --type=timer --state=active --plain --no-legend "worker-throwaway-recheck-*")" ]'
+check "a Langfuse recheck sweep waits while a state file waits" sh -c '[ -n "$(systemctl list-units --type=timer --state=waiting --plain --no-legend "worker-throwaway-recheck-*")" ]'
 check "dropped instance absent" absent "$LIVE"
 trap - EXIT
 cleanup

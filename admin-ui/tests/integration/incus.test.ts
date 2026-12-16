@@ -5,32 +5,35 @@ import type { AddressInfo } from "node:net"
 import { join } from "node:path"
 import { afterAll, beforeAll, describe, expect, it } from "vitest"
 import { FILE_READ_LIMIT_BYTES, STREAM_CAP_BYTES, type IncusClient } from "@/lib/incus/client"
-import { JobRegistry, PREEMPTED_BY_DELETE } from "@/lib/jobs/registry"
-import { AGENT_PROFILE, workerExitCodes, CLAUDE_CONFIG_INVALID_EXIT, CLAUDE_RUNNING_EXIT, REMOTE_CONTROL_DROP_IN, REMOTE_CONTROL_START_LIMIT, repositoryTrusted, VNC_WS_PATH, startRemoteControl, trustRepository, writeRemoteControlUnit, agentActivity, asDev, compareAndWrite, CONTENT_INCOMPLETE_EXIT, happierPair, PROJECT_PROFILES, waitTailscaled } from "@/lib/worker/commands"
+import { JobRegistry, PREEMPTED_BY_DELETE, type JobError } from "@/lib/jobs/registry"
+import { workerExitCodes, CLAUDE_CONFIG_INVALID_EXIT, CLAUDE_RUNNING_EXIT, REMOTE_CONTROL_DROP_IN, REMOTE_CONTROL_START_LIMIT, repositoryTrusted, VNC_WS_PATH, startRemoteControl, trustRepository, writeRemoteControlUnit, agentActivity, asDev, compareAndWrite, CONTENT_INCOMPLETE_EXIT, happierPair, PROJECT_PROFILES, waitTailscaled } from "@/lib/worker/commands"
 import { browserSteps, deleteSteps, fullUpdateSteps, happierPairSteps, provisionSteps, remoteControlStartSteps, updateAgentsSteps } from "@/lib/worker/pipelines"
-import { agentStatus, browserStatus, readToolVersions, readVncPassword, getProject, happierState, listProjects, parseIncusBytes, projectLimit, contentBase, readInstructions, readInstructionsVersion, remoteControlStatus, writeInstructions } from "@/lib/worker/projects"
+import { agentStatus, browserStatus, readToolVersions, readVncPassword, getProject, happierState, listProjects, parseIncusBytes, projectLimit, contentBase, readInstructionsVersion, remoteControlStatus, writeInstructions } from "@/lib/worker/projects"
 import { workerReleases } from "@/lib/worker/releases"
 import { parseAgentActivity, parseToolVersions, parseWorkerExitCodes } from "@/lib/worker/parse"
 import { TEMPLATE_IMAGE } from "@/lib/site"
 import { checkProjectName } from "@/lib/project-name"
-import { readReservedProjects } from "@/lib/worker/script-constants"
+import { extractAgentProfile, readReservedProjects } from "@/lib/worker/script-constants"
 import { RELAY } from "../support/happier-status"
 import { installHappierStub, stubPid } from "../support/happier-stub"
 import { otlpChannel, purgeTelemetry, sendDeletionEvent } from "@/lib/telemetry"
 import { testIncus } from "../support/incus"
 import { WORKER_LOCK } from "../support/worker-lock"
 import { settle } from "../support/jobs"
+import { TAILSCALE_AUTH_ERROR } from "../support/tailscale-auth-error"
 import { startGeneration } from "@/lib/worker/order"
 import { randomBytes } from "node:crypto"
 import { assertThrowaway, removeThrowaways, THROWAWAY_CONFIG, throwawayName, throwawayProject } from "../support/throwaway"
 
 const TAILNET = { domain: "example.ts.net" }
 
-const TAILSCALE_AUTH_ERROR = /invalid key|auth.?key/i
+const codes = (error: JobError | undefined): string[] => (error ? [error.code, ...codes(error.cleanup)] : [])
+
 const NAME = throwawayName()
 const FRESH = throwawayName()
 const WORKER = readFileSync(join(import.meta.dirname, "../../worker-scripts/worker"), "utf8")
-const RELEASES = { releases: workerReleases(join(import.meta.dirname, "../../worker-scripts/worker")), githubToken: "", relay: RELAY }
+const AGENT_PROFILE = extractAgentProfile(WORKER)
+const RELEASES = { releases: workerReleases(join(import.meta.dirname, "../../worker-scripts/worker"), ""), githubToken: "", relay: RELAY }
 const activity = async () => {
   const codes = parseWorkerExitCodes((await client.run(NAME, workerExitCodes)).stdout)
   const { exitCode, stdout } = await client.run(NAME, agentActivity)
@@ -176,18 +179,18 @@ describe(`Incus API against ${NAME}`, () => {
     ["claude", "/home/dev/.claude/CLAUDE.md"],
     ["codex", "/home/dev/.codex/AGENTS.md"],
   ] as const)("creates, reads and overwrites the global instructions of %s owned by dev, only from the version read, one of concurrent saves winning, never through a link or into a directory, a linked lock refused, a file of root and a missing directory taken over by dev, concurrent first saves into a missing directory conflicting cleanly, a file of invalid UTF-8 saved over, an incomplete content refused, mode kept", async (agent, path) => {
-    expect(await readInstructions(client, NAME, agent)).toBeNull()
+    expect((await readInstructionsVersion(client, NAME, agent)).content).toBeNull()
     expect(await writeInstructions(client, NAME, agent, "# Rules\n\nFirst version.\n", contentBase(null))).toBe("written")
-    expect(await readInstructions(client, NAME, agent)).toBe("# Rules\n\nFirst version.\n")
+    expect((await readInstructionsVersion(client, NAME, agent)).content).toBe("# Rules\n\nFirst version.\n")
     expect(await writeInstructions(client, NAME, agent, "Overwrite.\n", contentBase(null))).toBe("changed")
     expect(await writeInstructions(client, NAME, agent, "Second version.\n", contentBase("# Rules\n\nFirst version.\n"))).toBe("written")
-    expect(await readInstructions(client, NAME, agent)).toBe("Second version.\n")
+    expect((await readInstructionsVersion(client, NAME, agent)).content).toBe("Second version.\n")
     expect((await client.run(NAME, { argv: ["stat", "-c", "%U:%G %a", path] })).stdout).toBe("dev:dev 644\n")
     expect((await client.run(NAME, { argv: ["chmod", "600", path] })).exitCode).toBe(0)
     const saves = await Promise.all(["Third by one.\n", "Third by two.\n", "Third by three.\n"].map((content) => writeInstructions(client, NAME, agent, content, contentBase("Second version.\n")).then((written) => ({ content, written: written === "written" }))))
     const winners = saves.filter((save) => save.written)
     expect(winners).toHaveLength(1)
-    expect(await readInstructions(client, NAME, agent)).toBe(winners[0].content)
+    expect((await readInstructionsVersion(client, NAME, agent)).content).toBe(winners[0].content)
     expect((await client.run(NAME, { argv: ["stat", "-c", "%U:%G %a", path] })).stdout).toBe("dev:dev 600\n")
     const winner = winners[0].content
     const shell = (script: string) => client.run(NAME, asDev(["sh", "-c", script, "sh", path]))
@@ -202,7 +205,7 @@ describe(`Incus API against ${NAME}`, () => {
     expect((await client.run(NAME, { argv: ["sh", "-c", 'ls -A "$1"', "sh", path.slice(0, path.lastIndexOf("/"))] })).stdout.split("\n").filter((entry) => entry.includes(".md.")).sort()).toEqual([`${path.slice(path.lastIndexOf("/") + 1)}.lock`])
     expect((await shell('mv "$1.lock" "$1.lock.aside" && ln -s "$1.lock.aside" "$1.lock"')).exitCode).toBe(0)
     expect(await writeInstructions(client, NAME, agent, "Through a linked lock.\n", contentBase(winner))).toBe("lockNotRegular")
-    expect(await readInstructions(client, NAME, agent)).toBe(winner)
+    expect((await readInstructionsVersion(client, NAME, agent)).content).toBe(winner)
     expect((await shell('rm "$1.lock" && mv "$1.lock.aside" "$1.lock"')).exitCode).toBe(0)
     expect((await client.run(NAME, { argv: ["sh", "-c", 'chown root:root "$1" && chmod 644 "$1"', "sh", path] })).exitCode).toBe(0)
     expect(await writeInstructions(client, NAME, agent, "Over a file of root.\n", contentBase(winner))).toBe("written")
@@ -213,14 +216,14 @@ describe(`Incus API against ${NAME}`, () => {
     expect((await shell('rm -r "${1%/*}"')).exitCode).toBe(0)
     const firsts = await Promise.all(Array.from({ length: 6 }, (_, index) => `First save ${index}.\n`).map((content) => writeInstructions(client, NAME, agent, content, contentBase(null)).then((written) => ({ content, written }))))
     expect(firsts.map((first) => first.written).sort()).toEqual(["changed", "changed", "changed", "changed", "changed", "written"])
-    expect(await readInstructions(client, NAME, agent)).toBe(firsts.find((first) => first.written === "written")!.content)
+    expect((await readInstructionsVersion(client, NAME, agent)).content).toBe(firsts.find((first) => first.written === "written")!.content)
     expect((await shell('printf "# \\377\\376\\n" > "$1"')).exitCode).toBe(0)
     const invalid = await readInstructionsVersion(client, NAME, agent)
     expect(invalid.base).not.toBe(contentBase(invalid.content))
     expect(await writeInstructions(client, NAME, agent, "Over invalid UTF-8.\n", invalid.base)).toBe("written")
     const cut = await client.run(NAME, compareAndWrite(path, contentBase("Over invalid UTF-8.\n"), contentBase("A complete content.\n")), { input: "A comp" })
     expect(cut.exitCode).toBe(CONTENT_INCOMPLETE_EXIT)
-    expect(await readInstructions(client, NAME, agent)).toBe("Over invalid UTF-8.\n")
+    expect((await readInstructionsVersion(client, NAME, agent)).content).toBe("Over invalid UTF-8.\n")
     expect((await shell('ls -A "${1%/*}"')).stdout.split("\n").filter((entry) => entry.includes(".md.")).sort()).toEqual([`${path.slice(path.lastIndexOf("/") + 1)}.lock`])
     expect((await shell('rm -r "${1%/*}" && mv "${1%/*}.aside" "${1%/*}"')).exitCode).toBe(0)
   })
@@ -273,24 +276,27 @@ describe(`Incus API against ${NAME}`, () => {
     expect((await client.run(NAME, asDev(["claude", "--version"]))).exitCode).toBe(0)
   })
 
-  it("sends the secrets on stdin to a freshly created container and never exposes them", async () => {
-    const tsAuthKey = `tskey-auth-invalid${randomBytes(12).toString("hex")}`
+  it("sends the secrets on stdin to a freshly created container, deletes the auth key after the failed join and never exposes them", async () => {
+    const key = { id: `kInvalid${randomBytes(6).toString("hex")}`, key: `tskey-auth-kInvalid-${randomBytes(12).toString("hex")}` }
     const githubToken = `ghp_invalid${randomBytes(18).toString("hex")}`
+    const keys: string[] = []
+    const authKeys = { create: async () => (keys.push(`create ${key.id}`), key), remove: async (id: string) => void keys.push(`remove ${id}`) }
     const throwaway = Object.create(client, {
       createFromImage: { value: (name: string, alias: string, profiles: string[], config: Record<string, string>) => client.createFromImage(name, alias, profiles, { ...config, ...THROWAWAY_CONFIG }) },
     }) as IncusClient
     const registry = new JobRegistry()
-    const job = await settle(registry, registry.start("provision", FRESH, provisionSteps(throwaway, FRESH, "octocat/Hello-World", { image: TEMPLATE_IMAGE, tailnetDomain: "example.ts.net", hostname: FRESH, secrets: { tsAuthKey, githubToken } })))
+    const job = await settle(registry, registry.start("provision", FRESH, provisionSteps(throwaway, FRESH, "octocat/Hello-World", { image: TEMPLATE_IMAGE, tailnetDomain: "example.ts.net", hostname: FRESH, secrets: { githubToken, authKeys } })))
     expect(Object.fromEntries(job.steps.map((step) => [step.id, step.state])), JSON.stringify(job.steps) + job.output).toMatchObject({ create: "done", tailscale: "failed", github: "failed", clone: "skipped" })
     expect(job.steps.find((step) => step.id === "github")?.error?.code).toBe("commandFailed")
     expect(job.steps.find((step) => step.id === "tailscale")?.error?.code).toBe("commandFailed")
+    expect(keys).toEqual([`create ${key.id}`, `remove ${key.id}`])
     expect(job.output).not.toMatch(/permission denied/i)
     expect(job.output).toMatch(TAILSCALE_AUTH_ERROR)
     const exposed = JSON.stringify(job) + JSON.stringify(await client.getInstance(FRESH))
-    expect(exposed).not.toContain(tsAuthKey)
+    expect(exposed).not.toContain(key.key)
     expect(exposed).not.toContain(githubToken)
-    const leftover = await client.run(FRESH, { argv: ["sh", "-c", `grep -rsl -e ${githubToken} -e ${tsAuthKey} /home/dev /root /var/lib/tailscale /etc; true`] })
-    expect(leftover.stdout).toBe("")
+    const leftover = await client.run(FRESH, { argv: ["sh", "-c", `grep -rsl -e ${githubToken} -e ${key.key} /home/dev /root /var/lib/tailscale /etc /var/log; journalctl -q --no-pager -o cat | grep -cF -e ${githubToken} -e ${key.key}; true`] })
+    expect(leftover.stdout).toBe("0\n")
   })
 
   it("keeps a silent command alive past the HTTP response timeouts", { timeout: 90000 }, async () => {
@@ -581,7 +587,7 @@ describe(`Incus API against ${NAME}`, () => {
     const job = await settle(registry, removal)
     expect(marked).toBe(true)
     expect(registry.get(update.id)!.state).toBe("cancelled")
-    expect(registry.get(update.id)!.steps.some((step) => step.error?.code === "processesNotStopped" || step.error?.code === "sliceNotStopped")).toBe(false)
+    expect(registry.get(update.id)!.steps.flatMap((step) => codes(step.error)).filter((code) => code === "processesNotStopped" || code === "sliceNotStopped")).toEqual([])
     expect(job.steps.map((step) => [step.id, step.state]), job.output.slice(-2000)).toEqual([
       ["readTailscaleNode", "done"],
       ["mark", "done"],

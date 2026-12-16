@@ -6,13 +6,22 @@ export const NON_SECRET_KEYS = ["INCUS_URL", "INCUS_SERVER_NAME", "INCUS_CA", "I
 
 export type NonSecretEnv = Record<(typeof NON_SECRET_KEYS)[number], string>
 
-export function localNonSecretEnv(): NonSecretEnv {
+function localEnv<K extends string>(keys: readonly K[]): Record<K, string> {
   const file = parseEnv(readFileSync(join(import.meta.dirname, "../../.env.local"), "utf8"))
   return Object.fromEntries(
-    NON_SECRET_KEYS.map((key) => {
+    keys.map((key) => {
       const value = file[key]
       if (!value) throw new Error(`${key} missing from .env.local`)
       return [key, value]
     })
-  ) as NonSecretEnv
+  ) as Record<K, string>
+}
+
+export function localNonSecretEnv(): NonSecretEnv {
+  return localEnv(NON_SECRET_KEYS)
+}
+
+export function localTailscaleClient(): { clientId: string; clientSecret: string } {
+  const { TS_OAUTH_CLIENT_ID, TS_OAUTH_CLIENT_SECRET } = localEnv(["TS_OAUTH_CLIENT_ID", "TS_OAUTH_CLIENT_SECRET"])
+  return { clientId: TS_OAUTH_CLIENT_ID, clientSecret: TS_OAUTH_CLIENT_SECRET }
 }

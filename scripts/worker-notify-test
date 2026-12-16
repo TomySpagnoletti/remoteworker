@@ -82,9 +82,6 @@ class Notify(unittest.TestCase):
         self.saved = {k: getattr(notify, k) for k in self.patches}
         for k, v in self.patches.items():
             setattr(notify, k, v)
-        self.patches["accepted"] = lambda mail_id: next((line.split(", id ")[1].split(" ")[0] for line in reversed(self.logs) if line.startswith(f"mail {mail_id} accepted by Resend, id ")), None)
-        self.saved["accepted"] = notify.accepted
-        notify.accepted = self.patches["accepted"]
         self.saved_time = notify.time.time
         notify.time.time = self.clock.time
         self.logs = []
@@ -102,7 +99,7 @@ class Notify(unittest.TestCase):
         sys.stdin = io.TextIOWrapper(io.BytesIO(body.encode()))
         try:
             with contextlib.redirect_stdout(out):
-                code = notify.main(list(args))
+                code = notify.run(list(args))
         finally:
             sys.stdin = stdin
         return code, out.getvalue()
@@ -166,6 +163,90 @@ class Notify(unittest.TestCase):
         self.assertEqual(code, notify.FAILED)
         self.assertEqual(len(self.states()["failed"]), 1)
         self.assertTrue(any("not retried" in line for line in self.logs))
+
+    def test_conflict_answer_is_retried(self):
+        Resend.answers = [(409, {"message": "concurrent idempotent request"}), (200, {"id": "r-5"})]
+        code, out = self.run_cli("subject", body="x")
+        mail_id = out.split()[0]
+        self.assertEqual(code, notify.PENDING)
+        self.clock.now += 600
+        self.run_cli("flush")
+        self.assertEqual(self.run_cli("state", mail_id), (notify.SENT, "sent r-5\n"))
+        self.assertEqual([r["key"] for r in Resend.requests], [mail_id + ".0"] * 2)
+
+    def test_spool_that_cannot_be_written_is_not_queued(self):
+        os.makedirs(os.path.join(self.patches["SPOOL"], "failed"))
+        open(os.path.join(self.patches["SPOOL"], "outbox"), "w").close()
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(self.run_cli("subject", body="x"), (1, ""))
+        self.assertIn("worker-notify: ", err.getvalue())
+        self.assertEqual((Resend.requests, os.listdir(os.path.join(self.patches["SPOOL"], "failed"))), ([], []))
+
+    def test_mail_both_failed_and_queued_stays_failed_only(self):
+        Resend.answers = [(422, {"message": "invalid from"})]
+        mail_id = self.run_cli("subject", body="x")[1].split()[0]
+        notify.write("outbox", mail_id, notify.load("failed", mail_id))
+        self.run_cli("flush")
+        self.assertEqual(self.states(), {"outbox": [], "failed": [mail_id]})
+        self.assertEqual(len(Resend.requests), 1)
+
+    def test_caller_id_is_queued_once_whatever_its_state(self):
+        mail_id = "20261029T211012Z-0123456789ab"
+        Resend.answers = [(500, {})]
+        self.assertEqual(self.run_cli("--id", mail_id, "backup weekly FAILED", body="x"), (notify.PENDING, f"{mail_id} pending\n"))
+        self.assertEqual(self.run_cli("--id", mail_id, "backup weekly FAILED", body="x"), (notify.PENDING, f"{mail_id} pending\n"))
+        self.assertEqual(len(Resend.requests), 1)
+        Resend.answers = [(200, {"id": "r-6"})]
+        self.clock.now += 600
+        self.run_cli("flush")
+        self.assertEqual(self.run_cli("--id", mail_id, "backup weekly FAILED", body="x"), (notify.SENT, f"{mail_id} sent\n"))
+        self.assertEqual((len(Resend.requests), self.states()), (2, {"outbox": [], "failed": []}))
+        refused = "20261029T211013Z-0123456789ab"
+        Resend.answers = [(422, {"message": "invalid from"})]
+        self.assertEqual(self.run_cli("--id", refused, "backup nightly FAILED", body="x")[0], notify.FAILED)
+        self.assertEqual(self.run_cli("--id", refused, "backup nightly FAILED", body="x"), (notify.FAILED, f"{refused} failed\n"))
+        self.assertEqual(len(Resend.requests), 3)
+        self.assertEqual(Resend.requests[0]["key"], mail_id + ".0")
+
+    def test_sent_marker_alone_answers_state_and_caller_id_without_any_journal(self):
+        mail_id = "20261029T211014Z-0123456789ab"
+        Resend.answers = [(200, {"id": "r-7"})]
+        self.assertEqual(self.run_cli("--id", mail_id, "subject", body="x")[0], notify.SENT)
+        self.logs.clear()
+        saved = os.environ.get("PATH")
+        os.environ["PATH"] = ""
+        try:
+            self.assertEqual(self.run_cli("state", mail_id), (notify.SENT, "sent r-7\n"))
+            self.assertEqual(self.run_cli("--id", mail_id, "subject", body="x"), (notify.SENT, f"{mail_id} sent\n"))
+        finally:
+            os.environ["PATH"] = saved
+        self.assertEqual(len(Resend.requests), 1)
+
+    def test_marker_and_outbox_both_present_counts_as_sent(self):
+        mail_id = "20261029T211015Z-0123456789ab"
+        Resend.answers = [(500, {})]
+        self.run_cli("--id", mail_id, "subject", body="x")
+        os.makedirs(notify.folder("sent"), exist_ok=True)
+        notify.write("sent", mail_id, {"resend_id": "r-8", "at": self.clock.now})
+        self.clock.now += 600
+        self.run_cli("flush")
+        self.assertEqual((len(Resend.requests), self.states()), (1, {"outbox": [], "failed": []}))
+        self.assertEqual(self.run_cli("state", mail_id), (notify.SENT, "sent r-8\n"))
+
+    def test_sent_markers_are_pruned_after_their_retention_then_the_id_is_unknown(self):
+        mail_id = "20261029T211016Z-0123456789ab"
+        Resend.answers = [(200, {"id": "r-9"})]
+        self.run_cli("--id", mail_id, "subject", body="x")
+        self.clock.now += notify.SENT_KEEP_SECONDS
+        self.run_cli("flush")
+        self.assertEqual(self.run_cli("state", mail_id)[0], notify.SENT)
+        self.clock.now += 1
+        self.run_cli("flush")
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(self.run_cli("state", mail_id)[0], 1)
+        Resend.answers = [(200, {"id": "r-10"})]
+        self.assertEqual(self.run_cli("--id", mail_id, "subject", body="x")[0], notify.SENT)
+        self.assertEqual(len(Resend.requests), 2)
 
     def test_no_response_counts_as_attempt(self):
         notify.API = "http://127.0.0.1:9/emails"
@@ -240,11 +321,11 @@ class Notify(unittest.TestCase):
         self.assertEqual(len(Resend.requests), 1, "an exhausted mail is not sent again")
         self.assertEqual(self.states()["failed"], [mail_id])
 
-    def test_accepted_mail_leaves_no_file_and_a_journal_line(self):
+    def test_accepted_mail_leaves_only_its_id_marker_and_a_log_line(self):
         Resend.answers = [(200, {"id": "r-3"})]
-        mail_id = self.run_cli("subject", body="x")[1].split()[0]
+        mail_id = self.run_cli("subject", body="secret body")[1].split()[0]
         self.assertEqual(os.listdir(os.path.join(self.patches["SPOOL"], "outbox")), [])
-        self.assertFalse(os.path.exists(os.path.join(self.patches["SPOOL"], "sent")))
+        self.assertEqual(notify.load("sent", mail_id), {"resend_id": "r-3", "at": self.clock.now})
         self.assertIn(f"mail {mail_id} accepted by Resend, id r-3 (attempt 1 of 3)", self.logs)
         self.assertEqual(self.run_cli("state", "20000101T000000Z-000000000000")[0], 1)
 
@@ -266,7 +347,7 @@ class Notify(unittest.TestCase):
         mail_id = self.run_cli("subject one", body="x")[1].split()[0]
         self.clock.now += 42
         self.assertEqual(self.run_cli("pending")[1], f"{mail_id}\t42\t1\tsubject one\n")
-        for args in ([], ["state", "bad"], ["-x"], ["retry"], ["flush", "x"]):
+        for args in ([], ["state", "bad"], ["-x"], ["state"], ["retry"], ["drop"], ["flush", "x"], ["--id", "bad", "s"], ["--id", "20261029T211012Z-0123456789ab"], ["--id", "20261029T211012Z-0123456789ab", "-s"]):
             with contextlib.redirect_stderr(io.StringIO()):
                 self.assertEqual(self.run_cli(*args)[0], 2, args)
 

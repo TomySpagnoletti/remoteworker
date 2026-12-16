@@ -27,7 +27,7 @@ SSHD_KEYS='pubkeyauthentication|authenticationmethods|passwordauthentication|kbd
 HARDENING_SYSCTLS='kernel.unprivileged_bpf_disabled kernel.yama.ptrace_scope kernel.kptr_restrict kernel.dmesg_restrict kernel.io_uring_disabled dev.tty.ldisc_autoload net.ipv4.conf.incusbr0.proxy_arp_pvlan'
 STALE_CONTAINERS='platform=$(docker version -f "{{.Server.Os}}/{{.Server.Arch}}"); for c in $(docker ps -q); do name=$(docker inspect -f "{{.Name}}" "$c"); image=$(docker inspect -f "{{.Config.Image}}" "$c"); used=$(docker inspect -f "{{index .Config.Labels \"com.docker.compose.image\"}}" "$c"); current=$(docker image inspect --platform "$platform" -f "{{.Id}}" "$image") || { echo "${name#/}: image $image unreadable"; continue; }; [ "$used" = "$current" ] || echo "${name#/}: runs an older image than $image"; done'
 SECRET_TOOL=/usr/local/sbin/worker-secret
-SITE_CONSTANTS='^(SITE_ENV|ADMIN_SITE|SERVICES_FILE|SERVICE_NAME|SERVICES|RELAY_KEY|URL_FILES)='
+SITE_CONSTANTS='^(SITE_ENV|ADMIN_ENV|ADMIN_SITE|SERVICES_FILE|SERVICE_NAME|SERVICES|TAILNET_DOMAIN_PATTERN|RELAY_KEY|URL_FILES)='
 MIN_FREE_PERCENT=15
 NOTIFY=/usr/local/sbin/worker-notify
 ADMIN_STATUS_DIR=/var/lib/worker-refresh
@@ -62,7 +62,7 @@ otelcol_deb=
 RUN_DIR=
 RUN=
 relay_url=
-SITE_ENV= ADMIN_SITE= SERVICES_FILE= SERVICE_NAME= SERVICES=() RELAY_KEY= URL_FILES=()
+SITE_ENV= ADMIN_SITE= SERVICES_FILE= SERVICE_NAME= SERVICES=() TAILNET_DOMAIN_PATTERN= RELAY_KEY= URL_FILES=()
 log_started=
 # guest text reaches status lines and mails, read line by line
 clean() {
@@ -110,14 +110,18 @@ owner_alive() {
   read -r boot pid <"$1/owner" 2>/dev/null || return 1
   [ "$boot" = "$(cat /proc/sys/kernel/random/boot_id)" ] && [ -r "/proc/$pid/cmdline" ] && tr '\0' ' ' <"/proc/$pid/cmdline" | grep -q worker-refresh
 }
+newest_run() { local d last=; for d in "$RUNS"/*/; do d=${d%/}; [ -e "$d/finished" ] && [ "$(cat "$d/report" 2>/dev/null)" = "$1" ] && last=$d; done; printf '%s' "$last"; }
 publish() { in_ct default admin 60 sh -c 'set -e; t=$(mktemp "$1/.status.XXXXXX"); cat >"$t"; chown root:adminui "$t"; chmod 0640 "$t"; mv "$t" "$1/$2"' _ "$ADMIN_STATUS_DIR" "$2" <"$1/status"; }
 report_run() {
-  local dir=$1 lock subject preface= out status count name failed=0
+  local dir=$1 replay=${2-} lock subject preface= out status count name latest failed=0
   read -r name <"$dir/report" && [[ $name =~ ^(status|retry-status|integrity-status)$ ]] || { echo "$dir/report does not name status, retry-status or integrity-status" >&2; return 1; }
   exec {lock}>"$REPORT_LOCK"
   flock -w 120 "$lock" || { echo "$REPORT_LOCK busy for 120 s, $dir not reported" >&2; exec {lock}>&-; return 1; }
+  latest=$dir
+  [ -z "$replay" ] || latest=$(newest_run "$name")
+  [ "$latest" = "$dir" ] || grep -q ' publish  *superseded by ' "$dir/status" || line "$dir" publish "superseded by the later run ${latest##*/}, not copied to admin:$ADMIN_STATUS_DIR/$name nor to $STATE/$name"
   count=$(lines_of "$dir")
-  if publish "$dir" "$name"; then
+  if [ "$latest" != "$dir" ] || publish "$dir" "$name"; then
     echo "$count" >"$dir/published"
   else
     grep -q ' publish  *FAILED: ' "$dir/status" || line "$dir" publish "FAILED: status not copied to admin:$ADMIN_STATUS_DIR/$name, copied again at each report until it succeeds"
@@ -144,13 +148,13 @@ report_run() {
         failed=1 ;;
     esac
     count=$(lines_of "$dir")
-    if publish "$dir" "$name"; then
+    if [ "$latest" != "$dir" ] || publish "$dir" "$name"; then
       echo "$count" >"$dir/published"
     else
       failed=1
     fi
   fi
-  cp "$dir/status" "$STATE/$name.new" && mv "$STATE/$name.new" "$STATE/$name" || failed=1
+  [ "$latest" != "$dir" ] || { cp "$dir/status" "$STATE/$name.new" && mv "$STATE/$name.new" "$STATE/$name"; } || failed=1
   exec {lock}>&-
   return "$failed"
 }
@@ -170,7 +174,7 @@ report_orphans() {
       fi
       exec {lock}>&-
     fi
-    report_run "$dir" || failed=1
+    report_run "$dir" replay || failed=1
   done
   for dir in $(ls -1d "$RUNS"/*/ | sort | head -n -"$KEEP_RUNS"); do
     delivered "${dir%/}" && rm -rf "${dir%/}"
@@ -283,8 +287,21 @@ undefer() { rm -f "$DEFERRED/$1"; }
 # the service names, admin site paths and URL files are defined once, in worker-secret
 site_constants() {
   local found
-  found=$(grep -E "$SITE_CONSTANTS" "$SECRET_TOOL" 2>/dev/null) && [ "$(grep -c . <<<"$found")" = 7 ] || { echo "$SECRET_TOOL does not define SITE_ENV, ADMIN_SITE, SERVICES_FILE, SERVICE_NAME, SERVICES, RELAY_KEY and URL_FILES once each"; return 1; }
+  found=$(grep -E "$SITE_CONSTANTS" "$SECRET_TOOL" 2>/dev/null) && [ "$(grep -c . <<<"$found")" = 9 ] || { echo "$SECRET_TOOL does not define SITE_ENV, ADMIN_ENV, ADMIN_SITE, SERVICES_FILE, SERVICE_NAME, SERVICES, TAILNET_DOMAIN_PATTERN, RELAY_KEY and URL_FILES once each"; return 1; }
   eval "$found"
+}
+admin_login() {
+  local key=ADMIN_TAILSCALE_LOGIN lines code=0 pattern
+  pattern="^$key=[^[:space:]\"']+\$"
+  lines=$(in_ct default admin 30 runuser -u adminui -- sh -c 'grep -E -- "$1" "$2"; s=$?; [ "$s" != 1 ] || s=3; exit "$s"' _ "^[[:space:]]*(export[[:space:]]+)?$key[[:space:]]*=" "$ADMIN_ENV") || code=$?
+  case $code in
+    0) ;;
+    3) echo "$key missing from admin:$ADMIN_ENV"; return 1 ;;
+    *) echo "admin:$ADMIN_ENV unreadable as adminui (exit $code)"; return 1 ;;
+  esac
+  [ "$(grep -c '' <<<"$lines")" = 1 ] || { echo "$key set more than once in admin:$ADMIN_ENV"; return 1; }
+  [[ $lines =~ $pattern ]] || { echo "$key in admin:$ADMIN_ENV is not KEY=value without quotes, export or spaces"; return 1; }
+  printf '%s\n' "${lines#*=}"
 }
 relay_file() { local entry; for entry in "${URL_FILES[@]}"; do [[ ${entry#*=} == *":$RELAY_KEY:"* ]] && { echo "$ADMIN_SITE/${entry%%=*}"; return 0; }; done; echo "no URL file for $RELAY_KEY in URL_FILES of $SECRET_TOOL"; return 1; }
 read_relay_url() {
@@ -693,7 +710,6 @@ PROBE
 signoz_count() { local n; n=$(clickhouse "$1") && is_count "$n" && echo "$n"; }
 
 tailscale_checks() { in_ct default admin 90 tailscale-health "$ADMIN_SITE/$SERVICES_FILE" <"$TAILNET_POLICY"; }
-# prints {"<service name>": "<target>"} from the SERVICES keys of worker-secret, named in site.env
 services() {
   [ ${#SERVICES[@]} -gt 0 ] || { echo "SERVICES not loaded from $SECRET_TOOL"; return 1; }
   python3 - "$SITE_ENV" "$SERVICE_NAME" "${SERVICES[@]}" <<'PY'
@@ -716,6 +732,10 @@ print(json.dumps(names))
 PY
 }
 
+tailnet_domain() {
+  local domain
+  domain=$(in_ct default admin 30 tailscale status --json </dev/null | python3 -c 'import json, sys; print(json.load(sys.stdin)["MagicDNSSuffix"])') && [ -n "$TAILNET_DOMAIN_PATTERN" ] && [[ $domain =~ $TAILNET_DOMAIN_PATTERN ]] && printf '%s' "$domain"
+}
 serve_mismatch() {
   python3 -c '
 import json, sys
@@ -758,11 +778,10 @@ final_checks() {
   tailscale status --json 2>/dev/null | python3 -c 'import json, sys; sys.exit(0 if json.load(sys.stdin)["Self"]["Online"] else 1)' || problems+=("host offline in Tailscale")
   in_ct default admin 30 sh -c 'tailscale status --json | jq -e .Self.Online' >/dev/null || problems+=("admin offline in Tailscale")
   in_ct default admin 30 sh -c 'curl --http1.1 -s -i -N --max-time 5 -H "Connection: Upgrade" -H "Upgrade: websocket" -H "Sec-WebSocket-Version: 13" -H "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==" "http://127.0.0.1:3005/v1/updates/?EIO=4&transport=websocket" | head -1 | grep -q " 101 "' || problems+=("Happier relay WebSocket upgrade refused")
-  login=$(in_ct default admin 30 sed -n 's/^ADMIN_TAILSCALE_LOGIN=//p' /home/adminui/admin-ui/.env.local)
   code=$(in_ct default admin 30 curl -s --max-time 10 -o /dev/null -w '%{http_code}' http://127.0.0.1:3100/login)
   [ "$code" = 403 ] || problems+=("admin UI answers $code without Tailscale-User-Login")
-  if [ -z "$login" ]; then
-    problems+=("ADMIN_TAILSCALE_LOGIN missing from /home/adminui/admin-ui/.env.local in admin")
+  if ! login=$(admin_login); then
+    problems+=("$login")
   else
     code=$(in_ct default admin 30 curl -s --max-time 10 -o /dev/null -w '%{http_code}' -H "Tailscale-User-Login: $login" http://127.0.0.1:3100/login)
     [ "$code" = 200 ] || problems+=("admin UI answers $code with Tailscale-User-Login")
@@ -808,8 +827,9 @@ final_checks() {
   fi
   report=$(in_ct default admin 600 signoz-health rules) || problems+=("SigNoz rules: $(tr '\n' ';' <<<"$report")")
   report=$(in_ct default admin 120 signoz-health channel-test) || problems+=("SigNoz channel test: $(tr '\n' ';' <<<"$report")")
-  domain=$(in_ct default admin 30 tailscale status --json </dev/null | python3 -c 'import json, sys; print(json.load(sys.stdin)["MagicDNSSuffix"])') || problems+=("cannot read the tailnet domain of admin")
-  if names=$(services 2>&1); then
+  if ! domain=$(tailnet_domain); then
+    problems+=("tailnet domain of admin unreadable or not matching $TAILNET_DOMAIN_PATTERN, admin services not checked")
+  elif names=$(services 2>&1); then
     report=$(in_ct default admin 60 tailscale serve status --json </dev/null | serve_mismatch "$domain" "$names") || problems+=("$report")
     for name in $(python3 -c 'import json, sys; print(" ".join(json.loads(sys.argv[1])))' "$names"); do
       code=$(curl -s --max-time 15 -o /dev/null -w '%{http_code}' "https://$name.$domain/")

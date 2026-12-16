@@ -1,8 +1,8 @@
-import { mkdirSync, rmSync, writeFileSync } from "node:fs"
+import { mkdirSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { certificate } from "../certificate"
 import { TAILSCALE_HOST } from "../fake-tailscale"
-import { E2E_DIR } from "../e2e"
+import { removeOwnE2eDir } from "../e2e"
 import { FIXTURE_BIN, FIXTURE_CERTS, FIXTURE_HOST, FIXTURE_TAILSCALE_DOWN, FIXTURE_PREFIX, FIXTURE_SERVER_NAME, FIXTURE_TAILNET, hostFile } from "./paths"
 import { adminServiceUrl, PROJECT_PREFIX_KEY, PROJECTS_FILE, RELAY_FILE, SERVICE_KEYS, SERVICES_FILE } from "@/lib/site"
 import { FIXTURE_SERVICES } from "../services"
@@ -13,7 +13,7 @@ export function prepareFixture(): void {
   try {
     build()
   } catch (error) {
-    rmSync(E2E_DIR, { recursive: true, force: true })
+    removeOwnE2eDir()
     throw error
   }
   process.env.FIXTURE_PREPARED = "1"
