@@ -32,7 +32,7 @@ describe("forHistory", () => {
   })
 
   it("redacts login material from the error output kept on a failed step", () => {
-    const login = snapshot({ kind: "claudeLogin", state: "failed", steps: [{ id: "login", state: "failed", error: { code: "commandFailed", values: { code: 1, detail: "visit https://claude.com/cai/oauth/authorize?code=secret then retry" } } }] })
+    const login = snapshot({ kind: "claudeLogin", state: "failed", steps: [{ id: "login", state: "failed", error: { code: "commandFailed", values: { code: 1, detail: "visit https://claude.ai/oauth/authorize?z-secret then retry" } } }] })
     expect(forHistory(login).steps).toEqual([{ id: "login", state: "failed", error: { code: "commandFailed", values: { code: 1, detail: "visit [redacted] then retry" } } }])
   })
 

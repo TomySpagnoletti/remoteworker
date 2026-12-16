@@ -122,7 +122,7 @@ class FakeIncus {
       write: (data) => {
         call.stdin += data
         if (script.exitOn && data.includes(script.exitOn)) release(script.exitCode)
-        else options.onOutput?.("Invalid code.\n")
+        else options.onOutput?.("That doesn't look like the full code.\n")
       },
       end: () => {
         if (!script.hang) release(script.exitCode)
@@ -993,14 +993,14 @@ describe("agent logins", () => {
   }
 
   it("shows the Claude URL, accepts a new code after an invalid one, and verifies", async () => {
-    const fake = new FakeIncus().script(/claude auth login/, { exitCode: 0, stdout: "visit: https://claude.com/cai/oauth/authorize?x=1\nPaste code here if prompted > ", waitForStdin: true, exitOn: "good-code" })
+    const fake = new FakeIncus().script(/claude auth login/, { exitCode: 0, stdout: "visit:\nhttps://claude.ai/oauth/authorize?z-Ab3dEf\nPaste code here if prompted > ", waitForStdin: true, exitOn: "good-code" })
     const registry = new JobRegistry()
     const started = registry.start("claudeLogin", "alpha", claudeLoginSteps(client(fake), "alpha"))!
     await awaitInput(registry, started.id)
-    expect(registry.get(started.id)!.info.url).toBe("https://claude.com/cai/oauth/authorize?x=1")
+    expect(registry.get(started.id)!.info.url).toBe("https://claude.ai/oauth/authorize?z-Ab3dEf")
     expect(registry.provideInput(started.id, "bad-code")).toBe(true)
     await awaitInput(registry, started.id)
-    expect(registry.get(started.id)!.output).toContain("Invalid code.")
+    expect(registry.get(started.id)!.output).toContain("That doesn't look like the full code.")
     expect(registry.provideInput(started.id, "good-code")).toBe(true)
     const job = await settle(registry, started)
     expect(states(job)).toEqual({ login: "done", verify: "done" })
@@ -1018,13 +1018,13 @@ describe("agent logins", () => {
   })
 
   it("shows the Claude URL only once it is complete", async () => {
-    const fake = new FakeIncus().script(/claude auth login/, { exitCode: 0, hang: true, stdout: "visit: https://claude.com/cai/oauth/authorize?code=true&cli" })
+    const fake = new FakeIncus().script(/claude auth login/, { exitCode: 0, hang: true, stdout: "visit:\nhttps://claude.ai/oauth/authorize?z-Ab3" })
     const registry = new JobRegistry()
     const started = registry.start("claudeLogin", "alpha", claudeLoginSteps(client(fake), "alpha"))!
     await awaitInput(registry, started.id)
     expect(registry.get(started.id)!.info.url).toBeUndefined()
-    fake.calls[0].options.onOutput!("ent_id=x&state=y\nPaste code here if prompted > ")
-    expect(registry.get(started.id)!.info.url).toBe("https://claude.com/cai/oauth/authorize?code=true&client_id=x&state=y")
+    fake.calls[0].options.onOutput!("dEf\nPaste code here if prompted > ")
+    expect(registry.get(started.id)!.info.url).toBe("https://claude.ai/oauth/authorize?z-Ab3dEf")
     registry.cancel(started.id)
     await settle(registry, started)
   })

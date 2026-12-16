@@ -530,11 +530,11 @@ node_runtime() {
 }
 
 npm_tools() {
-  npm install -g --silent @langfuse/codex-observability-plugin@latest pm2@latest vercel@latest portless@latest agent-browser@latest @googleworkspace/cli@latest @pnp/cli-microsoft365@latest eas-cli@latest
+  retry npm install -g --loglevel=error @langfuse/codex-observability-plugin@latest pm2@latest vercel@latest portless@latest agent-browser@latest @googleworkspace/cli@latest @pnp/cli-microsoft365@latest eas-cli@latest
   if [ -z "$1" ]; then
     notice "SKIPPED corepack: release not resolved by worker releases"
   else
-    npm install -g --silent "corepack@$1"
+    retry npm install -g --loglevel=error "corepack@$1"
     [ "$(corepack --version)" = "$1" ] || { echo "corepack: $(corepack --version) installed, expected $1" >&2; exit 1; }
     corepack enable --install-directory "$HOME/.npm-global/bin" pnpm yarn
   fi

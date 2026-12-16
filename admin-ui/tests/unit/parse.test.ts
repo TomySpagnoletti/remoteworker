@@ -19,7 +19,8 @@ const CODEX_DEVICE_AUTH = [
 
 const CLAUDE_LOGIN = [
   "Opening browser to sign in…",
-  "If the browser didn't open, visit: https://claude.com/cai/oauth/authorize?code=true&client_id=9d1c250a-e61b-44d9-88ed-5944d1962f5e&response_type=code&redirect_uri=https%3A%2F%2Fplatform.claude.com%2Foauth%2Fcode%2Fcallback&scope=org%3Acreate_api_key+user%3Aprofile&state=NKRhXY2BBh7TNGH6uN-2MXH3OAYhwGv2sg5_vjW10OM",
+  "If the browser didn't open, visit:",
+  "https://claude.ai/oauth/authorize?z-Ab3dEfGh1jKlMn0pQrStUvWxYz_456789-AbCdEfGhI",
   "Paste code here if prompted > ",
 ].join("\n")
 
@@ -45,9 +46,7 @@ describe("codex device auth output", () => {
 
 describe("claude login output", () => {
   it("yields the full authorize URL", () => {
-    const url = loginUrl(CLAUDE_LOGIN)
-    expect(url).toMatch(/^https:\/\/claude\.com\/cai\/oauth\/authorize\?code=true&/)
-    expect(url).toMatch(/state=NKRhXY2BBh7TNGH6uN-2MXH3OAYhwGv2sg5_vjW10OM$/)
+    expect(loginUrl(CLAUDE_LOGIN)).toBe("https://claude.ai/oauth/authorize?z-Ab3dEfGh1jKlMn0pQrStUvWxYz_456789-AbCdEfGhI")
   })
 
   it("does not mistake the URL for a device code", () => {
@@ -70,8 +69,8 @@ describe("isLoginUrl", () => {
   })
 
   it("waits for the end of a URL or code split across output chunks", () => {
-    expect(loginUrl("visit: https://claude.com/cai/oauth/authorize?code=true&cli")).toBeUndefined()
-    expect(loginUrl("visit: https://claude.com/cai/oauth/authorize?code=true&client_id=x\n")).toBe("https://claude.com/cai/oauth/authorize?code=true&client_id=x")
+    expect(loginUrl("visit:\nhttps://claude.ai/oauth/authorize?z-Ab3")).toBeUndefined()
+    expect(loginUrl("visit:\nhttps://claude.ai/oauth/authorize?z-Ab3dEf\n")).toBe("https://claude.ai/oauth/authorize?z-Ab3dEf")
     expect(parseDeviceCode("   TANP-5Z")).toBeUndefined()
     expect(parseDeviceCode("   TANP-5ZZCD\u001b[0m\n")).toBe("TANP-5ZZCD")
   })

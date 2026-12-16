@@ -434,6 +434,26 @@ PG_SERVER=postgresql-$((PG_CLIENT_MAJOR - 2))
 check "older PostgreSQL clients: the one a server depends on kept, the one whose purge with the others would remove a package kept, the rest purged, the update goes on" equals "$(pg_case pg_clients_purge | paste -sd'|')" "worker-notice: $PG_NEEDED kept: purging it would also remove $PG_SERVER|worker-notice: $PG_B kept: purging it would also remove t-either|exit 0|apt-get -s -q purge $PG_A|apt-get -s -q purge $PG_A $PG_NEEDED|apt-get -s -q purge $PG_A $PG_B|dpkg --purge $PG_A"
 check "worker check on older PostgreSQL clients: the kept ones are notices, the unneeded one a problem" equals "$(pg_case 'problems=(); pg_clients_problems; printf "problem: %s\n" "${problems[@]}"' | grep -v '^apt-get ' | paste -sd'|')" "worker-notice: $PG_NEEDED kept: purging it would also remove $PG_SERVER|worker-notice: $PG_B kept: purging it would also remove t-either|problem: $PG_A installed and needed by no package, purged by the next worker update project|exit 0"
 check "dpkg lock held by another process: the purge of an older PostgreSQL client waits for it, then purges" equals "$(pg_case pg_clients_purge locked | grep -v '^worker-notice: ' | paste -sd'|')" "exit 0|apt-get -s -q purge $PG_A|apt-get -s -q purge $PG_A $PG_NEEDED|apt-get -s -q purge $PG_A $PG_B|dpkg --purge $PG_A|sleep 5|dpkg --purge $PG_A"
+echo "== npm tools of dev: npm installs retried, npm errors shown"
+npm_case() (
+  d=$(mktemp -d "$FIXTURE_TEMPLATE") || exit 1
+  trap 'rm -rf -- "$d"' EXIT
+  trap 'exit 1' INT TERM HUP
+  calls=$d/calls M365_CONFIG=$d/m365/config.json npm_mode=$1
+  npm() { echo "npm $*" >>"$calls"; [ "$npm_mode" = always ] || [ "$(grep -cxF -- "npm $*" "$calls")" = 1 ] || return 0; case " $* " in *" --silent "* | *" --loglevel=silent "*) ;; *) echo "npm error code ETIMEDOUT" >&2 ;; esac; return 1; }
+  sleep() { echo "sleep $*" >>"$calls"; }
+  corepack() { if [ "$1" = --version ]; then echo 0.0.0-t; else echo "corepack $1" >>"$calls"; fi; }
+  jq() { echo jq >>"$calls"; echo '{}'; }
+  m365() { echo m365 >>"$calls"; }
+  pip3() { echo pip3 >>"$calls"; }
+  export calls M365_CONFIG npm_mode
+  export -f npm sleep corepack jq m365 pip3
+  bash -c 'set -euo pipefail; eval "$1"; shift; "$@" </dev/null' _ "$(sed -n '/^retry() {$/,/^}$/p; /^npm_tools() {$/,/^}$/p' "$CLI")" npm_tools 0.0.0-t 2>&1
+  echo "exit $?"
+  sed 's/^npm .*/npm/' "$calls"
+)
+check "npm tools: each npm install failing once is retried after 30 s with npm's error shown, and the update goes on" equals "$(npm_case once | paste -sd'|')" "npm error code ETIMEDOUT|npm error code ETIMEDOUT|exit 0|npm|sleep 30|npm|npm|sleep 30|npm|corepack enable|jq|m365|pip3"
+check "npm tools: an npm install failing three times stops the update with npm's error shown each time" equals "$(npm_case always | paste -sd'|')" "npm error code ETIMEDOUT|npm error code ETIMEDOUT|npm error code ETIMEDOUT|exit 1|npm|sleep 30|npm|sleep 60|npm"
 
 NAME=
 ADMIN_ENV=/home/adminui/admin-ui/.env.local

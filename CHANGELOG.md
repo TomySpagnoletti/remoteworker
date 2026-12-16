@@ -2,6 +2,13 @@
 
 All notable changes to this project are documented in this file. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and from 1.0.0 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) as [AGENTS.md](AGENTS.md) defines it; the 0.y.0 entries renumber the deliveries made before the first public release, one MINOR step each.
 
+## 1.0.1 - 2026-12-17
+
+### Fixed
+- `worker update project` retries the global npm installs (developer tools and corepack) up to three times and shows npm's errors; a transient registry failure stopped the update without any message.
+- [docs/admin.md](docs/admin.md): an auth key request for `tag:host` is refused with status 400.
+- End-to-end and unit tests of the Claude Code sign-in follow the link and the refusal text that Claude Code prints.
+
 ## 1.0.0 - 2026-12-16
 
 First public release.
